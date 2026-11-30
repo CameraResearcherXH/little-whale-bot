@@ -21,6 +21,17 @@ from services import media_tasks
 TEMP = Path("data/temp_media")
 TEMP.mkdir(parents=True, exist_ok=True)
 
+# services 不 import plugins：插件在导入时把实现注册进来。
+_PROVIDERS: dict = {}
+
+
+def register_provider(name: str, fn) -> None:
+    _PROVIDERS[str(name)] = fn
+
+
+def _provider(name: str):
+    return _PROVIDERS.get(str(name))
+
 
 def _log(msg: str) -> None:
     try:
@@ -93,9 +104,10 @@ async def _image_detail(info: dict, bot) -> str:
 
 
 async def _image_from_bytes(data: bytes, url: str = "") -> str:
-    from plugins import vision_agent as va
-    from services import vision_report as vr
-    rec = await va.describe_remote(data, url=url) or {}
+    fn = _provider("vision")
+    if not fn:
+        return "（图片识别没加载）"
+    rec = await fn(data, url=url) or {}
     desc = str(rec.get("desc") or "").strip()
     report = str(rec.get("report") or "").strip()
     if not desc and not report:
@@ -223,19 +235,21 @@ async def _voice_repeat(info: dict, bot, task: dict) -> tuple:
                 Path(src).write_bytes(data)
         if not src.exists() or src.stat().st_size < 1024:
             return "（这条语音我没取下来）", False
-        from plugins.song_cover import rvc_convert_file
-        out, err = await rvc_convert_file(
+        rvc = _provider("rvc")
+        if not rvc:
+            return "（复读没加载：RVC 不可用）", False
+        out, err = await rvc(
             str(src),
             wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"))
         if not out:
             return f"（复读没成功：{err or '变声失败'}）", False
         # 太长的语音不整段发（怕 QQ 拒收 / 刷屏），截前一段
         final = out
+        trim_for_voice = _provider("trim")
         try:
-            from plugins.song_cover import trim_for_voice
             max_mb = tuning.f("COVER_VOICE_MAX_MB") or 1.0
             max_sec = tuning.f("COVER_VOICE_MAX_SEC")
-            if Path(out).stat().st_size / 1048576 > max_mb:
+            if trim_for_voice and Path(out).stat().st_size / 1048576 > max_mb:
                 cut = TEMP / f"rec_cut_{uuid.uuid4().hex[:6]}.mp3"
                 if await asyncio.to_thread(trim_for_voice, str(out),
                                            max_mb, str(cut), max_sec):

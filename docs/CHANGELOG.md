@@ -1,4 +1,53 @@
 # 更新日志
+
+## 2026-11-30（人格串味修复 / 部署与迁移方案 / WebUI）
+
+- 修人格串味：`services/llm.py` 通信协议里每轮都会出现的例句「…别答成『我叫小鲸鱼』」
+  改成「别答成自我介绍」。用户换成人格卡后偶尔冒小鲸鱼语录，这是已知来源之一。
+- `services/persona.py`：显式指定的人格名找不到时，会回落到默认人格；现在会打
+  warning（`人格 'xxx' 没有对应文件，本轮回落到默认…`），不再静默串味。行为不变。
+- 新增 `HARNESS.md`：给 AI 部署助手的边界（允许改 `.env` / 人格 / `data`；禁止改
+  `core/` `services/` `plugins/` 等），以及必须跑的自检命令。回应「90% 框架损坏来自
+  让 GLM/Gemini 大段重写代码」。
+- 新增 `docs/onboarding-and-migration.md`：三种部署形态（含 `NODE_COMPUTE=0` 纯本地）、
+  三方插件资源包、AstrBot/MaiBot 迁移、人格卡字数与内容边界、模型分配（主对话与判读
+  分开、推理档位）、WebUI 用法。
+- 新增 `webui/server.py`：标准库单文件控制台，默认只监听 127.0.0.1 + token；
+  可编辑人格卡、分配八个角色的模型、切换运行开关、上传三方资源 zip。写 `.env`
+  前自动备份，解包带路径逃逸检查。不碰 bot 本体。
+- 新增 `scripts/pack_assets.py` / `scripts/fetch_assets.py`：把 `data/` 里的**公共**
+  三方资源（petpet / OCR / …）打成分发包并带 sha256 校验；用户侧一条命令安装。
+  隐私目录（memes / stickers / memory / dialogue …）默认排除。
+- 新增 `scripts/import_foreign_chat.py`：把 AstrBot / MaiBot 等导出的聊天记录
+  （jsonl / json / txt）转成本项目的 `data/dialogue/*.jsonl`，默认 dry-run。
+- `docs/persona-card.md` 补「字数与内容边界」：建议 800–4000 字，系统提示已拼好规则，
+  人格卡只写自我认知 / 外貌 / 问答样例。
+- `docs/deployment.md` 顶部加新文档指针。
+
+## 2026-11-30（心情冲动唤醒 / 链路探针）
+
+- 新增 `services/mood_impulse.py`：扫 `mood_history` 里真正的大波动（单次 |Δ|≥0.17，
+  且 v≤-0.20 / v≥+0.25），同一会话 3 小时最多递一次、每天最多 3 次。
+  低心情先尝试私聊找熟人说说，其次在群里唤醒；高心情先在群里分享，其次私聊。
+  安静 / 倾诉 / 说不说仍由模型自己定，不按阈值硬判。
+- `plugins/chat` 新增 `_mood_impulse_loop`：群唤醒借最后一条真人消息构造一轮，
+  不把系统提示写进记忆的「对方原话」、不触发心情判读，避免反过来推动心情；
+  不打扰时段、技能开关、群安静 / 刷屏 / 冷却、`_WORKER_BUSY` 全部沿用原闸门。
+- 私聊冲动仍走 `proactive.pick` + `_send_proactive`，因此 `PROACTIVE_DRY_RUN=true`
+  时只生成日志；演练模式下 `_try_group_impulse` 也直接返回，不会「私聊演练、群里真发」。
+  `_send_proactive` 会把 `stay_silent` 标回候选，冲动不会再换到群里喊她。
+- 冲动私聊用 `pick(impulse=True)`：可跳过常规 6h 冷却，「刚聊完」门槛降到 0.5h，
+  分数门槛降到 0.6；每日上限 / 安静 / 亲密度 / 最后一句是她 这些防骚扰闸门不变。
+- `/测函数 全链路` 增加「心情冲动」状态。
+- 新增 `scripts/probe_mood_chain.py`：临时 mood/history/think 文件离线跑
+  「话 → impact/conf → v/dv/K/P → 好感步进 → status_block/mood_prompt →
+  mood_factors → 主动私聊分数 → 冲动扫描」，方便对照。
+- `services/proactive.score_math` 抽成纯函数（`score_of` 与探针共用同一份公式）。
+- 修引用兜底：识图轮的 `_vision_mid` 不再无条件把回复挂到那张图上，和「图引用只在
+  正文真说图/表情/画面时用」同一条规矩。真机案例：她在回 galgame 话题，引用却被
+  兜到前一张 GIF（消息号 759580387）；正文没提图时现在宁可不引，交给她自己写
+  `<reply:消息号>`。
+
 ## 2026-11-30（引用语义 / 人物事实 / 工具 RAG / 记忆好感分区 / 前情背景）
 
 详见 [feature-notes-20261130.md](feature-notes-20261130.md)。
@@ -15,6 +64,20 @@
 - 媒体任务唤醒 / 识图回复默认引用原消息：唤醒轮直接引任务 `mid`，识图轮记
   `_vision_mid` 兜底；这两类长回复不切合并转发，保住真引用。语音复读已引用过
   原消息（`sent=True`）时补话不再重复引。验证：`scripts/probe_wake_quote.py`。
+- 引用音乐卡片点歌：引用/发送网易云 / QQ音乐 / 酷狗 分享卡片说「唱」，
+  解析歌曲后走原翻唱流程并引用原卡片。酷狗免费歌免登录拿直链；QQ音乐 2026 起
+  整平台要登录态，拿不到直链时用卡片里的歌名 + 歌手改搜网易云。
+  新增 `services/music_links.py`、`run_cover(direct_url=…)` 旁路、
+  `scripts/probe_music_links.py`。
+- 点歌去重不再拿直链当 key（酷狗直链每次签名都变）：卡片 URL 先占坑，
+  再按归一化歌名与 `sing` 工具共用去重表，同一首 15 分钟只跑一次。
+- 翻唱完成不再固定回「哼，唱完了 / 要听整首吗」：`chat.song_wake` 入唤醒轮，
+  由模型按上下文决定怎么接、要不要问整首；用户回「要整首」仍直接发文件，
+  发完也由模型补话；模型沉默时有兜底短句。
+- 恢复依赖闸门：`media_skills` 的识图/变声/裁剪改为 provider 注册表，
+  `song_cover` 完成回调改为 `media_tasks.set_song_waker` 由 `chat` 注册，服务层不再 import 插件。
+- 媒体入口不再接她自己发的图/语音/视频/卡片：被引用消息带上发送者 QQ，
+  落在登录号里就直接跳过，交回正常对话。
 
 **2. 人物事实：谁是谁**
 
@@ -57,213 +120,6 @@
 
 - 群聊一轮中位 10,847 字（≈7.2k token），p95 12,548；
   固定成本（规矩 + 人格 + 工具 schema）约 56%，动态流水线约 3%（有流水线时约 8%）。
-
-## 2026-11-28（第五十三轮：审计修复落地 + 六环诊断 + 闭环回放 + 节能模式）
-
-### 一、审计修复落地（P1–P3，16 项）
-
-- 心情判读改用真实时钟（q_at），修复跨天/节流误判；
-- 人声分离适配 demucs 3 元组返回 + vocal 本地路径 + 临时文件清理；
-- `tool_dispatcher` 上报真实任务状态；心跳改守护线程并带 `X-Node-Secret` 头；
-- 识图简报合并为单条，减少一次 LLM 调用；
-- 配置读取修复 falsy-zero（`0`/`False` 被误当缺省）；
-- 记忆库 FTS 检索恢复 gid/时间过滤；
-- 白月光 `render_style_only` 增加 BORROW 保护；
-- 锚点 `p_add` 修正；proactive 上下文标记修正；
-- `skill_switch` 支持 GROUP_ALIAS；`agent_client` 显式 `method="hybrid"`；
-- `petpet` 空参数 `Arg/RegexArg` 修正；画图降级提示（3 个文件）；
-- `make_dist.py` 修 UA 误脱敏（`Chrome/120.0.0.0` 不再被换成 `127.0.0.1`）；
-- 算力机 `node.py`：上传有限重试（5xx/网络抖动 3/6/9s 退避，4xx 不重试）+
-  分裂上传重试；服务端对重复回传幂等。
-
-### 二、整体设计步骤 0–9
-
-- 工具任务状态机：pending→processing 租约（900s）、60s 回收、重复完成幂等；
-- 六环诊断账本 `services/diag.py`：recall/tools/write/view/attr/atmo/query/
-  qwen/node/lag/prompt，`digest()` 汇总，`/记忆体检` 显示趋势；
-- 事件循环 watchdog：1500ms 阈值、60s 预热、120s 节流、卡住栈转储；
-- LLM prompt 分段账本：每次调用记录总字符与各分段占比；
-- 闭环回放 `scripts/replay_closed_loop.py`：真实历史分桶（@/普通/提问/吐槽/短句）、
-  假 Bot 拦截发送、DIAG/用量重定向沙箱、自动读取 `.env` 保持与线上同配置；
-- 新增 `services/attribution.py`（归因核对）与 `services/person_facts.py`。
-
-### 三、节能模式排障（重要）
-
-`nonebot.init()` 不会读取 `.env`，配置来自 docker compose `env_file`，且只在
-**容器创建时**烘入；因此改 `.env` 后 `docker restart` 不生效，必须
-`docker compose up -d` 重建容器。修复后 `POWER_MODE=eco` 生效：
-场景审核 / 主动开口 / 图书馆按需关闭，回复管线不变。
-
-### 四、闭环验证（eco 配置，真实历史消息回放）
-
-- @ 消息 2/2 回复且在人格内；非 @ 按 COOLDOWN 明确记录原因后安静；
-- 单轮 3.7–8s，审核 0ms，prompt 约 6.8–7.5k tokens（缓存命中 38%）；
-- 记忆写入 138 次空 0；归因 51 次 speaker 置信 0.99；
-- 本地 Qwen 2.5:7b 压缩管线 3 处（工具结果 / RAG 事实 / 识图描述）实测正常，
-  失败（6s 超时）自动回退原文；
-- 遗留问题见 `docs/legacy-issues-20261128.md`（主动开口几乎不通过、
-  记忆写入带〔引用…〕脚手架）。
-
-### 五、本仓说明
-
-- `.env` 为脱敏版：密钥/账号/群号替换为占位符，其余（模式、模型、预算、
-  tuning 覆盖值等）与线上一致，便于对照实际运行参数。
-
-## 2026-11-28（第五十二轮：NapCat 镜像下架处置 + RAG 分阶段计时）
-
-### 一、NapCat 镜像已从 Docker Hub 下架
-
-**用户反馈**：「docker 构建的那个 napcat 版本下架了，用户反馈无法 build napcat 了。」
-
-**确认**：`mlikiowa/napcat-docker` 连同 `napcat-framework-docker` / `napcat-appimage` /
-`napcat-node` 一起从 Docker Hub 消失，`NapNeko/NapCat-Docker` 仓库也已 404
-（`https://github.com/NapNeko/NapCat-Docker` 直接 404）。短名和加速前缀都会拉取失败。
-
-**影响**：本机已有镜像的机器照常运行；新机器 / `docker rmi` 之后重新部署才会失败。
-
-**改动**
-
-- `docker-compose.yml` / `patches/full/docker-compose.yml`：
-  `image: ${NAPCAT_IMAGE:-mlikiowa/napcat-docker:latest}` + `pull_policy: missing`
-  —— 镜像名可覆盖，本地有镜像就不去 pull，`up -d` 不会因为拉取失败把在跑的容器搞挂；
-- `.env.example` 新增 11.4 段：`NAPCAT_ACCOUNT` / `NAPCAT_QUICK_PASSWORD(_MD5)` / `NAPCAT_IMAGE`
-  （前两个之前只存在于 `.env`，示例里一直没写）；
-- `docs/deployment.md` 新增「⚠️ NapCat 镜像已下架」：保命三件事
-  （`docker tag` 成本地 tag、`docker save` 备份、别 `prune -a`）+ 新部署三条路
-  （找还有缓存的镜像源 / 自建镜像 / 换 Lagrange.Core）。
-
-### 二、RAG：80 秒延迟定位到向量通道，加超时 + 熔断
-
-实测 `latency_ms=79678`（80 秒）却看不出卡在哪 → 先加 `meta.timings`
-（`enhance_ms` / `vector_ms` / `keyword_ms` / `rerank_ms`）+ `[HYBRID]` 汇总日志。
-
-**实测结果**（算力机，同一问句跑三次）：
-
-```text
-timings: {'enhance_ms': 0.0, 'vector_ms': 78876.1, 'keyword_ms': 17.7, 'rerank_ms': 0.0}
-timings: {'enhance_ms': 0.0, 'vector_ms': 78056.7, 'keyword_ms': 31.2, 'rerank_ms': 0.0}
-timings: {'enhance_ms': 0.0, 'vector_ms': 80186.2, 'keyword_ms': 24.2, 'rerank_ms': 13229.6}
-```
-
-→ **78~80 秒全在 `vector_store.similarity_search`**，关键词通道只有 10~30ms，
-rerank 13s。中文向量本来就是近随机的（早前已确认 nomic-embed-text 中文很弱），
-为了它等 80 秒毫无意义。
-
-**改动**（`RAG_node/hybrid_retriever_patched.py`）
-
-| 变量 | 默认 | 作用 |
-|---|---|---|
-| `VECTOR_TIMEOUT` | 8 | 向量检索超时（秒），0 = 不限制 |
-| `VECTOR_BREAK_SEC` | 300 | 超时后熔断多久内不再试向量（避免每次问都卡 80 秒、线程堆积） |
-| `RERANK_MAX_CANDIDATES` | 16 | 送进 reranker 的候选上限（26 条 CPU 要 13s） |
-
-- 超时/熔断后 hybrid 只用关键词通道 → 80s 变 ~30ms；
-- `method="vector"` 单独调用时，向量被熔断会**自动降级到关键词通道**，不至于空手；
-- `meta.vector` 暴露 `{ok, degraded, reason, block_s}`，接口里一眼看出向量是不是在熔断中；
-- rerank 分数写回 `metadata.relevance_score`（`return_scores=True`）——
-  之前打出来全是 0 是因为 `rerank_documents()` 只排序、从不写分。
-
-### 三、NapCat：加镜像源探测脚本
-
-`scripts/find_napcat_mirror.sh` + `find_napcat_mirror.ps1` + `find_napcat_mirror.bat`
-（Windows 的 .bat 只是入口，逻辑在 .ps1；输出刻意用英文，避免 cmd 代码页乱码）。
-
-**实测结论（2026-11-28）：没有哪个源「处处都能拉」** —— 同一个镜像在两个出口给出相反结果：
-
-| 源 / 出口 | 开发机（海外） | 部署机（国内云） |
-|---|---|---|
-| `docker.m.daocloud.io` | ✅ 200，完整 OCI index（amd64+arm64） | ❌ 403 `DENIED`（同机 `library/alpine` 正常 → 仓库级限制） |
-| `docker.1ms.run` | 404（全部 tag） | 404 |
-| `docker.xuanyuan.me` / `docker.1panel.live` | 403 | 403 |
-| `dockerproxy.net` | 不可达 | 不可达 |
-| `hub.rat.dev` | 302 跳失效地址 | 302 |
-
-→ 所以 `.env.example` 的 `NAPCAT_IMAGE` **留空**，首次部署先跑一次探测脚本
-（它会打印该填的那一行）；daocloud 只作为候选示例写在注释里，并给出 digest
-钉死写法 `@sha256:6c1b1a27…`（tag 被回收也不怕）。
-
-**探测方式踩了两个坑**（都写进注释了）：
-- `docker manifest inspect` **没有超时**，且 CLI 会连 `auth.docker.io` ——
-  这台机器上那台域名不可达（`curl` 实测 rc=28），于是 Windows 上「卡住不动」；
-- 裸 `curl -f` 会拿到 `401 + WWW-Authenticate`，把「有镜像」误判成「没有」。
-
-正确做法是走 `401 → 取 token → 再取 manifest`，每个请求 `-m 6/-m 8` 硬超时，
-某个源连不上就跳过它剩下的 tag（否则 7 源 × 8 tag × 8s ≈ 8 分钟）。
-
-- `--pull`：拉第一个可用的 → `docker tag ... napcat-local:<tag>` → `docker save` 成离线包
-  （本地备用镜像不进仓库、不推 registry，给用户的仍然是源地址）；
-- `--write-env`：把探到的 `NAPCAT_IMAGE=<源>/mlikiowa/napcat-docker:<版本>` 写进 `.env`
-  （自动备份 `.env.bak`）。
-
-**为什么不写进 `docker-compose.yml`**：compose 里是 `${NAPCAT_IMAGE:-默认值}`，
-把某个第三方加速站写死进 compose 等于让所有用户都依赖那一个源，上游一删库就重演今天的问题。
-`.env` 是每个部署自己的、不进仓库，换源只改一行。
-
-## 2026-11-28（第五十一轮：RAG 关键词通道 —— 中文编码 + 抽词幻觉 + 超时三连修）
-
-**用户贴回实测**：`/health` 正常，但
-
-```text
-GET /search?q=杜甫+月夜&top=3
-→ keywords=["法国","雨果"]，命中 toy_train.txt / ruozhiba.json 里的「法国」
-```
-
-通道是通的，**问句被搞坏了**。三个叠加问题：
-
-| # | 问题 | 后果 |
-|---|---|---|
-| 1 | `http.server` 用 `iso-8859-1` 解请求行，curl 里的裸中文 query 变成 `æ\x9d\x9cç\x94«…` | qwen 拿到乱码就随机编词 → FTS 去搜「法国」 |
-| 2 | `hybrid_retriever` 调 8011 的 `timeout=3`，而 qwen 抽词要几秒 | 超时后静默返回 `[]` → hybrid 退化成纯 vector（**这才是「仍然返回群聊」的主因**） |
-| 3 | rerank 用的是 20 字 `snippet` | 片段太短，reranker 打不出分 |
-
-**修复**
-
-- `scripts/rag_keyword.py`
-  - `_fix_bytes()`：请求行先按 latin-1 还原字节，再试 `utf-8` / `gb18030`
-    （百分号编码的 query 是无损 no-op，不影响容器侧的 `requests`）；
-  - **抽词默认改规则**：按标点切分，2~4 字整词保留、长串退化成二元片段并丢掉
-    以「的了是在吗呢…」开头/结尾的碎片 —— 毫秒级、确定性、不会编实体；
-    qwen 抽词降级为可选（`RAG_KW_LLM=1`），且**只保留原句里出现过的词**；
-  - `/search` 多返回 `q`（回显收到的问句）、`text`（整块原文，给 reranker）、`ms`；
-    新增 `?kw=杜甫,月夜` 直给关键词（排障 / 绕开抽词）；
-  - `/health` 多返回 `docs`（块数），能一眼看出连的是哪个库；
-  - `_deseg()` 还原 `_seg_cn` 插的空格（含中文标点），snippet/text 不再「月 夜 杜 甫」。
-- `RAG_node/hybrid_retriever_patched.py`
-  - `KEYWORD_TIMEOUT`（默认 8s）替代写死的 3s；
-  - `page_content` 改用服务端 `text` 整块原文（`snippet` 只留在 metadata 里）；
-  - 日志打出 `kw=[...] hits=N ms`，通道有没有生效一眼可见。
-
-**验证（本地小语料，裸中文与百分号编码两种请求）**
-
-```text
-{"ok": true, "docs": 2}
-q=杜甫+月夜   → {"q":"杜甫 月夜","keywords":["杜甫","月夜"],"hits":[{"path":"dufu-yueye.json",
-                "snippet":"[月夜] [杜甫] 今夜鄜州月，闺中只独看。…"}],"ms":11.5}
---data-urlencode q=杜甫 月夜 → 同上（ms 0.8，命中缓存）
-?kw=月夜      → 命中同一条
-```
-
-**算力机复测（2026-11-28 17:10，ver=2026-11-28b）**
-
-```text
-/health → {"ok":true,"ver":"2026-11-28b","docs":26107}
-/search?q=杜甫+月夜 → keywords:["杜甫","月夜"]  hits[0]=唐诗三百首.json#15 (score 13.06)  ms=11.1
-```
-
-→ 编码修复生效；索引里诗词齐全（**不需要重建**）。顺带确认 `keyword.db` 是
-26,107 块（比向量库的 148 万块粗，按 1200 字/块切，诗词 json 约 2.8 块/文件）。
-
-**c 版再修**：`text` 改成「以命中点为中心的 120 token 窗口」而不是整块 1200 字
-—— 实测 `唐诗三百首.json#15` 的命中段在块尾，整块交给 512 token 截断的 reranker
-会被截掉，等于喂噪声。`ver=2026-11-28c`。
-
-**已知待办**：`poet.tang.rank.*.json` 这类「只有诗题目录」的文件会靠密集的
-「月夜 杜甫」抢到 12.9 分，等 rerank 接上后再看是否需要 build 时跳过目录型文件。
-
-**部署**：重传 `scripts/rag_keyword.py` → 重启 `serve`（旧的 8011 进程必须杀掉，
-否则还是旧代码）；重传 `RAG_node/hybrid_retriever_patched.py` 到容器
-`/app/src/core/hybrid_retriever.py` → `docker restart rag-api`。索引无需重建
-（`_seg_cn` 切词方式未变）。
 
 ## 2026-11-28（第五十轮：GLM-5.x 强制思考补丁 —— 用 reasoning_effort 而不是 disabled）
 

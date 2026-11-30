@@ -78,6 +78,8 @@ def make_event(*, mid: str, text: str, quote: dict | None = None,
 
 
 def has_seg(msg, typ: str) -> bool:
+    if getattr(msg, "type", "") == typ:
+        return True
     try:
         return any(getattr(s, "type", "") == typ for s in msg)
     except Exception:
@@ -101,6 +103,14 @@ async def main() -> int:
         item = await asyncio.wait_for(q.get(), timeout=5)
         grabbed.append(item)
 
+    async def wait_until(pred, timeout: float = 8.0) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            await asyncio.sleep(0.05)
+        return bool(pred())
+
     C._session_worker = fake_worker
 
     bot = FakeBot()
@@ -118,12 +128,60 @@ async def main() -> int:
     assert t1 and t1["state"] == "running", t1
     mt.start(t1["id"])
     mt.finish(t1["id"], "图里是一只橘猫趴在扶梯上")
-    await asyncio.sleep(0.3)
-    assert grabbed, "finish 之后应当唤醒一轮"
+    assert await wait_until(lambda: bool(grabbed)), "finish 之后应当唤醒一轮"
     wev, wtext, _wctx = grabbed.pop()
     assert getattr(wev, "_media_wake", None), "唤醒项要带 _media_wake 标记"
     assert "<reply:4800>" in wtext and "橘猫" in wtext, wtext
     mt.answer(t1["id"])
+
+    # ---------- ①.5 同一首歌连点两次：按歌名归一查重 ----------
+    C._SING_RECENT.clear()
+    C._SING_RECENT["card_song#100000016#https://kugou/#x"] = {
+        "song": "小星星 - 儿歌", "ts": time.time(), "pending": True}
+    _dup = C._sing_dup_reason("100000016", "", "小星星")
+    assert "还在" in _dup, _dup
+    assert C._sing_dup_reason("100000016", "", "完全不同的歌") == ""
+    C._SING_RECENT.clear()
+
+    # ---------- ①.6 完成唤醒：话术交给模型，不再固定回复 ----------
+    ev_w = make_event(mid="5100", text="唱首小星星")
+    assert await C.song_wake(bot, ev_w, title="小星星", with_inst=True,
+                             full_ready=True, quote_mid="5000",
+                             fallback="唱好了。")
+    assert await wait_until(lambda: bool(grabbed)), "完成唤醒应当入队"
+    wev, wtext, _ = grabbed.pop()
+    assert getattr(wev, "_media_wake", {}).get("kind") == "song"
+    assert "<reply:5000>" in wtext and "要整首" in wtext, wtext
+
+    # ---------- ①.7 完成链路：语音发完 + 留整首 + 唤醒模型接话 ----------
+    import plugins.song_cover as sc0
+    tmpw = Path(tempfile.mkdtemp(prefix="sim_cover_"))
+    p_voice = tmpw / "voice.mp3"
+    p_voice.write_bytes(b"ID3" + b"\0" * 1024)
+    p_full = tmpw / "full.mp3"
+    p_full.write_bytes(b"ID3" + b"\0" * 2048)
+    _orig_run = sc0.run_cover
+    _orig_on = sc0.cover_on
+
+    async def fake_run_cover(*a, **kw):
+        return {"ok": True, "path": str(p_voice), "full_path": str(p_full),
+                "size_mb": 0.001, "title": "小星星"}
+
+    sc0.run_cover = fake_run_cover
+    sc0.cover_on = lambda: True
+    try:
+        ev_c = make_event(mid="5200", text="唱首小星星")
+        await sc0.process_cover_task(bot, ev_c, "小星星", True)
+        assert any(has_seg(m, "record") for m in bot.sent), "成品应当作为语音发出"
+        _pk = sc0._pkey(ev_c)
+        assert _pk in sc0.PENDING_FULL, "截断版应当留下整首"
+        sc0.PENDING_FULL.pop(_pk, None)
+        assert await wait_until(lambda: bool(grabbed)), "完成链路应当唤醒"
+        wev, wtext, _ = grabbed.pop()
+        assert "翻唱完成" in wtext and "完整版还在手里" in wtext, wtext
+    finally:
+        sc0.run_cover = _orig_run
+        sc0.cover_on = _orig_on
 
     # ---------- ② 已处理过的媒体被再问 → 直接唤醒，不再重复 ack ----------
     n_before = len(bot.sent)
@@ -131,9 +189,23 @@ async def main() -> int:
                      quote={"kind": "image", "mid": "4800"})
     ok = await C._media_defer_ingress(bot, ev2, "再说下这图")
     assert ok and len(bot.sent) == n_before, "已处理的媒体再问不应重发 ack"
-    await asyncio.sleep(0.3)
-    assert grabbed, "再问应当再次唤醒"
+    assert await wait_until(lambda: bool(grabbed)), "再问应当再次唤醒"
     grabbed.pop()
+
+    # ---------- ②.5 引用她自己发的媒体 → 不接 ----------
+    n_before = len(bot.sent)
+    ev_self_v = make_event(mid="5004", text="复读一遍",
+                           quote={"kind": "voice", "mid": "4801",
+                                  "qq": str(SELF)})
+    assert not await C._media_defer_ingress(bot, ev_self_v, "复读一遍"), \
+        "引用自己的语音不应进复读流程"
+    ev_self_c = make_event(mid="5005", text="唱这首",
+                           quote={"kind": "card", "mid": "4802",
+                                  "url": "https://music.163.com/song?id=186016",
+                                  "title": "晴天", "qq": str(SELF)})
+    assert not await C._media_defer_ingress(bot, ev_self_c, "唱这首"), \
+        "引用自己的音乐卡片不应进点唱流程"
+    assert len(bot.sent) == n_before, "自己的媒体不应发 ack"
 
     # ---------- ③ 引用语音 + 「复读一遍」→ RVC（打桩）→ 引用发送 ----------
     tmp = Path(tempfile.mkdtemp(prefix="sim_rec_"))
@@ -142,15 +214,14 @@ async def main() -> int:
     out_mp3 = tmp / "out.mp3"
     out_mp3.write_bytes(b"ID3" + b"\0" * 4096)
 
-    import plugins.song_cover as sc
     import services.skill_switch as ss
 
     async def fake_rvc(path, *, wait_sec=0):
         return out_mp3, ""
 
-    _orig_rvc = sc.rvc_convert_file
+    _orig_rvc = media_skills._provider("rvc")
     _orig_sw = ss.is_enabled
-    sc.rvc_convert_file = fake_rvc
+    media_skills.register_provider("rvc", fake_rvc)
     ss.is_enabled = lambda name: True
     try:
         bot_v = FakeBot(record_file=str(src_mp3))
@@ -162,19 +233,22 @@ async def main() -> int:
         assert "复读了" in seg_text(bot_v.sent[-1]), seg_text(bot_v.sent[-1])
         t3 = mt.find_active(SK, "4900")
         assert t3 and t3["kind"] == "repeat", t3
-        await asyncio.sleep(0.8)          # 后台 skill 跑完（假 RVC 很快）
+        assert await wait_until(
+            lambda: any(has_seg(m, "record") for m in bot_v.sent), 10.0
+        ), "复读成品应当作为语音发出"
         rec = [m for m in bot_v.sent if has_seg(m, "record")]
-        assert rec, "复读成品应当作为语音发出"
         assert has_seg(rec[-1], "reply"), "语音要引用原语音"
+        assert await wait_until(
+            lambda: (mt.get(t3["id"]).get("sent")
+                     and mt.get(t3["id"]).get("state") == "done"), 10.0), t3
         t3 = mt.get(t3["id"])
-        assert t3.get("sent") and t3["state"] == "done", t3
         w3 = mt.wake_text(t3)
         assert "<reply:4900>" not in w3 and "已经引用那条消息发好了" in w3, w3
-        await asyncio.sleep(0.3)
-        assert grabbed, "复读完成也要唤醒补一句"
+        assert await wait_until(
+            lambda: bool(grabbed)), "复读完成也要唤醒补一句"
         grabbed.pop()
     finally:
-        sc.rvc_convert_file = _orig_rvc
+        media_skills.register_provider("rvc", _orig_rvc)
         ss.is_enabled = _orig_sw
 
     # ---------- ④ 工具动态检索抽样（真实注册的工具） ----------

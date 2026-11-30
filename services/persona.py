@@ -197,18 +197,33 @@ def list_personas() -> list:
     return sorted(set(_REAL_NAMES))
 
 
+# 回落告警节流：同一个错名字 10 分钟内只打一次，避免每轮刷屏
+_FALLBACK_WARN: dict = {}
+
+
 def get_system_prompt(persona: str = "") -> str:
     """
     取 System Prompt —— **文件原文，原样返回**。
     回落顺序：指定人格 → DEFAULT_PERSONA → 极简兜底
     """
     _maybe_reload()
-    for candidate in (_norm_name(persona), DEFAULT_PERSONA):
+    wanted = _norm_name(persona)
+    for candidate in (wanted, DEFAULT_PERSONA):
         if not candidate:
             continue
         # 精确 → 宽松（π / 符号 / 空格 不影响）
         content = PERSONALITY_MAP.get(candidate) or PERSONALITY_MAP.get(_loose_key(candidate))
         if content:
+            # 2026-11-30 用户反馈：换成毫不相关的人格卡后偶尔还带默认卡的味道。
+            # 常见原因是 /persona 名字打错 / 只切了当前会话 → 静默回落到默认人格。
+            # 不改行为，只把「你其实在用默认人格」写进日志，方便排查串味。
+            if wanted and candidate != wanted:
+                import time as _t
+                if _t.time() - _FALLBACK_WARN.get(wanted, 0.0) > 600:
+                    _FALLBACK_WARN[wanted] = _t.time()
+                    logger.warning(
+                        f"🎭 [Persona] 人格 {persona!r} 没有对应文件，"
+                        f"本轮回落到默认 {candidate!r}（会带默认人格味）")
             return content
 
     logger.error(

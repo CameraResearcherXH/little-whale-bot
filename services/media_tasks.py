@@ -59,6 +59,7 @@ _LOCK = threading.Lock()
 _TASKS: dict = {}        # tid -> task dict
 _ORDER: list = []        # tid，按创建时间
 _WAKER = {"fn": None}
+_SONG_WAKER = {"fn": None}
 
 
 def defer_enabled() -> bool:
@@ -86,6 +87,32 @@ def ack_text(kind: str) -> str:
 def set_waker(fn) -> None:
     """注册「任务完成 → 唤醒对话」的回调（chat 插件启动时注入）。"""
     _WAKER["fn"] = fn
+
+
+def set_song_waker(fn) -> None:
+    """注册「翻唱完成 → 唤醒对话」的回调（chat 插件启动时注入）。"""
+    _SONG_WAKER["fn"] = fn
+
+
+async def song_done(bot, event, *, title: str, with_inst: bool,
+                    full_ready: bool, quote_mid: str = "",
+                    fallback: str = "唱好了。") -> bool:
+    """翻唱成品发完后触发一轮唤醒；没注册回调就退到固定短句。"""
+    fn = _SONG_WAKER["fn"]
+    if fn:
+        try:
+            return bool(await fn(
+                bot, event, title=title, with_inst=with_inst,
+                full_ready=full_ready, quote_mid=quote_mid,
+                fallback=fallback))
+        except Exception:
+            pass
+    if fallback:
+        try:
+            await bot.send(event, fallback)
+        except Exception:
+            pass
+    return False
 
 
 def _active_count(session_key: str = "") -> int:

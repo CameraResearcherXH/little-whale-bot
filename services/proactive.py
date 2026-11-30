@@ -53,6 +53,9 @@ IDLE_MAX_H = tuning.f("PROACTIVE_IDLE_MAX_H")
 MIN_INTIMACY = tuning.f("PROACTIVE_MIN_INTIMACY")
 # 综合分门槛（心情 × 亲密度 × 漂移档位）
 MIN_SCORE = tuning.f("PROACTIVE_MIN_SCORE")
+# 心情冲动专用：大事发生后可以打破常规 6h 冷却找熟人说说，但门槛仍要够得着关系
+IMPULSE_IDLE_MIN_H = 0.5
+IMPULSE_MIN_SCORE = 0.6
 # 不打扰时段（小时，左闭右开）
 QUIET_START = tuning.i("PROACTIVE_QUIET_START")
 QUIET_END = tuning.i("PROACTIVE_QUIET_END")
@@ -188,8 +191,26 @@ def _in_quiet(now: float) -> bool:
 
 
 # ==================== 选人 ====================
-def score_of(qq: str) -> dict:
-    """算「现在主动找他」的分。不满足硬条件时 ok=False + 原因。"""
+def score_math(chatty: float, intimacy: float, drift: float,
+               affinity: float, mood_v: float,
+               accept: float = 0.0) -> dict:
+    """主动私聊打分（纯函数）：probe / 单测直接调，和 score_of 共用同一份公式。"""
+    score = chatty * (0.5 + 1.2 * intimacy) * drift * (1.0 + 0.8 * affinity)
+    # 心情低 + 好感高 → 更想找他倾诉（不是硬条件，只给一点加成）
+    pour = 1.15 if (mood_v <= -0.25 and affinity >= 0.35) else 1.0
+    score *= pour
+    # 闭环反馈：他以前接得住她的主动 → 下次更愿意找他；总不回 → 自然降权
+    score *= (1.0 + ACCEPT_BONUS * accept)
+    return {"score": round(score, 3), "pour": pour}
+
+
+def score_of(qq: str, impulse: bool = False) -> dict:
+    """算「现在主动找他」的分。不满足硬条件时 ok=False + 原因。
+
+    impulse=True 是心情冲动专用：大事刚发生，允许跳过常规 6h 冷却、把「刚聊完」
+    门槛降到 0.5h，分数门槛也放低一点；每日上限 / 最后一句是她 / 安静 / 亲密度
+    这些防止骚扰的闸门不变。
+    """
     now = time.time()
     key = f"private_{qq}"
     info = {"qq": str(qq), "ok": False, "why": "", "score": 0.0}
@@ -206,7 +227,7 @@ def score_of(qq: str) -> dict:
             info["why"] = f"今天已经找过 {rec.get('count')} 次（上限 {MAX_PER_DAY}）"
             return info
     last_at = float(rec.get("last_at") or 0)
-    if last_at and now - last_at < COOLDOWN_H * 3600:
+    if last_at and not impulse and now - last_at < COOLDOWN_H * 3600:
         left = (COOLDOWN_H * 3600 - (now - last_at)) / 3600
         info["why"] = f"距离上次才 {left:.1f}h（冷却 {COOLDOWN_H}h）"
         return info
@@ -216,8 +237,9 @@ def score_of(qq: str) -> dict:
         info["why"] = "没有历史对话（不找陌生人）"
         return info
     idle_h = (now - last_human) / 3600
-    if idle_h < IDLE_MIN_H:
-        info["why"] = f"刚聊完 {idle_h:.1f}h（< {IDLE_MIN_H}h）"
+    _idle_min = IMPULSE_IDLE_MIN_H if impulse else IDLE_MIN_H
+    if idle_h < _idle_min:
+        info["why"] = f"刚聊完 {idle_h:.1f}h（< {_idle_min}h）"
         return info
     if idle_h > IDLE_MAX_H:
         info["why"] = f"太久没聊了 {idle_h:.0f}h（> {IDLE_MAX_H}h）"
@@ -259,16 +281,14 @@ def score_of(qq: str) -> dict:
     except Exception:
         chatty = 1.0
     drift = _rhythm()
-    score = chatty * (0.5 + 1.2 * inti) * drift * (1.0 + 0.8 * aff)
-    # 心情低 + 好感高 → 更想找他倾诉（不是硬条件，只给一点加成）
-    _pour = 1.15 if (mood_v <= -0.25 and aff >= 0.35) else 1.0
-    score *= _pour
-    # 闭环反馈：他以前接得住她的主动 → 下次更愿意找他；总不回 → 自然降权
     _acc = accept_rate(qq)
-    score *= (1.0 + ACCEPT_BONUS * _acc)
+    _math = score_math(chatty, inti, drift, aff, mood_v, _acc)
+    score = _math["score"]
+    _pour = _math["pour"]
+    _min_score = IMPULSE_MIN_SCORE if impulse else MIN_SCORE
     info.update({
-        "ok": score >= MIN_SCORE,
-        "score": round(score, 3),
+        "ok": score >= _min_score,
+        "score": score,
         "chatty": round(chatty, 2),
         "intimacy": round(inti, 2),
         "affinity": round(aff, 2),
@@ -279,13 +299,16 @@ def score_of(qq: str) -> dict:
         "idle_h": round(idle_h, 1),
         "lines": lines,
         "name": profiles.call_of(qq, "") or qq,
-        "why": "" if score >= MIN_SCORE else f"分数不够（{score:.2f} < {MIN_SCORE}）",
+        "why": "" if score >= _min_score else f"分数不够（{score:.2f} < {_min_score}）",
     })
     return info
 
 
-def pick(allowed_private) -> dict:
-    """从私聊白名单里挑一个最想找的人。挑不到返回 {}。"""
+def pick(allowed_private, impulse: bool = False) -> dict:
+    """从私聊白名单里挑一个最想找的人。挑不到返回 {}。
+
+    impulse=True 给心情冲动用：跳过常规冷却、放宽「刚聊完」和分数门槛。
+    """
     if not ENABLED:
         return {}
     now = time.time()
@@ -294,7 +317,7 @@ def pick(allowed_private) -> dict:
     best = {}
     for qq in sorted(str(x) for x in (allowed_private or [])):
         try:
-            info = score_of(qq)
+            info = score_of(qq, impulse=impulse)
         except Exception as e:
             logger.debug(f"[PROACTIVE] 评估 {qq} 失败: {e}")
             continue
@@ -414,6 +437,20 @@ def prompt_block(cand: dict) -> str:
         "如果你这会儿其实没什么想说的、或者觉得不合适，就调 stay_silent ——",
         "「想找他」不等于「必须说话」。",
     ]
+
+    # ⓪ 这次是她自己涌上来的念头（心情冲动唤醒，不是定时任务）：
+    #    把「刚发生什么 + 当时心里怎么想」原样给她，别让她只看到一句「找他聊聊」。
+    _imp = cand.get("impulse") or {}
+    if _imp:
+        _why = ("心里有点堵，想找个人说说" if _imp.get("kind") == "down"
+                else "刚遇到一件挺开心的事，想找个人分享")
+        lines.append(f"\n【这次是你自己的念头】{_why}；不是定时提醒。")
+        _isrc = str(_imp.get("src") or "").strip()
+        if _isrc:
+            lines.append(f"· 刚发生：{_isrc[:100]}")
+        _imind = str(_imp.get("mind") or "").strip()
+        if _imind:
+            lines.append(f"· 当时你心里：{_imind[:100]}")
 
     # ① 关系 / 我在他面前的样子 / 相处印象（人物卡 full）
     try:

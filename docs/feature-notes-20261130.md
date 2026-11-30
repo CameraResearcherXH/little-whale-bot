@@ -14,6 +14,7 @@
 | 工具 RAG | 工具单独建索引，按这句话动态挂 top N；工具做完可自动唤醒续跑 | `services/tool_index.py`、`services/llm.py`、`plugins/self_tools/`、`plugins/toolkit/` |
 | 记忆 / 好感分区 | 记忆和「人」分两套检索；带时间窗、情绪阈值、近义词、目录/详细两层 | `services/rag_labels.py`、`services/profile_zone.py`、`services/memdb.py`、`services/memory_v2.py` |
 | 前情背景 | 题面太短时用上一段压缩 brief 补一路召回，只当背景、不主动提 | `services/segments.py`、`services/reply_pipeline.py` |
+| 卡片点歌 | 引用网易云 / QQ音乐 / 酷狗 分享卡片说「唱」，解析歌曲后走翻唱；酷狗免费歌免登录，QQ 拿不到直链时按歌名改搜网易云 | `services/music_links.py`、`plugins/song_cover/__init__.py`、`plugins/chat/__init__.py` |
 
 设计原则没有变：**检索负责「找得到」，人格 / 流水线负责「说不说、怎么说」**。
 新能力都接在现有主干上，没有新开第二套回复链路。
@@ -64,8 +65,46 @@
   `vision_agent` 入队时在事件上记 `_vision_mid`，回复一律引用那张图/视频。
 - **长回复**：媒体唤醒 / 识图回复不切合并转发 —— 卡片只能写「回复 @名字」，
   真正的引用段会丢；这两类改为整段直发并带引用。
+- **不接自己的媒体**：被引用的消息如果是她自己发的图 / 语音 / 视频 / 卡片
+  （发送者 QQ 落在 `identity` 的登录号里），媒体入口直接跳过，交回正常对话；
+  不再出现「复读自己的翻唱语音」「识自己发的图」。`sim_media_flow.py` 有语音、卡片两条断言。
 - **验证**：`scripts/probe_wake_quote.py`（LLM 打桩、假 Bot、离线）三个断言：
   识图引用 4800、唤醒引用 4900、复读补话不重复引用，且长文都不走转发。
+
+### 1.5 引用音乐卡片点歌（QQ音乐 / 酷狗）
+
+用户：「有人转发一个卡片链接，我引用这个卡片让她唱，她拉过去后下载走翻唱流程。」
+
+- 新增 `services/music_links.py`：卡片链接 → 平台 → 免费直链。
+  - 网易云：沿用 `song_cover` 既有解析（含 `163cn.tv` 短链），原链接直接交翻唱。
+  - 酷狗：从 `#hash=` / mixsong 页面抠 FileHash，`m.kugou.com/app/i/getSongInfo.php`
+    拿 `url`（免费歌实测可免登录）；失败再用 `wwwapi.kugou.com` + 现场生成的
+    设备 cookie（不是登录 cookie）。
+  - QQ音乐：`musicu.fcg` 取 songmid 详情 + vkey。**2026-11 实测整平台要登录态**
+    （免费歌 purl 也返回空）。拿不到直链时用卡片里的歌名 + 歌手
+    （详情接口仍免登录）改搜网易云，走原翻唱链路，不让卡片白接。
+- `run_cover` / `process_cover_task` 新增 `direct_url / direct_title / direct_singer`
+  旁路：有直链就不再搜网易云；下载加 UA、跟随 302，非 200 诚实报错。
+- 触发：引用/发送音乐卡片且这句在点唱（`_asks_sing`），在
+  `_media_defer_ingress` 前置拦截；ack 引用原卡片，后台跑翻唱；
+  普通提问（「这是什么歌」）仍走卡片摘要。
+- 去重：**不能拿直链当 key** —— 酷狗直链每次解析都带新签名，同一张卡片连点两次
+  会各跑一遍。改成解析前先按「群 + 卡片 URL」占坑，解析完再按
+  `_norm_song`（去《》/空格/标点，砍「歌名 - 歌手」的歌手尾巴）做
+  「群 + 歌名」查重，且与 `sing` 工具共用同一张 `_SING_RECENT`：
+  工具点歌 ↔ 卡片点歌互相拦得住，15 分钟内同一首只跑一次。
+- 完成话术：不再固定「哼，唱完了」「要听整首吗」。成品发完后
+  `chat.song_wake` 入一轮唤醒，告诉模型「《X》已唱好、完整版在不在手里」，
+  由模型按对方点歌时的语气决定怎么回、要不要主动问整首；
+  用户回「要整首」仍由 `PENDING_FULL` 直接发文件，发完也走同一条唤醒。
+  模型沉默时用兜底短句（`fallback`），不会让成品孤零零。
+  接线不走反向 import：`chat` 通过 `media_tasks.set_song_waker` 注册 `song_wake`，
+  `song_cover` 只调 `media_tasks.song_done`；`media_skills` 的识图/变声/裁剪
+  改成 provider 注册表，由 `vision_agent`、`song_cover` 导入时注册，
+  `services → plugins` 依赖闸门保持绿。
+- 验证：`scripts/probe_music_links.py` 离线 11 条断言通过；
+  实测酷狗免费歌（儿歌 / 纯音乐）可拿到直链，QQ 免费歌 vkey 为空 → 按网易云兜底；
+  `scripts/sim_media_flow.py` 增加「歌名归一查重」与「完成唤醒入队」断言。
 
 ---
 
@@ -263,7 +302,8 @@
   - `SELF_TOOL_DUP_SCORE=6.0`、`SELF_TOOL_GUARD`（查重）
 - 新增脚本：
   - 验收：`probe_zones.py`、`probe_brief.py`、`probe_toolkit.py`、
-    `probe_wake.py`、`probe_dynamic_tools.py`、`probe_wake_quote.py`
+    `probe_wake.py`、`probe_dynamic_tools.py`、`probe_wake_quote.py`、
+    `probe_music_links.py`
   - 回放：`replay_quote_scenarios.py`、`replay_profile_quiz.py`
   - 运维：`backfill_self_tools_keywords.py`
 - 没有新增必填 `.env` 项；默认值即可跑。

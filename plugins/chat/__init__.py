@@ -44,7 +44,7 @@ from services import watchdog
 from services.config import GROUP_WATCH_MODE, POWER_MODE, power_on  # noqa: E402
 from services import (attention, expression, chat_switch, proactive, mood_judge,
                       profile_miner, quiet_advisor, skill_switch, segments,
-                      poke_guard)
+                      poke_guard, mood_impulse)
 # 意图层（2026-11-27）：只给主动插话用一个「该不该接」的闸门（默认关）。
 from services import atmosphere as atmo_intent
 from services import attribution
@@ -264,6 +264,8 @@ burst_msg_ts = defaultdict(lambda: deque(maxlen=64))
 last_group_activity = defaultdict(float)
 # 群里最后一个说话的真人（主动插话判断「是不是该避开某个人」用）
 last_group_speaker: dict = {}
+# 每个会话最后一条真人消息（心情冲动唤醒借它构造一轮；只存引用，不存内容）
+_LAST_EVENT: dict = {}
 # worker 是否正在处理这个会话（主动插话的互斥闸门；以前只靠队列空/10s 代理锁）
 _WORKER_BUSY: dict = {}
 
@@ -1414,6 +1416,8 @@ def _quoted_media_of(d) -> dict:
     mid = str(d.get("message_id") or "")
     if not mid:
         return {}
+    sender = d.get("sender") or {}
+    qq = str(d.get("user_id") or sender.get("user_id") or "")
     for seg in d.get("message") or []:
         if isinstance(seg, dict):
             st = str(seg.get("type") or "")
@@ -1428,19 +1432,21 @@ def _quoted_media_of(d) -> dict:
             _sm = str(sd.get("summary") or "").lower()
             kind = "gif" if ("gif" in _f or "gif" in _sm) else "image"
             return {"kind": kind, "mid": mid, "url": url, "file": file,
-                    "file_id": str(sd.get("file_id") or file)}
+                    "file_id": str(sd.get("file_id") or file), "qq": qq}
         if st == "record":
-            return {"kind": "voice", "mid": mid, "url": url, "file": file}
+            return {"kind": "voice", "mid": mid, "url": url, "file": file,
+                    "qq": qq}
         if st == "video":
-            return {"kind": "video", "mid": mid, "url": url, "file": file}
+            return {"kind": "video", "mid": mid, "url": url, "file": file,
+                    "qq": qq}
         if st == "forward":
             return {"kind": "forward", "mid": mid,
-                    "forward_id": str(sd.get("id") or "")}
+                    "forward_id": str(sd.get("id") or ""), "qq": qq}
         if st in ("json", "xml"):
             _raw = str(sd.get("data") or "")
             if "multimsg" in _raw or "com.tencent.forward" in _raw:
                 return {"kind": "forward", "mid": mid,
-                        "forward_id": str(sd.get("id") or "")}
+                        "forward_id": str(sd.get("id") or ""), "qq": qq}
             card = {}
             try:
                 from services.link_preview import card_from_segments
@@ -1450,7 +1456,7 @@ def _quoted_media_of(d) -> dict:
             return {"kind": "card", "mid": mid,
                     "url": str(card.get("url") or ""),
                     "title": str(card.get("title") or ""),
-                    "text": str(card.get("desc") or "")}
+                    "text": str(card.get("desc") or ""), "qq": qq}
     return {}
 
 
@@ -2145,6 +2151,16 @@ def _asks_repeat(text: str) -> bool:
     return bool(_REPEAT_RE.search(str(text or "")))
 
 
+# 引用/发音乐卡片 + 这句话在点唱 → 直接翻唱（2026-11-30）。
+# 只认请求语气，避免「她唱歌真好听」这种描述也触发。
+_SING_RE = re.compile(
+    r"(翻唱|清唱|cover|来一首|来首|唱(?!得|的|过|完|歌好|歌真|歌声))", re.I)
+
+
+def _asks_sing(text: str) -> bool:
+    return bool(_SING_RE.search(str(text or "")))
+
+
 async def media_ack(bot, event, source_mid: str, *, text: str = "",
                     kind: str = "") -> bool:
     """引用原媒体发一句 ack（发送层统一走 `_safe_send`，失败不影响主流程）。"""
@@ -2187,6 +2203,115 @@ def _event_media_kind(event) -> str:
     return ""
 
 
+async def _sing_card_ingress(bot, event, text: str, qm: dict) -> bool:
+    """音乐卡片 + 点唱 → 解析免费直链 → 后台翻唱。True = 这轮已接管。
+
+    支持网易云（直接吃原链接）、QQ音乐、酷狗（免费歌，不登录不带 cookie）。
+    QQ音乐 2026 起整平台要登录态（免费歌 vkey 也返回空）：拿不到直链时
+    用卡片里的歌名+歌手改搜网易云，别让一张卡片白接。
+    """
+    if not _asks_sing(text):
+        return False
+    url = title = mid = ""
+    if str(qm.get("kind") or "") == "card":
+        url = str(qm.get("url") or "")
+        title = str(qm.get("title") or "")
+        mid = str(qm.get("mid") or "")
+    elif not qm:
+        if _event_media_kind(event) != "card":
+            return False
+        from services.link_preview import card_from_message
+        card = card_from_message(event) or {}
+        url = str(card.get("url") or "")
+        title = str(card.get("title") or "")
+        mid = str(getattr(event, "message_id", "") or "")
+    else:
+        return False                  # 引用的是别的媒体，交给媒体 skill
+    if not url:
+        return False
+    from services import music_links
+    plat = music_links.detect(url)
+    if not plat:
+        return False
+    try:
+        if not skill_switch.is_enabled("sing"):
+            return False
+    except Exception:
+        pass
+
+    gid = str(getattr(event, "group_id", "") or "")
+    _now = time.time()
+    # 同一张卡片连点两次：酷狗直链每次解析都带新签名，不能拿直链当 key。
+    # 先按卡片 URL 占坑，解析期间第二句进来就能劝住。
+    _res_key = f"card_song#{gid}#{url}"
+    _prev = _SING_RECENT.get(_res_key)
+    if _prev and (_now - float(_prev.get("ts") or 0)) < 900:
+        _dupm = _sing_dup_reason(gid, "", str(_prev.get("song") or title or url),
+                                 _now)
+        await media_ack(bot, event, mid, text=_dupm or "这首刚点过，别急")
+        return True
+    _dup = _sing_dup_reason(gid, "", title or url, _now)
+    if _dup:
+        await media_ack(bot, event, mid, text=_dup)
+        return True
+    _SING_RECENT[_res_key] = {"song": title or url, "ts": _now, "pending": True}
+
+    direct_url = direct_singer = ""
+    direct_title = title
+    fallback_query = ""
+    if plat != "netease":
+        meta = await music_links.resolve(url)
+        if meta.get("ok"):
+            direct_url = str(meta.get("url") or "")
+            direct_title = str(meta.get("title") or title or "这首歌")
+            direct_singer = str(meta.get("singer") or "")
+        else:
+            _t = str(meta.get("title") or title or "").strip()
+            _s = str(meta.get("singer") or "").strip()
+            if not _t:
+                _SING_RECENT.pop(_res_key, None)
+                await media_ack(
+                    bot, event, mid,
+                    text=f"这首我拉不到伴奏（{meta.get('error') or '可能要VIP'}），"
+                         f"换一首免费的吧")
+                return True
+            fallback_query = f"{_t} {_s}".strip()
+            direct_title = _t
+            logger.info(
+                f"[SONG] {plat} 免费直链不可用（{meta.get('error')}），"
+                f"改按歌名搜网易云：{fallback_query}")
+
+    _shown = direct_title or title or fallback_query or url
+    _dup = _sing_dup_reason(gid, "", _shown, _now, skip_key=_res_key)
+    if _dup:
+        _SING_RECENT.pop(_res_key, None)
+        await media_ack(bot, event, mid, text=_dup)
+        return True
+    await media_ack(bot, event, mid,
+                    text=(f"行，我唱《{_shown}》，等我一下"
+                          if _shown != url else "行，我唱这首，等我一下"))
+    sk = f"group_{gid}"
+    try:
+        segments.drop(sk, str(getattr(event, "message_id", "") or ""))
+        _already_replied(sk, str(getattr(event, "message_id", "") or ""))
+    except Exception:
+        pass
+    _song_arg = (url if plat == "netease"
+                 else (direct_title if direct_url else fallback_query))
+    try:
+        from plugins.song_cover import process_cover_task
+        _task = asyncio.create_task(process_cover_task(
+            bot, event, _song_arg, True,
+            direct_url=direct_url, direct_title=direct_title,
+            direct_singer=direct_singer, quote_mid=mid))
+        _SING_RECENT[_res_key] = {"song": _shown, "ts": _now, "task": _task}
+    except Exception as e:
+        _SING_RECENT.pop(_res_key, None)
+        logger.warning(f"[SONG] 卡片翻唱启动失败: {type(e).__name__}: {e}")
+    logger.info(f"[SONG] 卡片点歌《{_shown}》platform={plat} → 后台翻唱")
+    return True
+
+
 async def _media_defer_ingress(bot, event, text: str) -> bool:
     """媒体搁置入口。返回 True = 这轮已经处理完（ack 已发），别再走模型。
 
@@ -2213,6 +2338,16 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         return False
 
     qm = getattr(event, "_quoted_media", None) or {}
+    # 引用的是她自己发过的媒体（翻唱语音、生成的图…）→ 不接，交回正常对话。
+    if qm.get("qq") and _is_self_qq(str(qm.get("qq")), event):
+        logger.debug(f"[MEDIA] 引用的是自己的媒体，跳过处理 #{qm.get('mid')}")
+        return False
+    try:
+        if await _sing_card_ingress(bot, event, text, qm):
+            return True
+    except Exception as e:
+        logger.debug(f"[SONG] 卡片点歌入口异常（按媒体搁置继续）: "
+                     f"{type(e).__name__}: {e}")
     src = {}
     if qm.get("mid"):
         kind = str(qm.get("kind") or "")
@@ -2315,9 +2450,56 @@ async def _media_wake(task: dict, *, force: bool = False) -> None:
         logger.warning(f"[MEDIA] 唤醒失败: {type(e).__name__}: {e}")
 
 
+async def song_wake(bot, ev, *, title: str, with_inst: bool,
+                    full_ready: bool, quote_mid: str = "",
+                    fallback: str = "唱好了。") -> bool:
+    """翻唱完成后唤醒一轮：成品已发，让模型自己接一句。
+
+    不再用固定「哼，唱完了」「刚才只唱到高潮，要听整首吗」：提不提整首、
+    怎么提由模型按对方点歌时的语气决定；用户回「要整首」仍由 song_cover
+    的待定请求直接发文件，所以唤醒词里明确「别说你已经发了整首」。
+    """
+    title = str(title or "").strip() or "这首歌"
+    sk = _get_session_key(ev)
+    mid = str(quote_mid or getattr(ev, "message_id", "") or "")
+    name = display_name(ev)
+    if full_ready:
+        hint = ("完整版还在手里：要不要主动问「要听整首吗」、怎么问，"
+                "你按对方点歌时的语气自己决定；对方回「要整首」时系统会把"
+                "文件发过去，所以别说你已经发了整首。")
+    else:
+        hint = "这次发的就是整首，别再问「要不要整首」。"
+    text = (
+        f"【翻唱完成】《{title}》唱好了，"
+        f"{'带伴奏' if with_inst else '清唱'}的成品已经发出去。\n"
+        f"【怎么回】用 `<reply:{mid}>` 引用点歌那条，自己写一句很短的话"
+        f"（最多 2 条气泡，得意 / 吐槽 / 问一句都行）；"
+        f"别提「后台 / 处理 / 系统」。\n{hint}"
+    )
+    wake = {"kind": "song", "mid": mid, "name": name, "sent": True,
+            "fallback": fallback}
+    try:
+        setattr(ev, "_media_wake", dict(wake))
+        queue = session_queues.setdefault(sk, asyncio.Queue())
+        await queue.put((ev, text, []))
+        if sk not in session_workers or session_workers[sk].done():
+            session_workers[sk] = asyncio.create_task(_session_worker(bot, sk))
+    except Exception as e:
+        logger.warning(f"[SONG] 完成唤醒失败: {type(e).__name__}: {e}")
+        try:
+            if fallback:
+                await bot.send(ev, fallback)
+        except Exception:
+            pass
+        return False
+    logger.info(f"[SONG] 完成唤醒《{title}》→ {sk}（full={full_ready}）")
+    return True
+
+
 try:
     from services import media_tasks as _media_tasks_mod
     _media_tasks_mod.set_waker(_media_wake)
+    _media_tasks_mod.set_song_waker(song_wake)
 except Exception as _mte:      # pragma: no cover - 启动期自检
     logger.warning(f"[MEDIA] 唤醒回调注册失败: {type(_mte).__name__}: {_mte}")
 
@@ -2423,6 +2605,14 @@ async def _early_observe(event: MessageEvent) -> None:
     现在拆成独立的 priority=1、block=False 观察器，先于所有插件执行。
     """
     text = event.get_plaintext().strip()
+    # 心情冲动唤醒要借「最后一条真人消息」构造一轮；自己发的回显不算。
+    try:
+        _ev_sk = (f"group_{event.group_id}" if isinstance(event, GroupMessageEvent)
+                  else f"private_{event.user_id}")
+        if not _is_self_qq(str(event.user_id), event):
+            _LAST_EVENT[_ev_sk] = event
+    except Exception:
+        pass
     # 2026-11-25：@ 收件埋点。以前日志里数不出「被 @ 了几次、回了几次」，
     # 只能靠人肉感觉「她老不回」。现在 `grep '\[AT\]'` 就能对账。
     try:
@@ -5748,19 +5938,22 @@ async def _session_worker(bot: Bot, session_key: str):
                 # 收发件人（D21）：这一段最后一条的 Address，只有高置信才用于归因；
                 # 低置信一律退回「正在说话的人」，避免把好感记错人。
                 _addr = (_seg_records[-1] if _seg_records else {}) or {}
-                _spawn_mood_judge(
-                    session_key, _mood_label, ctx, _think,
-                    src=_judge_src,
-                    reply=_myreply, speaker_qq=_judge_qq,
-                    address_qq=str(_addr.get("to_qq") or ""),
-                    address_kind=str(_addr.get("to_kind") or ""),
-                    address_conf=float(_addr.get("to_conf") or 0.0),
-                    hint=(f"他刚道歉/哄她（原来的心结：{_thaw_note}）"
-                          if _thaw_note else ""),
-                    repair=bool(_thaw_note), force=bool(_thaw_note),
-                    turn_id=_turn_id,
-                    addressed=bool(_addressed),
-                    records=_seg_records)
+                # 心情冲动唤醒没有新的外部事件：判读会把「系统提示」当成群友的话，
+                # 反过来推动心情（自激），所以这一轮不判。
+                if not ((_wake or {}).get("skip_judge")):
+                    _spawn_mood_judge(
+                        session_key, _mood_label, ctx, _think,
+                        src=_judge_src,
+                        reply=_myreply, speaker_qq=_judge_qq,
+                        address_qq=str(_addr.get("to_qq") or ""),
+                        address_kind=str(_addr.get("to_kind") or ""),
+                        address_conf=float(_addr.get("to_conf") or 0.0),
+                        hint=(f"他刚道歉/哄她（原来的心结：{_thaw_note}）"
+                              if _thaw_note else ""),
+                        repair=bool(_thaw_note), force=bool(_thaw_note),
+                        turn_id=_turn_id,
+                        addressed=bool(_addressed),
+                        records=_seg_records)
             except Exception as e:
                 logger.debug(f"[MOOD-JUDGE] 触发失败: {type(e).__name__}: {e}")
 
@@ -6056,6 +6249,9 @@ async def _session_worker(bot: Bot, session_key: str):
                             _turn_text = str((_seg_records[-1] or {}).get("text") or "").strip()
                     except Exception:
                         _turn_text = ""
+                    # 冲动唤醒的 text 是系统提示，不能当成对方说的话记进记忆
+                    if not _turn_text and _wake:
+                        _turn_text = str(_wake.get("src") or "").strip()
                     if not _turn_text:
                         _turn_text = llm_mod._tool_query_of(text)
                     memory_v2.remember(
@@ -6084,6 +6280,11 @@ async def _session_worker(bot: Bot, session_key: str):
                         _t_w = _mt_w.get(str(_wake.get("id") or "")) or {}
                         _d_w = str(_t_w.get("detail") or "").strip()
                         _m_w = str(_t_w.get("mid") or "")
+                        if (not _d_w
+                                and str(_wake.get("kind") or "") == "song"):
+                            # 唱歌完成轮：模型潜水时至少给一句，别让成品孤零零。
+                            _d_w = str(_wake.get("fallback") or "").strip()
+                            _m_w = str(_wake.get("mid") or "")
                         if _d_w:
                             _msg_w = _d_w[:150]
                             if _m_w.isdigit():
@@ -6100,6 +6301,9 @@ async def _session_worker(bot: Bot, session_key: str):
                 try:
                     _addr = bool(getattr(ev, "is_tome", lambda: False)())
                 except Exception:
+                    _addr = False
+                # 冲动唤醒借的是旧消息；她选择沉默时不能按「被 @ 却潜水」兜底回一句
+                if _wake:
                     _addr = False
                 if _addr:
                     _recent = time.time() - float(
@@ -6390,8 +6594,13 @@ async def _session_worker(bot: Bot, session_key: str):
                     _auto_call = str(_wake.get("name") or "")
                 elif _is_group and _vision_mid:
                     # 识图旧链路：图可能已被后面的文字挤出段尾，仍引那张图。
+                    # ⚠️ 2026-11-30 用户：「回别人的话题，引用却歪到一张图上」。
+                    #    识图轮 ev 就是那张图，这里无条件兜底会把在回的文字挂到图上。
+                    #    和下面「图引用只在正文真说图时用」同一条规矩：标成媒体引用，
+                    #    正文没提图/表情/画面就不引，宁可不引也别引错。
                     _auto_rid = _vision_mid
                     _auto_call = ""
+                    _auto_is_media = True
                 elif (_is_group and len(_addressed_rows) == 1
                         and segments.is_addressed(_last_row)):
                     _auto_rid = _last_mid
@@ -8129,6 +8338,12 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
         _out.append("· " + mood_judge.think_stat_text().lstrip("· "))
         _ok(bool(mood_judge.recent_think_items(_sk_c, 1)), "有落盘的心里话记录")
 
+        _out.append("【心情冲动】")
+        try:
+            _out.append("· " + mood_impulse.status_text())
+        except Exception:
+            pass
+
         _out.append("【档案 / 好感】")
         try:
             _out.append("· " + profile_miner.status_text().splitlines()[0])
@@ -8965,7 +9180,19 @@ def _items_to_message(items) -> Message:
 # 用户 2026-11-19：「自动接话…根据心情去选择是否主动找某些用户聊天。当然群里不要加这个功能。」
 # 群里已经有 _random_chat_loop（看当下对话插一句）；这里是**看关系和时间**主动找人。
 # 判定逻辑全在 services/proactive.py（纯函数，能单测），这里只负责「调模型 + 发出去」。
+# 主动私聊和心情冲动可能同时挑中同一个人：同进程只允许一条在生成/发送
+_SEND_PROACTIVE_LOCK = asyncio.Lock()
+
+
 async def _send_proactive(bot: Bot, cand: dict) -> bool:
+    if _SEND_PROACTIVE_LOCK.locked():
+        logger.info("[PROACTIVE] 另一条主动发送还在进行，跳过这次")
+        return False
+    async with _SEND_PROACTIVE_LOCK:
+        return await _send_proactive_inner(bot, cand)
+
+
+async def _send_proactive_inner(bot: Bot, cand: dict) -> bool:
     qq = str(cand.get("qq") or "")
     if not qq:
         return False
@@ -8999,6 +9226,8 @@ async def _send_proactive(bot: Bot, cand: dict) -> bool:
     _apply_mood_label(parsed, f"private_{qq}")
     if parsed.get("silent"):
         logger.info(f"[PROACTIVE] {name}({qq}) 想了想，决定不打扰（stay_silent）")
+        # 冲动唤醒要区分「她主动选择闭嘴」和「生成失败」：前者不能再换到群里喊她
+        cand["_silent"] = True
         proactive.mark_skipped(qq, "stay_silent")
         return False
 
@@ -9060,6 +9289,142 @@ async def _proactive_private_loop(bot: Bot):
         await asyncio.sleep(max(60.0, proactive.CHECK_SEC))
 
 
+# ================= 心情冲动唤醒（2026-12-01） =================
+# 心情被大事推低/推高后，主动私聊和群插话都可能「没话说」（没人找、冷却未到）。
+# 这里不替她决定安静/倾诉，只给她一次机会：低 → 先找熟人说说，其次在群里醒来；
+# 高 → 先在群里分享，其次找熟人。所有出口仍走原来的 skill_switch / 冷却 / 安静闸门。
+def _impulse_text(imp: dict) -> str:
+    src = str(imp.get("src") or "").strip()
+    mind = str(imp.get("mind") or "").strip()
+    what = f"刚才{src}" if src else "刚才那件事"
+    kind = str(imp.get("kind") or "")
+    if kind == "down":
+        head = f"【你自己的念头】{what}，你到现在心里还有点堵。"
+        tail = ("想安静一会儿就调 chat_switch（target=\"here\" 或某个人，都可以写分钟数）；"
+                "不想说话就 stay_silent；想开口说两句也行。")
+    else:
+        head = f"【你自己的念头】{what}，你现在还挺高兴，有点想说说。"
+        tail = "想分享就正常开口说一两句；不想说就 stay_silent。"
+    if mind:
+        head += f"当时你心里：{mind}。"
+    return (f"{head}\n这不是别人发给你的消息，不用回它；群里现在也没人叫你。\n"
+            f"{tail}要不要私下找谁说说，也由你自己定。")
+
+
+async def _try_group_impulse(bot: Bot, imp: dict) -> bool:
+    sk = str(imp.get("session") or "")
+    if not sk.startswith("group_") or GROUP_WATCH_MODE == "lite":
+        return False
+    # 演练模式和私聊主动一起停：先只打日志，避免「私聊演练、群里却真发」
+    if proactive.DRY_RUN:
+        logger.info(f"[IMPULSE][DRY] 本来会在 {sk} 醒来"
+                    f"（{imp.get('kind')} {float(imp.get('value') or 0):+.1f}）")
+        return True
+    try:
+        if not (power_on("proactive")
+                and skill_switch.is_enabled("proactive.interject")):
+            return False
+    except Exception:
+        return False
+    gid = sk[6:]
+    if gid not in ALLOWED_GROUPS or _is_muted(gid):
+        return False
+    # 已经自己设了安静 → 别再把她叫醒（安静本身就是要的结果）
+    try:
+        if chat_switch.is_off(sk)[0]:
+            return False
+    except Exception:
+        pass
+    if _WORKER_BUSY.get(sk):
+        return False
+    q = session_queues.get(sk)
+    if q is not None and not q.empty():
+        return False
+    if time.monotonic() - float(session_last_reply.get(sk, 0) or 0) < 60:
+        return False
+    ev = _LAST_EVENT.get(sk)
+    if ev is None:
+        return False
+    try:
+        if time.time() - float(getattr(ev, "time", 0) or 0) > 2700:
+            return False
+    except Exception:
+        return False
+    try:
+        setattr(ev, "_media_wake", {
+            "kind": "mood", "skip_judge": True,
+            "src": str(imp.get("src") or ""), "id": "", "mid": "", "name": ""})
+        q = session_queues.setdefault(sk, asyncio.Queue())
+        await q.put((ev, _impulse_text(imp), []))
+        if sk not in session_workers or session_workers[sk].done():
+            session_workers[sk] = asyncio.create_task(_session_worker(bot, sk))
+    except Exception as e:
+        logger.warning(f"[IMPULSE] 群唤醒入队失败: {type(e).__name__}: {e}")
+        return False
+    logger.info(f"[IMPULSE] 群唤醒 {sk}（{imp.get('kind')} "
+                f"{float(imp.get('value') or 0):+.1f}）")
+    return True
+
+
+async def _try_private_impulse(bot: Bot, imp: dict) -> tuple:
+    """返回 (是否算递出, 她是否明确 stay_silent)。"""
+    try:
+        if not (proactive.ENABLED and skill_switch.is_enabled("proactive.private")):
+            return False, False
+    except Exception:
+        return False, False
+    cand = proactive.pick(ALLOWED_PRIVATE, impulse=True)
+    if not cand:
+        return False, False
+    cand = dict(cand, impulse=imp)
+    logger.info(f"[IMPULSE] 私聊倾诉/分享 → {cand.get('name')}({cand['qq']})"
+                f"（分数 {cand.get('score')}）")
+    ok = await _send_proactive(bot, cand)
+    if cand.get("_silent"):
+        return False, True
+    # 演练模式只生成日志；不能因为私聊没发就再换到群里真发一条
+    return (bool(ok) or proactive.DRY_RUN), False
+
+
+async def _fire_mood_impulse(bot: Bot, imp: dict) -> None:
+    order = ("private", "group") if imp.get("kind") == "down" else ("group", "private")
+    for surface in order:
+        if surface == "group":
+            ok = await _try_group_impulse(bot, imp)
+            silent = False
+        else:
+            ok, silent = await _try_private_impulse(bot, imp)
+        if silent:
+            mood_impulse.mark_fired(imp, "private-silent")
+            return
+        if ok:
+            mood_impulse.mark_fired(imp, surface)
+            return
+    logger.info(f"[IMPULSE] {imp.get('session')} {imp.get('kind')} 没有合适出口，跳过")
+
+
+async def _mood_impulse_loop(bot: Bot):
+    await asyncio.sleep(150)         # 让启动和首批消息先跑完
+    while True:
+        try:
+            imp = mood_impulse.next_impulse()
+            if imp:
+                await _fire_mood_impulse(bot, imp)
+            # 旧事件引用不长期占内存
+            _cut = time.time() - 3600
+            for _k, _e in list(_LAST_EVENT.items()):
+                try:
+                    if float(getattr(_e, "time", 0) or 0) < _cut:
+                        _LAST_EVENT.pop(_k, None)
+                except Exception:
+                    _LAST_EVENT.pop(_k, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[IMPULSE] 循环异常: {type(e).__name__}: {e}")
+        await asyncio.sleep(max(60.0, mood_impulse.CHECK_SEC))
+
+
 # ================= 每日 0 点总结 =================
 # 短历史每天新开（CHAT_HISTORY_DAILY），第二天她看不到昨天聊了啥 ——
 # 这个循环每天 0:05 把昨天的对话压成「昨日总结」，第二天注入 prompt 做交接。
@@ -9088,7 +9453,8 @@ async def _daily_summary_loop():
 
 
 # ================= 启动 =================
-_loop_flags = {"random": False, "summary": False, "proactive": False}
+_loop_flags = {"random": False, "summary": False, "proactive": False,
+               "impulse": False}
 
 
 @_driver.on_bot_connect
@@ -9105,6 +9471,11 @@ async def _start_loops(bot: Bot):
         asyncio.create_task(_proactive_private_loop(bot))
         logger.info(f"[PROACTIVE] 主动私聊已启动（每 {proactive.CHECK_SEC:.0f}s 评估一次，"
                     f"每人每天 ≤{proactive.MAX_PER_DAY} 次）")
+    if mood_impulse.ENABLED and not _loop_flags["impulse"]:
+        _loop_flags["impulse"] = True
+        asyncio.create_task(_mood_impulse_loop(bot))
+        logger.info(f"[IMPULSE] 心情冲动唤醒已启动（每 {mood_impulse.CHECK_SEC:.0f}s "
+                    f"扫一次，同一会话冷却 {mood_impulse.COOLDOWN_H:.0f}h）")
 
 
 # ================= send：发不发、发什么，由她决定 =================
@@ -9348,8 +9719,45 @@ register_tool(
 # ================= DeepSeek 可调用的工具（只在私聊生效）=================
 # 目的：让她能主动做事，而不是只能等 `/翻唱` 这种正则指令。
 # 比如「我答应过你 11 月 5 日唱晴天」→ 她可以直接调 sing 去唱。
-# 唱歌去重表：{会话#QQ: {song, ts, task}}
+# 唱歌去重表：{会话#歌名: {song, ts, task}}（pending=True 表示正在解析直链）
 _SING_RECENT: dict = {}
+
+
+def _norm_song(s: str) -> str:
+    """歌名归一：去《》/空格/标点，砍掉「歌名 - 歌手」的歌手尾巴。"""
+    t = str(s or "").strip().lower()
+    t = re.split(r"[—–\-|/]", t, maxsplit=1)[0]
+    return re.sub(r"[\s《》「」\"'·_（）()\[\]【】,，.。!！?？]+", "", t)
+
+
+def _sing_dup_reason(gid: str, qq: str, song: str,
+                     now: float | None = None, skip_key: str = "") -> str:
+    """同一首歌 15 分钟内只跑一次；跨「工具点歌 / 卡片点歌」两个入口。"""
+    now = time.time() if now is None else now
+    want = _norm_song(song)
+    if not want:
+        return ""
+    for k, v in list(_SING_RECENT.items()):
+        if k == skip_key:
+            continue
+        if gid and f"#{gid}#" not in k:
+            continue
+        if not gid and qq and not k.startswith(f"private#{qq}#"):
+            continue
+        have = _norm_song(str(v.get("song") or ""))
+        if not have or not (have == want
+                            or have.startswith(want) or want.startswith(have)):
+            continue
+        age = now - float(v.get("ts") or 0)
+        if age >= 900:
+            continue
+        task = v.get("task")
+        running = bool(v.get("pending") or (task is not None and not task.done()))
+        shown = str(v.get("song") or song)
+        if running:
+            return f"《{shown}》还在唱，等这首出来再说，别重复点歌。"
+        return f"《{shown}》刚唱过（{int(age)}s 前），别重复唱。"
+    return ""
 
 
 async def _tool_sing(args: dict) -> str:
@@ -9382,26 +9790,18 @@ async def _tool_sing(args: dict) -> str:
     #      · 同一首歌 15 分钟内点过 → 不重复唱。
     _qq_s = str(llm_mod.TOOL_CTX.get("speaker_qq") or "")
     _gid_s = str(getattr(ev, "group_id", "") or "")
-    # ⚠️ 2026-11-24 用户：「两个音频 + 连续两条消息」——同一首《喜帖街》被唱了三遍。
-    #    以前 key 是「会话#人」：三个人分别点同一首 → 各跑一次，成品完全一样。
-    #    现在群里按「群#歌名」去重（私聊仍按人），同一首 15 分钟内只跑一次。
-    _sing_key = (f"group_song#{_gid_s}#{song}" if _gid_s
-                 else f"private#{_qq_s}#{song}")
+    # 群里按「群#歌名」去重（私聊仍按人），同一首 15 分钟内只跑一次；
+    # 歌名做归一，且跨「工具点歌 / 卡片点歌」两个入口查重。
     _now_s = time.time()
-    _prev_s = _SING_RECENT.get(_sing_key)
-    if _prev_s:
-        _pt = _prev_s.get("task")
-        _running = bool(_pt is not None and not _pt.done())
-        if _running and (_now_s - float(_prev_s.get("ts") or 0)) < 900:
-            return (f"《{_prev_s.get('song')}》还在唱，等这首出来再说，"
-                    f"别重复点歌。")
-        if (str(_prev_s.get("song") or "") == song
-                and (_now_s - float(_prev_s.get("ts") or 0)) < 900):
-            return f"《{song}》刚唱过（{int(_now_s - float(_prev_s.get('ts') or 0))}s 前），别重复唱。"
+    _dup_s = _sing_dup_reason(_gid_s, _qq_s, song, _now_s)
+    if _dup_s:
+        return _dup_s
 
     # 后台跑，不阻塞这一轮回复；唱完她自己会把成品发出来
     _task = asyncio.create_task(process_cover_task(bot, ev, song, with_inst, gender))
     try:
+        _sing_key = (f"group_song#{_gid_s}#{_norm_song(song)}" if _gid_s
+                     else f"private#{_qq_s}#{_norm_song(song)}")
         _SING_RECENT[_sing_key] = {"song": song, "ts": _now_s, "task": _task}
         if len(_SING_RECENT) > 200:
             _cut = _now_s - 3600

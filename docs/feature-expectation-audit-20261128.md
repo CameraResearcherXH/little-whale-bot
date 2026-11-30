@@ -165,7 +165,7 @@
 ### 📦 N. dist 发布件 UA 串被 anonymization 损坏 —— 仅 dist
 - **预期**：make_dist.py 只 anonymize QQ/昵称/密钥/IP，不应破坏无关字符串。
 - **为何**：`scripts/make_dist.py:237-262` `redact_hosts` 把公网 IPv4→127.0.0.1，
-  误伤 User-Agent 里的版本号 `Chrome/120.0.0.0→Chrome/120.0.0.0`（约 10 个 dist 文件）。
+  误伤 User-Agent 里的版本号 `Chrome/127.0.0.1→Chrome/127.0.0.1`（约 10 个 dist 文件）。
   服务器/本地真件不受影响，**仅 GitHub 发布件**。
 - **修复**：✅ redact_hosts 加 UA token 护栏（匹配点前 `[A-Za-z]+/$` 即 Chrome/Edge… 跳过；`://` 不误判）。
   功能测试 UA 版本号保留、真主机照常脱敏。§4-P3-14。**注：已生成的旧 dist 件需重跑 make_dist 才会修正**。
@@ -245,7 +245,7 @@
 13. ✅ **skill 别名**「主动接话」→ proactive：新增 `GROUP_ALIAS`（主动接话/主动插话→proactive），set_enabled 的 `_rev.update(GROUP_ALIAS)`。
     纯逻辑验证：`/技能 关 主动接话` → off_groups 含 proactive，interject/private 均关，其他组不受影响；开「主动开口」恢复。py_compile OK。
 14. ✅ **make_dist redact_hosts** UA 护栏：匹配点前 `re.search(r"[A-Za-z]+/$", ...)` 即 UA token（Chrome/Edge…）跳过；
-    `://` 前一位是 / 不匹配，真主机照常脱敏。功能测试：Chrome/120.0.0.0、Edge/120.0.0.0 保留，http://、ws://、裸公网 IP 全换 127.0.0.1。py_compile OK。
+    `://` 前一位是 / 不匹配，真主机照常脱敏。功能测试：Chrome/127.0.0.1、Edge/127.0.0.1 保留，http://、ws://、裸公网 IP 全换 127.0.0.1。py_compile OK。
 15. ✅ **以图绘图静默回退**→显式降级（3 文件协同）：node `process_draw_task` 检测 `{mode}.json` 缺失→result 带 `note`+实际 mode；
     tool_dispatcher `elif file:` 分支保留 result JSON 到 `task["meta"]`（以前直接丢弃）；draw 插件发图后读 meta.note 发「⚠️ 已降级为文生图」。
     纯逻辑验证：pose/depth/style 缺模板判降级、txt2img/img2img 不误判。py_compile OK。

@@ -26,6 +26,10 @@ NETEASE_API = os.getenv("NETEASE_API", "http://127.0.0.1:3000")
 TEMP_AUDIO = Path("data/temp_audio")
 TEMP_AUDIO.mkdir(parents=True, exist_ok=True)
 
+# 外站直链（QQ音乐 / 酷狗 CDN）下载用，部分防盗链会看 UA
+_DL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
 # 男女各一套 RVC 参数（全部可用 .env 覆盖）
 #
 # ⚠️ 2026-11-12 重大修正（用户实测 4 首后定位）：
@@ -79,6 +83,7 @@ song_probe = on_command("测歌", aliases={"测试歌曲", "判歌"}, priority=5
 
 # 能力开关（/技能 关 语音/音乐）
 from services import skill_switch as _sk   # noqa: E402
+from services import media_tasks as _media_tasks   # noqa: E402
 _sk.gate(cover, "sing", "翻唱")
 _sk.gate(acapella, "sing", "清唱")
 _sk.gate(song_probe, "sing", "测歌")
@@ -360,6 +365,15 @@ def trim_for_voice(src_path: str, max_mb: float, output_path: str,
         return False, 0.0
 
 
+# ================= 完成回调（chat 通过 media_tasks 注册，插件之间不互相 import） =================
+async def _song_done(bot, event, *, title: str, with_inst: bool,
+                     full_ready: bool, quote_mid: str = "",
+                     fallback: str = "唱好了。") -> bool:
+    return await _media_tasks.song_done(
+        bot, event, title=title, with_inst=with_inst,
+        full_ready=full_ready, quote_mid=quote_mid, fallback=fallback)
+
+
 # ================= 「要不要整首」的待定请求 =================
 # 发完截断版语音后问一句，用户回「要」就把整首发成文件给他。
 # key = user_id，value = {"path", "title", "ts", "with_inst"}
@@ -471,16 +485,26 @@ async def _(bot: Bot, event: MessageEvent):
         p.unlink(missing_ok=True)
     except Exception:
         pass
-    await full_reply.finish("整首在这儿，收好。")
+    # 整首发完也让模型自己补一句，别固定「整首在这儿，收好。」
+    await _song_done(
+        bot, event,
+        title=str(item.get("title") or "这首歌"),
+        with_inst=bool(item.get("with_inst", True)),
+        full_ready=False,
+        quote_mid=str(getattr(event, "message_id", "") or ""),
+        fallback="整首在这儿，收好。")
+    await full_reply.finish()
 
 
 # ================= 核心流程（不依赖 bot，QQ 和外部 API 共用） =================
 async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                     gender_override: str = "", pitch_override=None,
-                    deliver: dict | None = None) -> dict:
+                    deliver: dict | None = None, direct_url: str = "",
+                    direct_title: str = "", direct_singer: str = "") -> dict:
     """
     跑一遍翻唱，返回成品路径。**完全不碰 QQ**，所以外部 API 能直接调。
 
+    direct_url: QQ音乐 / 酷狗卡片解析出的免费直链；给了就跳过网易云解析与搜索。
     notify: 可选协程 `async def f(msg: str)`，用来推进度（QQ 传 bot.send，API 传 None）
     返回:
       {"ok": bool, "path": str, "title": str, "song_id": str,
@@ -547,64 +571,80 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
         try:
             # ---------- 1. 解析链接 / 搜索 + 下载 ----------
             async with httpx.AsyncClient(timeout=15) as client:
-                wanted_id = await resolve_song_id(song_name)
-                songs = []
-                if wanted_id:
-                    try:
-                        d = await client.get(f"{NETEASE_API}/song/detail", params={"ids": wanted_id})
-                        songs = d.json().get("songs") or []
-                        if songs:
-                            logger.info(
-                                f"[SONG] 从链接识别到 id={wanted_id}《{songs[0].get('name')}》"
-                            )
-                        else:
-                            logger.warning(f"[SONG] 链接里的 id={wanted_id} 查不到详情，改走搜索")
-                    except Exception as e:
-                        logger.warning(f"[SONG] 查歌曲详情失败: {type(e).__name__}: {e}")
-
-                if not songs:
-                    search_res = await client.get(
-                        f"{NETEASE_API}/search", params={"keywords": song_name, "limit": 1}
+                singer_name = ""
+                if direct_url:
+                    # QQ音乐 / 酷狗卡片：调用方已解析出免费直链，跳过网易云搜索
+                    song_id = ""
+                    song_title = direct_title or song_name
+                    singer_name = direct_singer
+                    res["song_id"] = ""
+                    res["title"] = song_title
+                    audio_url = direct_url
+                    logger.info(
+                        f"[SONG] 外部直链《{song_title}》"
+                        f"（{direct_singer or '歌手未知'}，"
+                        f"{direct_url.split('?')[0][:120]}）"
                     )
-                    songs = search_res.json().get("result", {}).get("songs") or []
-                if not songs:
-                    res["error"] = f"找不到《{song_name}》"
-                    await say(f"😭 找不到《{song_name}》这首曲子……")
-                    return res
+                else:
+                    wanted_id = await resolve_song_id(song_name)
+                    songs = []
+                    if wanted_id:
+                        try:
+                            d = await client.get(f"{NETEASE_API}/song/detail", params={"ids": wanted_id})
+                            songs = d.json().get("songs") or []
+                            if songs:
+                                logger.info(
+                                    f"[SONG] 从链接识别到 id={wanted_id}《{songs[0].get('name')}》"
+                                )
+                            else:
+                                logger.warning(f"[SONG] 链接里的 id={wanted_id} 查不到详情，改走搜索")
+                        except Exception as e:
+                            logger.warning(f"[SONG] 查歌曲详情失败: {type(e).__name__}: {e}")
 
-                song_id = str(songs[0]["id"])
-                song_title = songs[0].get("name") or song_name
-                res["song_id"] = song_id
-                res["title"] = song_title
+                    if not songs:
+                        search_res = await client.get(
+                            f"{NETEASE_API}/search", params={"keywords": song_name, "limit": 1}
+                        )
+                        songs = search_res.json().get("result", {}).get("songs") or []
+                    if not songs:
+                        res["error"] = f"找不到《{song_name}》"
+                        await say(f"😭 找不到《{song_name}》这首曲子……")
+                        return res
 
-                # 音质等级：算力机最终会把源文件转成 mp3 再进 Demucs，
-                # 所以下 flac（16MB）再转 320k mp3 等于白传 6MB 带宽。
-                # 直接下 320k mp3 是等价的，传输量小一大截（家宽/小带宽服务器很关键）。
-                # 想要无损：COVER_SOURCE_LEVEL=lossless
-                _level = (os.getenv("COVER_SOURCE_LEVEL", "exhigh") or "exhigh").strip()
-                audio_url = ""
-                for _path, _params in (
-                    ("/song/url/v1", {"id": song_id, "level": _level,
-                                      "cookie": NETEASE_COOKIE}),
-                    ("/song/url", {"id": song_id, "cookie": NETEASE_COOKIE}),
-                ):
-                    try:
-                        d = await client.get(f"{NETEASE_API}{_path}", params=_params)
-                        audio_url = (d.json().get("data") or [{}])[0].get("url") or ""
-                    except Exception as e:
-                        logger.warning(f"[SONG] {_path} 取地址失败: {type(e).__name__}: {e}")
-                    if audio_url:
-                        logger.info(f"[SONG] 音频地址来自 {_path}")
-                        break
-                if not audio_url:
-                    res["error"] = "歌曲被锁（VIP Cookie 也下不了）"
-                    await say("😭 这首曲子被锁了（即使有VIP Cookie也下不了），换一首试试？")
-                    return res
+                    song_id = str(songs[0]["id"])
+                    song_title = songs[0].get("name") or song_name
+                    res["song_id"] = song_id
+                    res["title"] = song_title
+
+                    # 音质等级：算力机最终会把源文件转成 mp3 再进 Demucs，
+                    # 所以下 flac（16MB）再转 320k mp3 等于白传 6MB 带宽。
+                    # 直接下 320k mp3 是等价的，传输量小一大截（家宽/小带宽服务器很关键）。
+                    # 想要无损：COVER_SOURCE_LEVEL=lossless
+                    _level = (os.getenv("COVER_SOURCE_LEVEL", "exhigh") or "exhigh").strip()
+                    audio_url = ""
+                    for _path, _params in (
+                        ("/song/url/v1", {"id": song_id, "level": _level,
+                                          "cookie": NETEASE_COOKIE}),
+                        ("/song/url", {"id": song_id, "cookie": NETEASE_COOKIE}),
+                    ):
+                        try:
+                            d = await client.get(f"{NETEASE_API}{_path}", params=_params)
+                            audio_url = (d.json().get("data") or [{}])[0].get("url") or ""
+                        except Exception as e:
+                            logger.warning(f"[SONG] {_path} 取地址失败: {type(e).__name__}: {e}")
+                        if audio_url:
+                            logger.info(f"[SONG] 音频地址来自 {_path}")
+                            break
+                    if not audio_url:
+                        res["error"] = "歌曲被锁（VIP Cookie 也下不了）"
+                        await say("😭 这首曲子被锁了（即使有VIP Cookie也下不了），换一首试试？")
+                        return res
+
+                    singer_name = (songs[0].get("artists") or [{}])[0].get("name", "")
 
                 # ---------- 下载前先判性别，决定 RVC 参数 ----------
                 # 三级链见 services.song_gender.resolve_gender_chain：
                 #   L1 用户指定 → L2 歌手判定 → L3 交给算力机（均分100s 送 Qwen-Audio）
-                singer_name = (songs[0].get("artists") or [{}])[0].get("name", "")
                 gender_info = await resolve_gender_chain(
                     song_title, singer_name, gender_override
                 )
@@ -624,8 +664,14 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                 )
 
                 _suffix = ".flac" if ".flac" in audio_url.lower() else ".mp3"
-                audio_path = TEMP_AUDIO / f"cover_{song_id}_{int(time.time())}{_suffix}"
-                async with client.stream("GET", audio_url) as resp:
+                _tag = song_id or "ext"
+                audio_path = TEMP_AUDIO / f"cover_{_tag}_{int(time.time())}{_suffix}"
+                async with client.stream("GET", audio_url, follow_redirects=True,
+                                         headers={"User-Agent": _DL_UA}) as resp:
+                    if resp.status_code != 200:
+                        res["error"] = f"音频下载失败（HTTP {resp.status_code}）"
+                        await say("😭 音频拉不下来，链接可能过期或要 VIP")
+                        return res
                     with open(audio_path, "wb") as f:
                         async for chunk in resp.aiter_bytes():
                             f.write(chunk)
@@ -934,7 +980,9 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
 
 
 async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
-                             with_inst: bool = True, gender_override: str = ""):
+                             with_inst: bool = True, gender_override: str = "",
+                             direct_url: str = "", direct_title: str = "",
+                             direct_singer: str = "", quote_mid: str = ""):
     """
     /翻唱 /清唱 的后台任务：跑 run_cover，然后把成品发到 QQ。
 
@@ -942,6 +990,9 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
     `process_cover_task(bot, ev, song, True, gender)`，但这个函数只收 4 个
     → **每次她主动唱歌都 TypeError**，只能靠手动 `/翻唱` 触发。
     现在把 gender_override 补上并透传给 run_cover。
+
+    direct_url / direct_title / direct_singer：QQ音乐 / 酷狗卡片解析出的
+    免费直链，透传给 run_cover 跳过网易云搜索（2026-11-30）。
     """
     async def notify(msg: str):
         await bot.send(event, msg)
@@ -956,7 +1007,9 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
         song_name, with_inst=with_inst, notify=notify,
         gender_override=gender_override or "",
         deliver={"gid": str(getattr(event, "group_id", "") or ""),
-                 "uid": str(getattr(event, "user_id", "") or "")})
+                 "uid": str(getattr(event, "user_id", "") or "")},
+        direct_url=direct_url, direct_title=direct_title,
+        direct_singer=direct_singer)
     if not res["ok"]:
         return
 
@@ -1054,13 +1107,9 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
             return
 
     if sent_ok:
-        try:
-            await bot.send(event, "哼，唱完了。不许笑！" if with_inst else "清唱版，没伴奏，敢笑打你。")
-        except Exception:
-            pass
-
-        # 截断过的才问要不要整首（没截断的本来就发的是整首）
-        if trimmed_path or full_path:
+        # 截断过的才留整首（没截断的本来就发的是整首）
+        full_ready = bool(trimmed_path or full_path)
+        if full_ready:
             # 完整版留给用户，语音版发完就删
             keep = full_path if (full_path and full_path.exists()) else final_path
             _pk = _pkey(event)
@@ -1071,26 +1120,26 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
                 "with_inst": with_inst,
             }
             _spawn(_expire_pending(_pk, FULL_TTL))
-            try:
-                await bot.send(
-                    event,
-                    "刚才只唱到高潮。"
-                    "要听整首吗？回「要」我把整首发文件给你，回「不要」就算了。",
-                )
-            except Exception:
-                pass
             drop = trimmed_path or (final_path if full_path else None)
             if drop:
                 try:
                     drop.unlink(missing_ok=True)
                 except Exception as e:
                     logger.warning(f"[SONG] 清理语音版失败: {e}")
-            return
+        else:
+            try:
+                final_path.unlink(missing_ok=True)
+            except Exception as e:
+                logger.warning(f"[SONG] 清理成品失败: {e}")
 
-        try:
-            final_path.unlink(missing_ok=True)
-        except Exception as e:
-            logger.warning(f"[SONG] 清理成品失败: {e}")
+        # 完成话术交给模型：不再固定「哼，唱完了」/「要听整首吗」。
+        # 是否提整首、怎么提由模型按对方点歌时的语气决定。
+        await _song_done(
+            bot, event,
+            title=str(res.get("title") or song_name),
+            with_inst=with_inst, full_ready=full_ready,
+            quote_mid=quote_mid or str(getattr(event, "message_id", "") or ""),
+            fallback=("唱好了。" if with_inst else "清唱版唱好了。"))
 
 
 def _is_ack_timeout(e) -> bool:
@@ -1780,3 +1829,8 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     logger.info("[PROBE] 测歌完成 → " + " ｜ ".join(report[1:]))
     await bot.send(event, "\n".join(report))
     await _send_probe_files(bot, event, out)
+
+# services 层不 import plugins：把变声/裁剪注册过去（media_skills 复读用）
+from services import media_skills as _media_skills
+_media_skills.register_provider("rvc", rvc_convert_file)
+_media_skills.register_provider("trim", trim_for_voice)

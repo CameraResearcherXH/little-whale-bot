@@ -133,6 +133,18 @@
 - **是什么**：心情低 + 对某个人好感高 → 更愿意主动找他说话（×1.15）。
 - **怎么用**：自动，属于主动私聊打分的一部分。
 
+### 5.4 心情冲动唤醒
+- **是什么**：心情被一件事推低（v ≤ -0.20）或推高（v ≥ +0.25）且单次 |Δ| ≥ 0.17 后，
+  最多每会话 3 小时给她一次「主动做点什么」的机会：低 → 先找熟人说说，其次在群里醒来；
+  高 → 先在群里分享，其次找熟人。安静/倾诉/说不说仍由模型自己定，不按阈值硬判。
+- **闸门**：不打扰时段、`proactive.private` / `proactive.interject` 技能开关、群安静/刷屏/冷却、
+  每会话冷却、每天最多 3 次；`PROACTIVE_DRY_RUN=true` 时私聊和群唤醒都只打日志。
+  冲动私聊可跳过常规 6h 冷却、「刚聊完」门槛降到 0.5h、分数门槛降到 0.6，
+  但每日上限 / 安静 / 亲密度不变。
+- **怎么用**：自动；`/测函数 全链路` 能看到冲动状态。离线验证：`python scripts/probe_mood_chain.py`。
+- **代码**：`services/mood_impulse.py`、`plugins/chat/__init__.py` 的 `_mood_impulse_loop`
+- **参数**：`MOOD_IMPULSE`、`MOOD_IMPULSE_QUIET_START/END`、`MOOD_IMPULSE_FILE`
+
 ---
 
 ## 6. 群聊现场
@@ -354,3 +366,26 @@ python3 scripts/dump_tuning.py --write   # 重新生成 docs/tuning.md
   **不主动提，对方提起再接**。
 - **代码**：`services/segments.py`、`services/reply_pipeline.py`、`services/memdb.py`
 - **验证**：`scripts/probe_brief.py`
+
+## 27. 卡片点歌：引用音乐卡片直接翻唱（2026-11-30）
+
+- **是什么**：引用（或直接发）网易云 / QQ音乐 / 酷狗 的分享卡片，说「唱 / 翻唱」，
+  她解析卡片里的歌曲，拉音频走现有翻唱流程，成品引用原卡片发出来。
+- **平台**：
+  - 网易云：吃原链接（含 `163cn.tv` 短链），直连现有 `NETEASE_API`。
+  - 酷狗：`#hash=` 或 mixsong 页面抠 FileHash，免费歌免登录就能拿直链。
+  - QQ音乐：**2026 起整平台要登录态**（免费歌 vkey 也返回空）。拿不到直链时用
+    卡片里的歌名 + 歌手（详情接口仍免登录）改搜网易云，走原翻唱链路。
+- **怎么用**：引用卡片 + 「唱这首 / 翻唱一下」；同群同一首 15 分钟内不重复唱
+  （按歌名归一，与 `sing` 工具互相查重；连点两次时第二句会被劝住）。
+  卡片的普通提问（「这是什么歌」）仍走卡片摘要，不会误触发。
+- **唱完怎么说**：成品发出后走一轮唤醒，由模型自己接话，并决定要不要主动问
+  「要听整首吗」；不再固定回「哼，唱完了」。用户回「要整首」时直接发完整版，
+  发完同样由模型补一句。
+- **代码**：`services/music_links.py`、`plugins/song_cover/__init__.py`
+  （`run_cover(direct_url=…)` 旁路、`process_cover_task` 完成唤醒、
+  `media_tasks.set_song_waker` 接线）、
+  `plugins/chat/__init__.py`（`_sing_card_ingress`、`_sing_dup_reason`、`song_wake`）
+- **验证**：`python3 scripts/probe_music_links.py`（离线）/
+  `--live <卡片链接>`（联网拿直链并试拉 8KB）；
+  `scripts/sim_media_flow.py` 覆盖歌名查重与完成唤醒。

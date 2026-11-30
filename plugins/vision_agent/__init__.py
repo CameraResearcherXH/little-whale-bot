@@ -1186,3 +1186,7 @@ active_vision = on_message(rule=Rule(check_active_image), priority=5, block=True
 @active_vision.handle()
 async def _(bot: Bot, event: MessageEvent):
     asyncio.create_task(process_image(bot, event))
+
+# services 层不 import plugins：把识图实现注册过去（media_skills 用）
+from services import media_skills as _media_skills
+_media_skills.register_provider("vision", describe_remote)
