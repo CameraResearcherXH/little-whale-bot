@@ -423,7 +423,7 @@ RET_TOOLS_TOP = tuning.i("RET_TOOLS_TOP")
 _TOOL_CORE = {"send", "stay_silent"}
 # 2026-11-30：动态工具集每轮都变（同会话连续两轮实测 89.5% 变），而 tools 在
 # prompt 最前面，一变就把人格/协议/历史的前缀缓存全打掉。按会话钉住一轮选择：
-# 只有这句明显在点工具（别名/触发词命中）或检索出一个高分新工具时才重选。
+# 只有这句明显在点工具（别名/触发词命中）时才重选。
 _TOOL_PIN: dict = {}
 _TOOL_PIN_TTL = float(os.getenv("TOOL_PIN_TTL", "900") or 900)
 
@@ -519,19 +519,15 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
     result = [s for _, s in picked]
 
     # 前缀缓存：同一会话的 tools 列表尽量不变。只有这句**明确在点工具**
-    # （别名/触发词命中）或检索出一个高分新工具时才重选，普通闲聊继续用上一轮那套。
+    # 只有明确点到工具（别名/触发词命中）才重选，普通闲聊和识图轮继续用上一轮那套。
     _now = time.time()
     _pin = _TOOL_PIN.get(key)
     _pinned = False
     if pin and _pin and _now - float(_pin[0]) < _TOOL_PIN_TTL:
         _trigger = max((_tool_index.trigger_score(_q, s) for _, s, _ in ranked),
                        default=0.0)
-        _top_name = str((ranked[0][1].get("function") or {}).get("name") or "") if ranked else ""
-        _top_sc = float(ranked[0][2]) if ranked else 0.0
         _want = set(_pin[1])
-        _swap = (_trigger >= 4.0
-                 or (_top_name and _top_name not in _want and _top_sc >= 8.0))
-        if not _swap:
+        if _trigger < 4.0:
             _picked = [s for s in out
                        if (s.get("function") or {}).get("name") in _want]
             if _picked:
