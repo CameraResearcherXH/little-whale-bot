@@ -190,6 +190,30 @@ OneBot V11 | Bot <QQ> connected
 > ⚠️ **改 `.env` 后必须 `docker compose up -d --force-recreate bot`**。
 > `docker compose restart` 不会重新读 `env_file`（踩过坑）。
 
+### 4.1 WebUI 入口（两个，别混）
+
+| 入口 | 默认端口 | 用途 |
+|---|---|---|
+| 配置 WebUI（`webui/server.py`） | 8787 | 改人格、分配模型、开关、传三方资源 |
+| NapCat WebUI | 6099 | QQ 扫码登录、OneBot 配置 |
+
+两个都**不要裸奔公网**。本地通过 SSH 隧道访问：
+
+```bash
+# 配置 WebUI：先到服务器项目目录启动（目录是 root 所有就加 sudo -n env）
+WEBUI_TOKEN=换成至少16位的随机串 python3 webui/server.py
+# 你本地执行
+ssh -L 8787:127.0.0.1:8787 admin@你的服务器
+# 浏览器打开 http://127.0.0.1:8787，输入上面的 token
+
+# NapCat WebUI
+ssh -L 6099:127.0.0.1:6099 admin@你的服务器
+# 浏览器打开 http://127.0.0.1:6099；token 见 docker logs napcat 或 napcat/config/webui.json
+```
+
+配置 WebUI 默认只监听 `127.0.0.1`，不在 `docker-compose.yml` 里，按需启动即可。
+确实要从公网直接访问时，只开放反向代理的 HTTPS 端口并加鉴权，不要把 8787/6099 直接映射到公网。
+
 ## 5. 验证
 
 ```bash
