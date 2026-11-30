@@ -421,6 +421,11 @@ GROUP_TOOL_DENY = {x.strip() for x in os.getenv("GROUP_TOOL_DENY", "").split(","
 #   send / stay_silent 是协议工具，永远保留；RET_TOOLS_TOP<=0 = 回滚成「全挂」。
 RET_TOOLS_TOP = tuning.i("RET_TOOLS_TOP")
 _TOOL_CORE = {"send", "stay_silent"}
+# 2026-11-30：动态工具集每轮都变（同会话连续两轮实测 89.5% 变），而 tools 在
+# prompt 最前面，一变就把人格/协议/历史的前缀缓存全打掉。按会话钉住一轮选择：
+# 只有这句明显在点工具（别名/触发词命中）或检索出一个高分新工具时才重选。
+_TOOL_PIN: dict = {}
+_TOOL_PIN_TTL = float(os.getenv("TOOL_PIN_TTL", "900") or 900)
 
 # long_doc（DESIGN §3.3 / ADR-033/039）：
 #   用户明确要「详细讲讲 / 分析一下」时，单轮放开输出 token 与证据预算。
@@ -467,10 +472,11 @@ def _tool_query_of(text: str) -> str:
     return t.strip()[:60]
 
 
-def tools_for(key: str, query: str = "", kind: str = "") -> list:
+def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> list:
     """这个会话该挂哪些工具的 spec。
 
     群聊只拿 scope 里带 group 的（再减去黑名单）；给了 query 时按描述重合度取 top N。
+    pin=True 时按会话钉住选择（正式聊天用），保护 tools 前缀缓存；自检/探针传 False。
     """
     want = "group" if str(key).startswith("group") else "private"
     _UNAVAIL.clear()
@@ -496,6 +502,7 @@ def tools_for(key: str, query: str = "", kind: str = "") -> list:
             pass
     n = int(RET_TOOLS_TOP or 0)
     if n <= 0 or len(out) <= n:
+        _TOOL_PIN.pop(key, None)
         diag.emit("tools", key=key, q=_tool_query_of(query), k=kind,
                   total=len(out), n=len(out),
                   names=[(s.get("function") or {}).get("name") for s in out])
@@ -510,15 +517,47 @@ def tools_for(key: str, query: str = "", kind: str = "") -> list:
     picked = core + [(i, spec) for i, spec, _ in ranked[:keep_n]]
     picked.sort(key=lambda it: it[0])
     result = [s for _, s in picked]
+
+    # 前缀缓存：同一会话的 tools 列表尽量不变。只有这句**明确在点工具**
+    # （别名/触发词命中）或检索出一个高分新工具时才重选，普通闲聊继续用上一轮那套。
+    _now = time.time()
+    _pin = _TOOL_PIN.get(key)
+    _pinned = False
+    if pin and _pin and _now - float(_pin[0]) < _TOOL_PIN_TTL:
+        _trigger = max((_tool_index.trigger_score(_q, s) for _, s, _ in ranked),
+                       default=0.0)
+        _top_name = str((ranked[0][1].get("function") or {}).get("name") or "") if ranked else ""
+        _top_sc = float(ranked[0][2]) if ranked else 0.0
+        _want = set(_pin[1])
+        _swap = (_trigger >= 4.0
+                 or (_top_name and _top_name not in _want and _top_sc >= 8.0))
+        if not _swap:
+            _picked = [s for s in out
+                       if (s.get("function") or {}).get("name") in _want]
+            if _picked:
+                for s in out:
+                    if len(_picked) >= n:
+                        break
+                    if s not in _picked:
+                        _picked.append(s)
+                result = _picked
+                _pinned = True
+    if pin and not _pinned:
+        _TOOL_PIN[key] = (_now, tuple(
+            (s.get("function") or {}).get("name") for s in result))
+        if len(_TOOL_PIN) > 500:
+            _cut = _now - _TOOL_PIN_TTL * 2
+            for _k in [k for k, (t, _) in _TOOL_PIN.items() if t < _cut]:
+                _TOOL_PIN.pop(_k, None)
     try:
         logger.info(f"[TOOLS] {key} 挂 {len(result)}/{len(out)} 个"
                     f"（top{RET_TOOLS_TOP}，kind={kind or '-'}，src={_src}，"
-                    f"query={_q[:24]}）")
+                    f"{'pin' if _pinned else 'pick'}，query={_q[:24]}）")
     except Exception:
         pass
     diag.emit("tools", key=key, q=_q, k=kind, total=len(out), n=len(result),
               names=[(s.get("function") or {}).get("name") for s in result],
-              src=_src,
+              src=_src, pin=_pinned,
               top=[((s.get("function") or {}).get("name"), round(sc, 1))
                    for _, s, sc in ranked[:3]])
     return result
@@ -2832,16 +2871,20 @@ async def call_llm(
     # 规矩全部合成**一条** system 消息（▍编号分节）。
     # 原来散成 8 条独立消息，没有编号也没有主次，模型要来回对照 —— 见 _behaviour_protocol 的注释。
     _is_group = str(key).startswith("group")
+    _addressed = bool(TOOL_CTX.get("addressed", True))
     _proto = _behaviour_protocol(
         key,
         is_group=_is_group,
         has_ctx=bool(group_context),
-        # 群聊里「这条是不是在叫她」——决定【玩】能不能放开（唱歌/语音）
-        addressed=bool(TOOL_CTX.get("addressed", True)),
+        # 固定区必须逐字一致才能吃缓存：要不要禁唱歌取决于「这条在不在叫她」，
+        # 是每轮变化的，所以固定区按 addressed=True 渲染，限制挪到 _dyn_proto。
+        addressed=True,
         # 每轮变化的部分（消息号/暂存表情/@失败）不放固定区，保护前缀缓存
         dynamic=False,
     )
     _dyn_proto = _dynamic_protocol(key, is_group=_is_group)
+    if _is_group and not _addressed and _play_section(True, False):
+        _dyn_proto = (_dyn_proto + "\n\n" + _play_section(True, False)).strip()
 
     # 👇 CHAT_OFF：她自己把这个群 / 这个人关掉了。
     #    「安静」不等于「听不见」—— 上下文、记忆、心情都照常更新，
@@ -3034,8 +3077,12 @@ async def call_llm(
         # ⚠️ 以前这里把 build_prompt 的「背景段」直接丢了（只有视觉分支用了 _bg_text），
         #    导致「这一条的人称」「群聊现场」「气氛」这些动态块根本没进模型。
         #    2026-11-19 补上：背景段单独作为一条 system，当前消息仍然留在 user。
+        # 稳定块（人格/协议/工具）之后先放历史，再放每轮变化的背景/记忆/心情。
+        # 历史是连续两轮里重合最多的部分；动态块提前会把历史挤到变化点之后，
+        # 前缀缓存从第一块动态内容就断了。
+        _dyn_after: list = []
         if _bg_text:
-            msgs.append({"role": "system", "content": _bg_text})
+            _dyn_after.append({"role": "system", "content": _bg_text})
 
         # 👇 算力机 Agent 降级为「图书馆」：只在需要久远记忆时才查。
         #    原来每轮都查，既慢又贵；而且它的结果被标成「最高优先级」，
@@ -3144,7 +3191,7 @@ async def call_llm(
         for _key in ("yesterday", "lore", "profiles", "memory_index", "revisit",
                      "library", "quiet"):
             if packet.get(_key):
-                msgs.append({"role": "system", "content": packet[_key]})
+                _dyn_after.append({"role": "system", "content": packet[_key]})
 
         if speaker_qq and not packet.get("profiles") and not TOOL_CTX.get("proactive"):
             # 称呼优先（用户 2026-11-18）：档案里约定过的 call_name 优先，
@@ -3158,7 +3205,7 @@ async def call_llm(
             _line = f"【当前说话人】{_call or '群友'}（QQ {speaker_qq}）"
             if _call and speaker_name and _call != speaker_name:
                 _line += f"｜群名片是「{speaker_name}」，回复时用「{_call}」称呼他"
-            msgs.append({"role": "system", "content": _line})
+            _dyn_after.append({"role": "system", "content": _line})
 
         if group_context:
             # ⚠️ 这里**不能**把最后一条标成「最新一句，优先接这句」：
@@ -3208,10 +3255,13 @@ async def call_llm(
             #    和原有设计不冲突：最近 N 条原文照旧、词条照旧、每日总结照旧，这只是一层补充。
             _state_block = conv_state.render(key)
             if _state_block:
-                msgs.append({"role": "system", "content": _state_block})
+                _dyn_after.append({"role": "system", "content": _state_block})
             msgs.append({"role": "system", "content": _hist_note})
             # 攒够条件就在后台把这轮对话并进状态（失败静默，不影响回复）
             conv_state.maybe_update(key, lines)
+
+        # 历史之后才放每轮变化的块：背景/记忆/档案/心情都不该插在历史前面。
+        msgs.extend(_dyn_after)
 
         # 👇 depth 注入（对齐 ST 的 at-depth / Author's Note）：
         #    这一条在跟谁说话 → 人物 brief 卡；命中关键词 → 群设定词条。
@@ -3359,7 +3409,7 @@ async def call_llm(
     # 工具按会话类型挂：默认只有私聊有；napcat_help/napcat_call 群聊也挂
     # （群里禁言、改名片、戳一戳本来就是群里的事，不挂等于她做不到）
     _tools = [] if no_tools else tools_for(
-        key, text, kind=str(TOOL_CTX.get("intent_kind") or ""))
+        key, text, kind=str(TOOL_CTX.get("intent_kind") or ""), pin=True)
     allow_tools = bool(_tools)
     # 2026-11-27：本轮「用不了」的工具，明说一句 —— 比让模型自己踩空再补救便宜得多。
     # 挂在最后一个 system 块末尾（不新增块：selftest 卡 `msgs.append` 数量）。

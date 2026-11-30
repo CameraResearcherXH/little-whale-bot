@@ -92,14 +92,43 @@ def init() -> None:
 
 
 def _price_of(model: str):
+    """单个模型的单价（元/百万 token）：{in, cache, out}。
+
+    LLM_PRICES 是 JSON 表，值支持三种写法：
+      {"deepseek-flash": {"in": 2, "cache": 0.04, "out": 8}}
+      {"deepseek-flash": [2, 8]}        # [输入, 输出]，缓存命中按输入价
+      {"deepseek-flash": 2}             # 输入/输出/缓存同价（少见）
+    `"*"` 是兜底；没配价格就返回 None，报表只显示 token。
+    """
     raw = os.getenv("LLM_PRICES", "").strip()
     if not raw:
         return None
     try:
         table = json.loads(raw)
-        return table.get(model) or table.get("*")
+        p = table.get(str(model or "")) or table.get("*")
+        if isinstance(p, (int, float)):
+            return {"in": float(p), "cache": float(p), "out": float(p)}
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            return {"in": float(p[0]), "cache": float(p[0]), "out": float(p[1])}
+        if isinstance(p, dict):
+            _in = float(p.get("in", p.get("input", 0)) or 0)
+            _out = float(p.get("out", p.get("output", 0)) or 0)
+            _cache = float(p.get("cache", p.get("cache_hit", _in)) or 0)
+            return {"in": _in, "cache": _cache, "out": _out}
     except Exception:
         return None
+    return None
+
+
+def _cost_of(model: str, prompt: int, completion: int, cache_hit: int) -> float:
+    """按单价算一次调用费用（元）；没配价格返回 0。"""
+    p = _price_of(model)
+    if not p:
+        return 0.0
+    hit = max(0, min(int(cache_hit or 0), int(prompt or 0)))
+    miss = max(0, int(prompt or 0) - hit)
+    return (hit * p["cache"] + miss * p["in"]
+            + int(completion or 0) * p["out"]) / 1_000_000.0
 
 
 def record(*, provider: str = "", model: str = "", purpose: str = "other",
@@ -171,18 +200,29 @@ def snapshot(days: int = 1) -> dict:
     rows = _rows(days)
     agg = {}
     models = {}
+    total_cost = 0.0
     for r in rows:
-        d = agg.setdefault(r["purpose"], {"n": 0, "p": 0, "c": 0, "h": 0, "lat": []})
+        d = agg.setdefault(r["purpose"], {"n": 0, "p": 0, "c": 0, "h": 0,
+                                          "lat": [], "cost": 0.0})
         d["n"] += r["n"]; d["p"] += r["p"] or 0; d["c"] += r["c"] or 0
         d["h"] += r["h"] or 0; d["lat"].append(r["lat"] or 0)
         m = str(r["model"] or "?")
-        md = models.setdefault(m, {"n": 0, "p": 0, "c": 0, "purposes": {}})
+        md = models.setdefault(m, {"n": 0, "p": 0, "c": 0, "purposes": {},
+                                   "cost": 0.0})
         md["n"] += r["n"]; md["p"] += r["p"] or 0; md["c"] += r["c"] or 0
         md["purposes"][r["purpose"]] = md["purposes"].get(r["purpose"], 0) + (r["p"] or 0) + (r["c"] or 0)
+        cost = _cost_of(r["model"], r["p"] or 0, r["c"] or 0, r["h"] or 0)
+        d["cost"] += cost
+        md["cost"] += cost
+        total_cost += cost
     total = sum(d["p"] + d["c"] for d in agg.values()) or 1
     order = sorted(agg.items(), key=lambda kv: -(kv[1]["p"] + kv[1]["c"]))
     return {"rows": rows, "agg": agg, "models": models,
-            "total": total, "order": order}
+            "total": total, "order": order, "cost": total_cost}
+
+
+def _money(v: float) -> str:
+    return "¥%.4f" % float(v or 0.0)
 
 
 def report_text(days: int = 1) -> str:
@@ -193,8 +233,10 @@ def report_text(days: int = 1) -> str:
     models = snap["models"]
     total = snap["total"]
     order = snap["order"]
+    cost = float(snap.get("cost") or 0.0)
     lines = ["▍token 用量（最近 %d 天）" % days,
-             "总 token：%d" % total]
+             "总 token：%d" % total
+             + ("｜约 %s" % _money(cost) if cost > 0 else "")]
     for purpose, d in order:
         tok = d["p"] + d["c"]
         pct = tok / total * 100
@@ -202,14 +244,17 @@ def report_text(days: int = 1) -> str:
         lines.append("· %-14s %7d（%4.1f%%）｜prompt %d / completion %d"
                      "｜缓存命中 %.0f%%｜平均 %.0fms"
                      % (purpose, tok, pct, d["p"], d["c"], cache,
-                        sum(d["lat"]) / max(1, len(d["lat"]))))
+                        sum(d["lat"]) / max(1, len(d["lat"])))
+                     + ("｜约 %s" % _money(d["cost"]) if d["cost"] > 0 else ""))
     # 按模型拆开：三方判读 / 审核用的是独立模型，只看 purpose 会以为「没记到」
     if models:
         lines.append("按模型：")
         for m, d in sorted(models.items(), key=lambda kv: -(kv[1]["p"] + kv[1]["c"]))[:8]:
             tops = "、".join("%s:%d" % (k, v) for k, v in
                              sorted(d["purposes"].items(), key=lambda kv: -kv[1])[:3])
-            lines.append("  · %-22s %7d（%s）" % (m[:22], d["p"] + d["c"], tops))
+            lines.append("  · %-22s %7d（%s）%s" % (
+                m[:22], d["p"] + d["c"], tops,
+                "｜约 %s" % _money(d["cost"]) if d["cost"] > 0 else ""))
     top = order[:5]
     bottom = order[-5:][::-1]
     lines.append("最贵 Top5：" + "、".join(

@@ -67,7 +67,7 @@ ROLEPLAY_BASE_URL=https://api.deepseek.com
 ROLEPLAY_MODEL=deepseek-flash
 
 # 三方判读（心情 / 收发件人）
-MOOD_JUDGE_MODEL=deepseek-chat
+JUDGE_MODEL=deepseek-flash
 SCENE_AUDIT_MODEL=deepseek-chat
 ```
 
