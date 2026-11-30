@@ -51,6 +51,7 @@ _ALIAS = {
     "api_usage": "额度 用量 花费 token",
     "hash_decode": "哈希 md5 base64 解码 解密",
     "chat_switch": "安静 休息 别说话",
+    "tarot_draw": "塔罗 塔罗牌 占卜 抽牌",
 }
 
 # 触发词（×2）。
@@ -75,6 +76,7 @@ _KEYWORDS = {
     "api_usage": "额度 用量 花了 多少 token",
     "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
     "chat_switch": "安静 闭嘴 休息 别回",
+    "tarot_draw": "塔罗 塔罗牌 占卜 抽一张 牌",
 }
 
 # kind → 加分工具（atmosphere 意图类型透传进工具检索）。

@@ -53,7 +53,7 @@ SKILL_GROUPS = {
     "third_party": {
         "girls_2d", "petpet", "rollpig", "steam_judge", "daily_luck",
         "genshin_bind", "genshin_panel", "genshin_team", "genshin_unbind",
-        "char", "calc_gsm8k_reward",
+        "char", "calc_gsm8k_reward", "tarot_draw",
     },
 }
 
