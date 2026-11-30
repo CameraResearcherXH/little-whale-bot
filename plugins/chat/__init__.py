@@ -1402,6 +1402,58 @@ _QUOTE_BLOCK = re.compile(r"〔引用[^〕]*〕")
 QUOTE_MAX_CHARS = tuning.i("QUOTE_MAX_CHARS")
 
 
+def _quoted_media_of(d) -> dict:
+    """被引用的那条如果是媒体，返回 {kind, mid, url, file, ...}。
+
+    用户 2026-11-30：「引用了一条视频/卡片/图片/历史对话问她，她只对这句话回答」。
+    以前 `_quote_from_msg` 只给 `[图]/[视频]` 占位，她根本拿不到内容。
+    这里把「引用了哪条媒体 + 怎么取」单独记下来，交给媒体 skill 后台处理。
+    """
+    if not isinstance(d, dict):
+        return {}
+    mid = str(d.get("message_id") or "")
+    if not mid:
+        return {}
+    for seg in d.get("message") or []:
+        if isinstance(seg, dict):
+            st = str(seg.get("type") or "")
+            sd = seg.get("data") or {}
+        else:
+            st = str(getattr(seg, "type", "") or "")
+            sd = getattr(seg, "data", {}) or {}
+        url = str(sd.get("url") or "")
+        file = str(sd.get("file") or "")
+        if st == "image":
+            _f = file.lower()
+            _sm = str(sd.get("summary") or "").lower()
+            kind = "gif" if ("gif" in _f or "gif" in _sm) else "image"
+            return {"kind": kind, "mid": mid, "url": url, "file": file,
+                    "file_id": str(sd.get("file_id") or file)}
+        if st == "record":
+            return {"kind": "voice", "mid": mid, "url": url, "file": file}
+        if st == "video":
+            return {"kind": "video", "mid": mid, "url": url, "file": file}
+        if st == "forward":
+            return {"kind": "forward", "mid": mid,
+                    "forward_id": str(sd.get("id") or "")}
+        if st in ("json", "xml"):
+            _raw = str(sd.get("data") or "")
+            if "multimsg" in _raw or "com.tencent.forward" in _raw:
+                return {"kind": "forward", "mid": mid,
+                        "forward_id": str(sd.get("id") or "")}
+            card = {}
+            try:
+                from services.link_preview import card_from_segments
+                card = card_from_segments([seg]) or {}
+            except Exception:
+                card = {}
+            return {"kind": "card", "mid": mid,
+                    "url": str(card.get("url") or ""),
+                    "title": str(card.get("title") or ""),
+                    "text": str(card.get("desc") or "")}
+    return {}
+
+
 def _quote_from_msg(d, max_chars: int) -> str:
     """把 get_msg 的返回整理成「谁 + 什么时候 + 说了什么」（单行）。"""
     if not isinstance(d, dict):
@@ -1510,6 +1562,14 @@ async def _reply_quote(event: MessageEvent, max_chars: int | None = None) -> str
             _mid = rid          # 少数适配器的 message_id 是字符串
         d = await get_bot().call_api("get_msg", message_id=_mid)
         out = _quote_from_msg(d, max_chars or QUOTE_MAX_CHARS)
+        # 2026-11-30：引用的是一条媒体（图/视频/语音/卡片/转发）→ 记下来，
+        # 主入口据此走「媒体搁置 + 后台 skill + 唤醒回答」。
+        try:
+            _qm = _quoted_media_of(d)
+            if _qm:
+                setattr(event, "_quoted_media", _qm)
+        except Exception:
+            pass
         # 把「被引用者 QQ」记在 event 上：`_quote_me()` 不再依赖适配器有没有给
         # `event.reply.sender`（NapCat 经常是空的，2026-11-26 互刷事故根因）。
         try:
@@ -2073,6 +2133,196 @@ def _media_hint(event) -> str:
 _DEBOUNCE_LAST: dict = {}
 
 
+# ================= 媒体搁置（2026-11-30） =================
+# 用户定的方案二：多媒体先搁置 → 引用原消息 ack「这条我正在看」→
+# 对应 skill 后台处理 → 处理完唤醒一轮对话引用原消息正式回答。
+_REPEAT_RE = re.compile(
+    r"(复读|重复(一遍|一下|一次)?|学(一遍|一下|着说)|再说一遍|念一遍|"
+    r"模仿(一遍|一下)?|用你的声音)")
+
+
+def _asks_repeat(text: str) -> bool:
+    return bool(_REPEAT_RE.search(str(text or "")))
+
+
+async def media_ack(bot, event, source_mid: str, *, text: str = "",
+                    kind: str = "") -> bool:
+    """引用原媒体发一句 ack（发送层统一走 `_safe_send`，失败不影响主流程）。"""
+    from services import media_tasks as _mt
+    body = text or _mt.ack_text(kind)
+    msg = body
+    try:
+        _sm = str(source_mid or "").strip()
+        if _sm.isdigit():
+            msg = MessageSegment.reply(int(_sm)) + body
+    except Exception:
+        msg = body
+    ok = await _safe_send(bot, event, msg)
+    if ok and source_mid:
+        try:
+            _found = _mt.find_active(f"group_{getattr(event, 'group_id', '')}",
+                                     str(source_mid))
+            if _found:
+                _mt.mark_acked(_found["id"], str(source_mid))
+        except Exception:
+            pass
+    return ok
+
+
+def _event_media_kind(event) -> str:
+    """这条消息本身是什么媒体（只认搁置要处理的那几种）。"""
+    try:
+        for s in event.get_message():
+            if s.type == "video":
+                return "video"
+            if s.type == "forward":
+                return "forward"
+            if s.type in ("json", "xml"):
+                _raw = str(s.data.get("data") or "")
+                if "multimsg" in _raw or "com.tencent.forward" in _raw:
+                    return "forward"
+                return "card"
+    except Exception:
+        return ""
+    return ""
+
+
+async def _media_defer_ingress(bot, event, text: str) -> bool:
+    """媒体搁置入口。返回 True = 这轮已经处理完（ack 已发），别再走模型。
+
+    两种来源：
+      ① 引用了某条媒体并 @/叫她 → 处理被引用的那条（语音要求「复读」才接）；
+      ② 她自己发了原生视频/卡片并 @/叫她 → 处理这条。
+    """
+    if not isinstance(event, GroupMessageEvent):
+        return False
+    try:
+        from services import media_tasks as _mt
+    except Exception:
+        return False
+    if not _mt.defer_enabled():
+        return False
+    gid = str(event.group_id)
+    sk = f"group_{gid}"
+    uid = str(event.user_id)
+    try:
+        addressed = bool(event.is_tome()) or _calls_me_by_name(text, sk, uid)
+    except Exception:
+        addressed = bool(event.is_tome())
+    if not addressed:
+        return False
+
+    qm = getattr(event, "_quoted_media", None) or {}
+    src = {}
+    if qm.get("mid"):
+        kind = str(qm.get("kind") or "")
+        if kind == "voice":
+            if not _asks_repeat(text):
+                return False          # 引用语音只是聊内容 → 走正常对话
+            kind = "repeat"
+        if kind not in ("image", "gif", "video", "card", "forward", "repeat"):
+            return False
+        src = dict(qm, kind=kind)
+    else:
+        kind = _event_media_kind(event)
+        if kind not in ("video", "card", "forward"):
+            return False
+        src = {"kind": kind, "mid": str(getattr(event, "message_id", "") or ""),
+               "url": "", "file": "", "title": "",
+               "text": (event.get_plaintext() or "")[:80]}
+        for s in event.get_message():
+            if s.type == "video":
+                src["url"] = str(s.data.get("url") or "")
+                src["file"] = str(s.data.get("file") or "")
+        if not src.get("mid"):
+            return False
+
+    _task = _mt.create(
+        kind=src["kind"], session_key=sk, mid=src["mid"], qq=uid,
+        name=display_name(event), gid=gid,
+        brief=str(src.get("title") or src.get("text") or "")[:60],
+        event=event, bot=bot)
+    if not _task:
+        return False                  # 并发满了 → 退回旧流程当场回
+    if _task.get("state") in ("done", "answered"):
+        # 这条媒体已经处理过（重复引用再问）：直接唤醒引用回答，
+        # 别再发一次 ack 然后没有任何下文。
+        try:
+            asyncio.create_task(_media_wake(dict(_task), force=True))
+        except Exception:
+            pass
+        return True
+    if _task.get("state") != "pending":
+        return True                   # 正在处理中：ack 已经发过，别重复刷
+    _mt.start(_task["id"])
+    await media_ack(bot, event, src["mid"], kind=src["kind"])
+
+    # 请求本身别再被当成普通消息回一遍：从当前段拿走 + 登记已处理。
+    try:
+        segments.drop(sk, str(getattr(event, "message_id", "") or ""))
+    except Exception:
+        pass
+    try:
+        _already_replied(sk, str(getattr(event, "message_id", "") or ""))
+    except Exception:
+        pass
+    logger.info(f"[MEDIA] 搁置 {src['kind']} #{src['mid']}（请求 "
+                f"#{getattr(event, 'message_id', '')}）→ ack 已发，后台处理")
+    try:
+        from services import media_skills
+        asyncio.create_task(media_skills.run_task(dict(_task), src, bot))
+    except Exception as e:
+        logger.warning(f"[MEDIA] 启动 skill 失败: {type(e).__name__}: {e}")
+    return True
+
+
+async def _media_wake(task: dict, *, force: bool = False) -> None:
+    """任务完成 → 唤醒一轮对话，让她引用原消息正式回答。
+
+    force=True：用户又明确问了一次已处理过的媒体，允许再唤醒一遍。
+    """
+    try:
+        from services import media_tasks as _mt
+        ev = task.get("event")
+        sk = str(task.get("session_key") or "")
+        bot = task.get("bot")
+        if ev is None or not sk or bot is None:
+            logger.warning(f"[MEDIA] 唤醒缺 event/bot（{task.get('id')}）")
+            return
+        if not force and _mt.is_answered(sk, str(task.get("mid") or "")):
+            return
+        try:
+            setattr(ev, "_media_wake", dict(task))
+        except Exception:
+            pass
+        text = _mt.wake_text(task)
+        ctx = []
+        try:
+            gid = str(getattr(ev, "group_id", "") or "")
+            if gid:
+                ctx = group_scene.history_lines(
+                    gid, mood_judge.CTX_LINES,
+                    exclude_mids={str(task.get("mid") or "")})
+        except Exception:
+            ctx = []
+        queue = session_queues[sk]
+        await queue.put((ev, text, ctx))
+        if sk not in session_workers or session_workers[sk].done():
+            session_workers[sk] = asyncio.create_task(_session_worker(bot, sk))
+        logger.info(f"[MEDIA] 唤醒一轮（{task.get('kind')} "
+                    f"#{task.get('mid')} → {sk}）")
+    except Exception as e:
+        logger.warning(f"[MEDIA] 唤醒失败: {type(e).__name__}: {e}")
+
+
+try:
+    from services import media_tasks as _media_tasks_mod
+    _media_tasks_mod.set_waker(_media_wake)
+except Exception as _mte:      # pragma: no cover - 启动期自检
+    logger.warning(f"[MEDIA] 唤醒回调注册失败: {type(_mte).__name__}: {_mte}")
+
+
+
 def _debounce_wait(session_key: str, event, text: str) -> tuple:
     """
     这批消息要等多久再处理，返回 (秒, 原因)。
@@ -2337,6 +2587,19 @@ async def _need_reply(event: MessageEvent) -> bool:
     #    注意：@ 她的图片走 active_vision（priority=5, block=True），不经过这里。
     if _media_only(event, text):
         _mkey = f"group_{event.group_id}" if isinstance(event, GroupMessageEvent) else ""
+        # 2026-11-30 媒体搁置：原生视频/卡片/转发 + @ / 叫她 → 让主入口去记账发 ack。
+        # （图片/动图由 vision_agent 的 active 规则先接走，走不到这里）
+        try:
+            from services import media_tasks as _mt_r
+            _k_own = _event_media_kind(event)
+            _addressed = bool(event.is_tome()) or (
+                bool(_mkey) and _calls_me_by_name(
+                    text, _mkey, str(event.user_id)))
+            if (_mkey and _k_own in ("video", "card", "forward")
+                    and _addressed and _mt_r.defer_enabled()):
+                return True
+        except Exception:
+            pass
         # 例外：他刚「空 @」过她（pending），紧接着补了个表情包 ——
         # 这就是他要给她看的东西，不回等于装死（用户 2026-11-19 实测：
         # 戳一下 → @ 一下 → 发个表情 → 她彻底不理了）。
@@ -2479,22 +2742,53 @@ async def _need_reply(event: MessageEvent) -> bool:
                 #    （引用她也为真，实测甚至「@ 别人」也出现过 True）。
                 #    旧写法只要 is_tome 就把 `_me` 插到最前 → 「萌萌香 @冬眠耗子」
                 #    被记成「→ 你」，她以为整段都在跟自己说话。
-                #    现在：@ 名单里真有她才算；@ 的是别人就保留别人；
-                #    一个 @ 都没有（纯引用/适配器兜底）才补她自己。
+                #    现在只认 @ 段里真有她；不含 @ 段的「叫她」靠喊名字，
+                #    「引用她」靠引用来源，is_tome 不再参与打标（2026-11-30）。
                 if _me in _atq:
                     _atq = [_me] + [q for q in _atq if q != _me]
-                elif not _atq and event.is_tome():
-                    _atq = [_me]
+                # 适配器没给 reply.sender 时，用取引用原文时记下的被引用者
+                # （`_reply_quote` 里 setattr(event, "_quote_qq", …)`）。
+                if not _rq:
+                    _rq = str(getattr(event, "_quote_qq", "") or "")
                 if _rq and _is_self_qq(_rq, event):
                     _rq = _me
+                # 👇 引用 ≠ 收件人（2026-11-30 用户）：
+                #    「别人引用了其他人的话 @她 / 叫她」= 拉着那句话题找她聊，
+                #    不是他去回被引用的那条。所以：@ > 喊她名字 > 引用，依次推。
+                #    以前 `to_qq=(@ 或 引用对方)`，引用对象会抢走「叫她」的标签。
+                _to_q = _atq[0] if _atq else ""
+                _to_why = "at" if _atq else ""
+                if (not _to_q
+                        and _calls_me_by_name(_t_own, f"group_{gid}", uid)):
+                    _to_q, _to_why = _me, "name"
+                # 引用块（〔引用 谁(尾号) HH:MM 的消息…〕）拆出「谁 + 原文」，
+                # 给群聊现场/审核 LLM 判引用语义用。
+                _qbody = ""
+                _qname = str(getattr(getattr(_rp, "sender", None), "card", "")
+                             or getattr(getattr(_rp, "sender", None),
+                                       "nickname", "") or "")
+                _qblk = _QUOTE_BLOCK.search(t)
+                if _qblk:
+                    _qb0 = _qblk.group(0)
+                    _qbody = (_qb0.split("：", 1)[1].rstrip("〕")
+                              if "：" in _qb0 else _qb0)[:160]
+                    if not _qname:
+                        _qnm = re.match(
+                            r"〔引用\s*(.+?)(?:\([^)]*\))?\s+\d{2}:\d{2}",
+                            _qb0)
+                        if _qnm:
+                            _qname = _qnm.group(1).strip()
                 _scene_meta = group_scene.observe(
                     gid,
                     mid=str(getattr(event, "message_id", "") or ""),
                     qq=uid,
                     name=profiles.call_of(uid, display_name(event), gid) or _label,
                     text=_t_own,
-                    to_qq=(_atq[0] if _atq else _rq),
-                    to_reason=("at" if _atq else ("reply" if _rq else "")),
+                    to_qq=_to_q,
+                    to_reason=_to_why,
+                    quote_qq=_rq,
+                    quote_name=_qname,
+                    quote_text=_qbody,
                     reply_mid=_rmid,
                     is_bot=False,
                     bot_qq=_me,
@@ -2504,13 +2798,16 @@ async def _need_reply(event: MessageEvent) -> bool:
                 #    那时候收发件人还没算出来（用户 2026-11-22：
                 #    「三方判心情 / 上下文分段都没用上收发件人标签」）。
                 try:
+                    _qk_s = ("me" if _rq and _rq == _me
+                             else ("other" if _rq else ""))
                     segments.set_addressee(
                         f"group_{gid}",
                         str(getattr(event, "message_id", "") or ""),
                         to_kind=str((_scene_meta or {}).get("to_kind") or ""),
                         to_name=str((_scene_meta or {}).get("to_name") or ""),
                         to_qq=str((_scene_meta or {}).get("to_qq") or ""),
-                        to_conf=float((_scene_meta or {}).get("to_conf") or 0.0))
+                        to_conf=float((_scene_meta or {}).get("to_conf") or 0.0),
+                        quote_kind=_qk_s, quote_name=_qname)
                 except Exception:
                     pass
                 # 👇 互动边（P1 / addressing §3.2）：高置信「谁 → 谁」落盘，
@@ -4189,7 +4486,8 @@ async def _(bot: Bot, event: MessageEvent):
     #   · 群聊：必须「引用回复那张卡片 + @她」才触发，避免群里随手转发就被开看。
     _wurl = _bili_url_in(text)
     _watch_ok = False
-    if _wurl:
+    # 引用了媒体（卡片/视频）就走下面「媒体搁置」那条路，别再双重排队。
+    if _wurl and not getattr(event, "_quoted_media", None):
         if isinstance(event, GroupMessageEvent):
             try:
                 if event.is_tome() and _bili_url_in(await _reply_quote(event)):
@@ -4300,6 +4598,15 @@ async def _(bot: Bot, event: MessageEvent):
                     f"[BURST] {_where} 近 {BURST_WINDOW_SEC:.0f}s 来了 {_n} 条，"
                     f"但队列里没有可清的（都在处理或都是 @）"
                 )
+
+    # ---------- 媒体搁置（2026-11-30）----------
+    # 引用媒体 / @ 她发原生视频卡片 → 记账 + ack，后台 skill 处理完再唤醒回答。
+    try:
+        if await _media_defer_ingress(bot, event, text):
+            return
+    except Exception as e:
+        logger.debug(f"[MEDIA] 搁置入口异常（按普通消息回）: "
+                     f"{type(e).__name__}: {e}")
 
     queue = session_queues[session_key]
     await queue.put((event, text, ctx))
@@ -4666,6 +4973,12 @@ def _is_mention_item(item, session_key: str = "") -> bool:
         ev, text, _ctx = item
     except Exception:
         return False
+    # 媒体任务唤醒轮必须留住（清队列时别把它当闲聊丢掉）
+    try:
+        if getattr(ev, "_media_wake", None):
+            return True
+    except Exception:
+        pass
     try:
         _tome = getattr(ev, "is_tome", None)
         if callable(_tome) and _tome():
@@ -4771,7 +5084,16 @@ async def _session_worker(bot: Bot, session_key: str):
         # [LAT] 一次回复的耗时拆解（用户 2026-11-24：回复等太久）
         _lat = {"t0": time.monotonic(), "seg": 0.0, "audit": 0.0, "llm": 0.0}
         _mid0 = str(getattr(item[0], "message_id", "") or "")
-        if _already_replied(session_key, _mid0):
+        # 👇 2026-11-30：识图/媒体消息触发的这一轮，记住原消息 mid —— 回复要引用它。
+        _vision_mid = str(getattr(item[0], "_vision_mid", "") or "")
+        # 👇 2026-11-30：媒体任务唤醒轮 —— 不复判重、不分段，直接用任务摘要回。
+        _wake = getattr(item[0], "_media_wake", None)
+        if _wake:
+            try:
+                delattr(item[0], "_media_wake")
+            except Exception:
+                pass
+        if not _wake and _already_replied(session_key, _mid0):
             logger.info(f"[DEDUP] {session_key} 消息 {_mid0} 已经处理过 → 跳过（防一张图回两条）")
             continue
         now_mono = time.monotonic()
@@ -4799,8 +5121,13 @@ async def _session_worker(bot: Bot, session_key: str):
         # 等「安静 SEGMENT_WAIT_SEC 秒」或「攒满 SEGMENT_MAX_SEC 秒」，
         # 把整段一起取走 —— 回复、心情判读、收发件人判断都用这一段。
         _seg_records = []
-        _seg_addressed = None
-        if session_key.startswith("group_"):
+        # 唤醒轮：她答应过要回，必须按「在叫她」处理 —— 否则群聊里会被当成
+        # 跟大家的闲聊，模型一沉默这条任务就永远没有下文。
+        _seg_addressed = True if _wake else None
+        _seg_vdesc_suffix = ""
+        if _wake:
+            ev, text, ctx = item
+        elif session_key.startswith("group_"):
             # 👇 2026-11-24：@ 她 / 喊她名字时不等满 SEGMENT_WAIT_SEC，
             #    只等一小会儿就开口 —— 被叫了还慢半拍是最明显的「反应慢」。
             _seg_fast = False
@@ -4833,6 +5160,7 @@ async def _session_worker(bot: Bot, session_key: str):
                 #    （2026-11-28 实测视觉丢失链）。段里有图片就把识别结果并进 text。
                 _item_text = str(item[1] or "")
                 _has_img = False
+                _seg_vdesc_suffix = ""
                 for _r in _seg_records:
                     _ev = _r.get("ev")
                     if _ev is not None and any(
@@ -4852,7 +5180,8 @@ async def _session_worker(bot: Bot, session_key: str):
                         except Exception:
                             _vdesc = ""
                     if _vdesc:
-                        text = f"{text}\n\n{_vdesc}"
+                        _seg_vdesc_suffix = f"\n\n{_vdesc}"
+                        text = f"{text}{_seg_vdesc_suffix}"
                 _gid_s = str(getattr(ev, "group_id", "") or "")
                 # 👇 上下文和判心情**同源同条数**（用户 2026-11-22）：
                 #    都读 group_scene 里「收发件人标签处理过的历史」，
@@ -5100,7 +5429,10 @@ async def _session_worker(bot: Bot, session_key: str):
                     # 👇 先让「审核 LLM」纠错/补齐硬逻辑，再组装现场
                     #    只审 大家/不确定/低置信 的消息；@/引用 不审。
                     #    失败/超时静默退回硬逻辑，不影响回复。
-                    if scene_auditor.enabled() and power_on("audit"):
+                    #    节能模式（audit 档关）：只审引用行——引用 ≠ 收件人，
+                    #    这三类语义只有 LLM 判得清，判错比多花一次审核更伤体验。
+                    _eco_audit = not power_on("audit")
+                    if scene_auditor.enabled():
                         _t_audit = time.monotonic()
                         try:
                             await asyncio.wait_for(
@@ -5108,12 +5440,49 @@ async def _session_worker(bot: Bot, session_key: str):
                                     _gid_now, bot_qq=_self_id_now,
                                     bot_name=_bot_name(_gid_now, _self_id_now),
                                     names=_scene_names(_gid_now),
+                                    only_quote=_eco_audit,
                                 ),
                                 timeout=max(2.0, scene_auditor.TIMEOUT + 1),
                             )
                         except Exception as e:
                             _warn_audit_wire("回复前审核", e)
                         _lat["audit"] = time.monotonic() - _t_audit
+                    # 👇 审核可能改写了本段行的收件人（引用语义只有 LLM 判得清）→
+                    #    分段行的 ⭐ /「→ X」跟着刷新；否则模型看到的还是硬逻辑旧标签
+                    #    （2026-11-30：标签 = 系统理解，必须和审核结果一致）。
+                    try:
+                        if _seg_records:
+                            _row_dirty = False
+                            for _r in _seg_records:
+                                _sm = group_scene.find_by_mid(
+                                    _gid_now, str(_r.get("mid") or ""))
+                                if not _sm:
+                                    continue
+                                _nk = str(_sm.get("to_kind") or "")
+                                _nn = str(_sm.get("to_name") or "")
+                                try:
+                                    _nc = float(_sm.get("to_conf") or 0.0)
+                                except Exception:
+                                    _nc = 0.0
+                                if (_nk != str(_r.get("to_kind") or "")
+                                        or _nn != str(_r.get("to_name") or "")
+                                        or abs(_nc - float(_r.get("to_conf") or 0.0)) > 1e-6):
+                                    _r["to_kind"] = _nk
+                                    _r["to_name"] = _nn
+                                    _r["to_conf"] = _nc
+                                    _row_dirty = True
+                            if _row_dirty:
+                                text = (segments.format(_seg_records)
+                                        + _seg_vdesc_suffix)
+                                _seg_addressed = any(
+                                    segments.is_addressed(r)
+                                    or _calls_me_by_name(
+                                        str(r.get("text") or ""), session_key,
+                                        str(r.get("uid") or ""))
+                                    for r in _seg_records)
+                    except Exception as e:
+                        logger.debug(f"[SCENE] 审核后刷新分段失败: "
+                                     f"{type(e).__name__}: {e}")
                     _snap = group_scene.snapshot(
                         _gid_now,
                         bot_qq=_self_id_now,
@@ -5253,6 +5622,7 @@ async def _session_worker(bot: Bot, session_key: str):
             # 这一段就是那个「按顺序拉」，产出交给 call_llm 当最高 recency 的数据块。
             _staged = ""
             _intent_now: dict = {}
+            _pl: dict = {}
             try:
                 from services import reply_pipeline
                 _pl = await reply_pipeline.build(
@@ -5399,9 +5769,18 @@ async def _session_worker(bot: Bot, session_key: str):
             try:
                 if _seg_records:
                     _mv = float(mood.get_mood(session_key).get("value") or 0.0) / 100.0
+                    # 段压缩：流水线已有的总结 + 她这条回了什么，只给下一轮检索
+                    # 补背景词用；没有总结/回复就留空（不为了压缩再多调一次模型）。
+                    _seg_sum = str((_pl or {}).get("summary") or "").strip()
+                    _seg_brief = "｜".join(
+                        x for x in (
+                            _seg_sum,
+                            (f"她回：{_myreply[:50]}" if _myreply else ""),
+                        ) if x)[:240]
                     segments.add_processed(
                         session_key, text, mood=_mood_label, value=_mv,
-                        addressee=("叫了她" if _seg_addressed else "大家"))
+                        addressee=("叫了她" if _seg_addressed else "大家"),
+                        brief=_seg_brief)
             except Exception as _se:
                 logger.debug(f"[SEGMENT] 存处理过的段失败: {type(_se).__name__}: {_se}")
 
@@ -5697,6 +6076,24 @@ async def _session_worker(bot: Bot, session_key: str):
                 logger.debug(f"[MEM] 写记忆失败: {e}")
 
             if parsed["silent"]:
+                # 唤醒轮答应过「看完再回你」：模型沉默也必须有个下文，
+                # 否则任务停在 done 再没人提（用户会以为她鸽了）。
+                if _wake:
+                    try:
+                        from services import media_tasks as _mt_w
+                        _t_w = _mt_w.get(str(_wake.get("id") or "")) or {}
+                        _d_w = str(_t_w.get("detail") or "").strip()
+                        _m_w = str(_t_w.get("mid") or "")
+                        if _d_w:
+                            _msg_w = _d_w[:150]
+                            if _m_w.isdigit():
+                                _msg_w = MessageSegment.reply(int(_m_w)) + _msg_w
+                            await bot.send(ev, _msg_w)
+                            _LAST_TOOL_SEND[session_key] = time.time()
+                            logger.info(f"[MEDIA] 唤醒轮沉默 → 直接发出摘要 #{_m_w}")
+                    except Exception as _we:
+                        logger.debug(f"[MEDIA] 唤醒兜底发送失败: "
+                                     f"{type(_we).__name__}: {_we}")
                 # 2026-11-25：区分「被 @ 却潜水」和「本来就不该回」。
                 # 以前两者都只打一行「潜水」，日志里看不出她是不是装死。
                 _addr = False
@@ -5730,6 +6127,12 @@ async def _session_worker(bot: Bot, session_key: str):
                         except Exception as _ae:
                             logger.debug(f"[AT] 兜底发送失败: {type(_ae).__name__}: {_ae}")
                 logger.info(f"[CHAT] {session_key} 潜水")
+                if _wake:
+                    try:
+                        from services import media_tasks as _mt_s
+                        _mt_s.answer(str(_wake.get("id") or ""))
+                    except Exception:
+                        pass
                 # 沉默也记一次「刚处理过」：安静状态下一批消息接连进来时，
                 # 别每条都立刻再调一次模型（REPLY_INTERVAL 至少隔一下）。
                 last = time.monotonic()
@@ -5960,21 +6363,40 @@ async def _session_worker(bot: Bot, session_key: str):
                 # 👇 2026-11-22「偶尔回复错人」：分段里可能有好几个人，
                 #    ev 是**最后一条**。如果这一轮是「有人 @ 了她、后面别人又聊了几句」，
                 #    自动引用最后一条就会引到别人身上。
-                #    所以优先引「这一段里最后一条真的 @ 了她」的消息。
-                _mens = [r for r in (_seg_records or []) if r.get("mentioned")]
+                _addressed_rows = [r for r in (_seg_records or [])
+                                   if segments.is_addressed(r)]
                 # ⚠️ 2026-11-27 用户真机：「我说了一句话，之前有个人 @ 她，
                 #    她接了我的话，却引用了上次 @ 那个人的消息」。
                 #    根因：这里无条件取「段内最后一条 @ 她的」，哪怕那之后别人
                 #    又说了话、她实际回的是后面那句 → 引用挂到旧 @ 上。
-                #    现在只有「@ 她的那条**就是最后一条**」才自动引用；
-                #    最后一条是「引用她」的，落到下面的 `ev.is_tome()` 分支引最后一条；
-                #    最后一条是别人普通插话 → 不自动引用（让模型自己写 `<reply:>`）。
-                _last_mid = str(((_seg_records or [])[-1] or {}).get("mid") or "")
-                if (_is_group and _mens
-                        and str(_mens[-1].get("mid") or "") == _last_mid):
+                # ⚠️ 2026-11-30 用户真机（反复）：「老是引用到下一句」。
+                #    一段里叠了两句 @ 时，正文常在答前一句，兜底再引最后一句
+                #    就成了「引到下一句」；`ev.is_tome()` 在 NapCat 上还会把
+                #    「@别人 / 引用她」也置真（CHANGELOG 第三十二轮实测），
+                #    兜底引用曾因此挂在段尾的普通消息上。
+                #    现在只给「唯一一条在叫她的消息、且它就是最后一条」自动引用；
+                #    多句 @ / 段尾是别人插话 → 不兜底，让模型自己写 `<reply:>`。
+                _last_row = (_seg_records or [{}])[-1] or {}
+                _last_mid = str(_last_row.get("mid") or "")
+                # 👇 2026-11-30 用户：「多媒体任务处理完唤醒后，回复没有引用，
+                #    消息刷远了大家不明白在回什么」。唤醒轮的段是空的，下面的
+                #    唯一被叫行 / 图片占位都兜不到 → 直接引任务那条 mid。
+                #    语音复读的成品已经引用过原消息（sent=True），不再挂第二个引用。
+                _wake_mid = str((_wake or {}).get("mid") or "") if _wake else ""
+                if (_is_group and _wake_mid
+                        and not (_wake.get("kind") == "repeat"
+                                 and _wake.get("sent"))):
+                    _auto_rid = _wake_mid
+                    _auto_call = str(_wake.get("name") or "")
+                elif _is_group and _vision_mid:
+                    # 识图旧链路：图可能已被后面的文字挤出段尾，仍引那张图。
+                    _auto_rid = _vision_mid
+                    _auto_call = ""
+                elif (_is_group and len(_addressed_rows) == 1
+                        and segments.is_addressed(_last_row)):
                     _auto_rid = _last_mid
-                    _auto_call = str(_mens[-1].get("name") or "")
-                elif _is_group and (ev.is_tome() or _pic_msg):
+                    _auto_call = str(_last_row.get("name") or "")
+                elif _is_group and _pic_msg:
                     _auto_rid = str(getattr(ev, "message_id", "") or "")
                     _auto_call = ""
                     if _pic_msg and _seg_records:
@@ -6034,11 +6456,17 @@ async def _session_worker(bot: Bot, session_key: str):
                                 _ri = int(_explicit_rid.lstrip("#"))
                             except Exception:
                                 _ri = 0
-                            if 1 <= _ri <= len(_valid_mids):
+                            # 行号要按**模型看到的那几行**映射；段被截断时
+                            # 展示行 ≠ 全量记录，用全量表会把引用错开几条
+                            # （用户 2026-11-30：「老是引用到下一句」）。
+                            _shown_mids = [str(r.get("mid") or "")
+                                           for r in segments.shown(_seg_records or [])
+                                           if r.get("mid")]
+                            if 1 <= _ri <= len(_shown_mids):
                                 logger.info(
                                     f"[REPLY] <reply:{_explicit_rid}> 是行号 → "
-                                    f"映射到消息 {_valid_mids[_ri - 1]}")
-                                _explicit_rid = _valid_mids[_ri - 1]
+                                    f"映射到消息 {_shown_mids[_ri - 1]}")
+                                _explicit_rid = _shown_mids[_ri - 1]
                             else:
                                 logger.warning(
                                     f"[REPLY] <reply:{_explicit_rid}> 不在这一段里 → "
@@ -6093,7 +6521,10 @@ async def _session_worker(bot: Bot, session_key: str):
                     if _is_group:
                         _g_limit = group_tuning.max_hanzi(session_key, OUT_BUBBLE_CHARS)
                         if not _long and hanzi_count(val) > _g_limit:
-                            if not at_names and not _explicit_rid:
+                            # 媒体唤醒 / 识图回复的引用要真挂到那条消息上：
+                            # 合并转发只能把「回复 @名字」写进卡片，看不出在回哪条。
+                            _keep_quote = bool(_auto_used and (_wake or _vision_mid))
+                            if not at_names and not _explicit_rid and not _keep_quote:
                                 if await _send_long_as_forward(
                                         bot, ev, val,
                                         reply_to=_auto_call if _auto_used else ""):
@@ -6253,6 +6684,12 @@ async def _session_worker(bot: Bot, session_key: str):
                 if not _done and _mid0:
                     _done = [_mid0]
                 _mark_replied_done(session_key, _done)
+                if _wake:
+                    try:
+                        from services import media_tasks as _mt_d
+                        _mt_d.answer(str(_wake.get("id") or ""))
+                    except Exception:
+                        pass
 
             # 👇 把她自己这一轮说的话也写进群聊上下文。
             #    不写的话，下一轮她完全看不到自己刚说过什么 → 会重复、会自相矛盾。
@@ -9103,6 +9540,86 @@ register_tool(
     _tool_recall,
     # 群聊也要能查记忆（「你还记得上次说的那件事吗」大多发生在群里）
     scope=("private", "group"),
+)
+
+
+# ================= 档案 / 好感区检索（2026-11-30） =================
+# 和记忆区分开构建：这里查「这个人是谁 / 关系怎样 / 相处经验」，
+# 数据源是 data/profiles，不碰 memdb。含好感阈值清洗与目录/详情两层。
+async def _tool_profile_search(args: dict) -> str:
+    qq = str(llm_mod.TOOL_CTX.get("speaker_qq") or "")
+    if not is_owner(qq):
+        return "这个能力只有主人能用。"
+    from services import profile_zone
+    _ev = llm_mod.TOOL_CTX.get("event")
+    _gid = str(getattr(_ev, "group_id", "") or "")
+    target = str(args.get("target") or "").strip()
+    if target:
+        _qq = await _resolve_target_qq(target)
+        if not _qq:
+            return f"没找到「{target}」这个人。"
+        d = profile_zone.detail(_qq, gid=_gid)
+        if not d:
+            return f"「{target}」还没有可用的档案。"
+        lines = [f"{d['name']}（{d['stage']}）" +
+                 (f"，称呼：{d['call_name']}" if d.get("call_name") else "")]
+        for key, label in (("impression", "印象"), ("identity", "身份"),
+                           ("personality", "性格"), ("scenario", "近期场景"),
+                           ("topic", "群内备注"), ("bond_word", "关系词")):
+            if d.get(key):
+                lines.append(f"· {label}：{str(d[key])[:160]}")
+        for n in (d.get("notes") or [])[:4]:
+            lines.append(f"· 相处：{str(n)[:120]}")
+        return "\n".join(lines)
+    query = str(args.get("query") or "").strip()
+    if not query:
+        items = profile_zone.catalog(gid=_gid, limit=8)
+        return ("档案目录（按好感）：\n" + "\n".join(
+            f"{i}. {it['summary']}" for i, it in enumerate(items, 1))
+        ) if items else "档案区还是空的。"
+    _amin = args.get("min_affinity")
+    _amax = args.get("max_affinity")
+    try:
+        _amin = None if _amin is None else float(_amin)
+        _amax = None if _amax is None else float(_amax)
+    except Exception:
+        _amin = _amax = None
+    items = profile_zone.search(query, gid=_gid, affinity_min=_amin,
+                                affinity_max=_amax, top=6)
+    if not items:
+        return "档案区没找到相关的人（可以换个词，或用 catalog 看目录）。"
+    body = profile_zone.render(items)
+    return body + "\n（要看某人的详情：target 传名字或 QQ）"
+
+
+register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "profile_search",
+            "description": (
+                "查档案/好感区（关于「这个人是谁、关系怎样、相处经验」）。"
+                "和查事件的记忆区（recall）分开：这里不查发生过什么，只查人和关系。"
+                "不传 target 时按语义检索（如「谁喜欢猫」「最近谁不太高兴」），"
+                "传 target 则展开某个人的详情（名字或 QQ）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string",
+                              "description": "语义检索词；空着则返回档案目录"},
+                    "target": {"type": "string",
+                               "description": "要看详情的人（名字或 QQ），可选"},
+                    "min_affinity": {"type": "number",
+                                     "description": "好感下限 -1~1，可选"},
+                    "max_affinity": {"type": "number",
+                                     "description": "好感上限 -1~1，可选"},
+                },
+            },
+        },
+    },
+    _tool_profile_search,
+    scope=("private", "group"),   # handler 内再限主人
 )
 
 

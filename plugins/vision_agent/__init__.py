@@ -642,6 +642,39 @@ caption_image = describe_image_bytes
 analyze_image = describe_image_bytes
 
 
+async def describe_remote(image_bytes: bytes, *, url: str = "",
+                          hint: str = "") -> dict:
+    """给「引用了一条图片」用：同一套识别 + 多源核验，返回 recognize 的 dict。
+
+    和 `process_image` 的区别：不碰 chat 队列、不判收件人、不落盘，
+    纯粹「图 → 描述/证据」。GIF 同样先抽帧拼图。
+    """
+    data = bytes(image_bytes or b"")
+    if not data:
+        return {}
+    is_gif = data[:6] in (b"GIF87a", b"GIF89a")
+    vl_data = data
+    if is_gif:
+        try:
+            from services.vision_verify import gif_grid
+            vl_data = gif_grid(data) or data
+        except Exception as e:
+            logger.debug(f"[VISION] describe_remote 抽帧失败: {e}")
+
+    async def _vl(prompt: str, max_tokens: int = 200) -> str:
+        return await _vl_describe(vl_data, prompt, max_tokens=max_tokens,
+                                  url="" if is_gif else url)
+
+    try:
+        from services.vision_verify import recognize
+        return await recognize(data, _vl, url=url, hint=hint,
+                               is_gif=is_gif, vl_bytes=vl_data) or {}
+    except Exception as e:
+        logger.warning(f"[VISION] describe_remote 失败: "
+                       f"{type(e).__name__}: {e}")
+        return {}
+
+
 # ================= 视觉处理核心 =================
 async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
                         reply: bool = True):
@@ -658,10 +691,58 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     if img_url and not (seg.data.get("url") or "").strip():
         seg.data["url"] = img_url
 
+    # 👇 2026-11-30 媒体搁置（用户定的方案二）：被 @ / 叫名字看图时，
+    #    先记一条任务 + 引用原消息回「这条图我正在看」，
+    #    识完图**不抢着回**，交给唤醒轮引用原消息正式回答。
+    #    并发超额（create 返回空）→ 退回旧流程，当场回。
+    _mtask = {}
+    _msg_mid = str(getattr(event, "message_id", "") or "")
+    _is_group = isinstance(event, GroupMessageEvent)
+    _tome = bool(event.is_tome()) if _is_group else False
+    _byname = False
+    _nick0 = (event.sender.card or event.sender.nickname
+              or str(event.user_id))
+    try:
+        from services import media_tasks as _mt
+        if _is_group and _mt.defer_enabled() and not _tome and reply:
+            from plugins.chat import _calls_me_by_name as _cmn
+            _byname = _cmn(event.get_plaintext() or "", session_key,
+                           str(event.user_id))
+    except Exception:
+        pass
+    if _is_group and _msg_mid and (_tome or _byname) and reply:
+        try:
+            from services import media_tasks as _mt2
+            _f0 = str(seg.data.get("file") or "").lower()
+            _k0 = "gif" if _f0.endswith(".gif") else "image"
+            _mtask = _mt2.create(
+                kind=_k0, session_key=session_key, mid=_msg_mid,
+                qq=str(event.user_id), name=_nick0,
+                gid=str(event.group_id), event=event, bot=bot)
+            if _mtask:
+                _mt2.start(_mtask["id"])
+                from plugins.chat import media_ack as _mack
+                await _mack(bot, event, _msg_mid, kind=_k0)
+                from services import segments as _sg0
+                _sg0.set_media(session_key, _msg_mid, kind=_k0, state="running")
+                logger.info(f"[MEDIA] 搁置识图 #{_msg_mid}（{_k0}）→ "
+                            f"ack 已发，识完走唤醒轮")
+        except Exception as _me:
+            logger.debug(f"[MEDIA] 记账失败，退回当场回: {type(_me).__name__}: {_me}")
+            _mtask = {}
+
     image_data = await _fetch_image_bytes(bot, event, seg)
     if not image_data:
         logger.error("❌ [VISION] 图片取不到（url / get_image / 本地文件都失败）")
         _mark_image_result(session_key, event, False)
+        if _mtask:
+            # 已经 ack 过「正在看」：必须有个下文，让她直说没弄明白。
+            try:
+                from services import media_tasks as _mtf
+                _mtf.finish(_mtask["id"], "（图片没取下来，链接可能已经过期）",
+                            ok=True)
+            except Exception:
+                pass
         return
 
     _t_vision = time.monotonic()
@@ -871,15 +952,25 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
         #    no_audit=True：占位没有字可判收件人，不进审核（省一次调用）。
         try:
             from services import group_scene as _gs
+            _bot_qq0 = identity_mod.canonical(
+                str(getattr(event, "self_id", "") or ""))
             _gs.observe(
                 gid, mid=str(getattr(event, "message_id", "") or ""),
                 qq=uid, name=nickname, text=_brief,
+                to_qq=_bot_qq0 if (_tome or _byname) else "",
+                to_reason="at" if (_tome or _byname) else "",
                 reply_mid=str(getattr(getattr(event, "reply", None),
                                       "message_id", "") or ""),
                 is_bot=False,
-                bot_qq=identity_mod.canonical(str(getattr(event, "self_id", "") or "")),
+                bot_qq=_bot_qq0,
                 no_audit=not _need_audit,
             )
+            # 2026-11-30：@ 她的图在旧链路里没有收件人 → 标签「→ 大家」。
+            # 这里回填一次（摘要 + 「→ 你」），历史/判心情/唤醒轮看到同一份。
+            if _tome or _byname:
+                _gs.update_media(gid, _msg_mid, text=_brief,
+                                 to_kind="bot", to_name="你",
+                                 to_qq=_bot_qq0, to_conf=0.99, to_reason="at")
         except Exception:
             pass
 
@@ -907,12 +998,51 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
                 recent_group_msgs[gid].pop()
         ctx = list(recent_group_msgs[gid])[-6:] or None
 
+    # 👇 2026-11-30：图片标签统一带摘要（不论搁置与否）。
+    #    段里那一行不再只是「[图片]」，她的上下文能看到「【图片消息·看完了】…」。
+    if _is_group and _msg_mid:
+        try:
+            from services import segments as _sg1
+            _sg1.set_media(session_key, _msg_mid,
+                           kind=("gif" if _is_gif else "image"),
+                           state="done", brief=_brief)
+        except Exception:
+            pass
+
+    # 👇 搁置任务：识完 → 落摘要 → 唤醒轮引用原消息正式回答，这次不入队。
+    if _mtask:
+        _detail = desc or ""
+        try:
+            from services import vision_report as _vr4
+            _tx = _vr4.text_of(_rep) if _rep else ""
+            if _tx:
+                _detail += f"\n图里的文字：{_tx[:600]}"
+        except Exception:
+            pass
+        if report:
+            _detail = (f"{report}\n{_detail}" if _detail else report)[:1200]
+        try:
+            from services import media_tasks as _mt3
+            # 识别为空也要 ok=True：ack 已经发过「正在看」，唤醒轮让她
+            # 按 wake_text 里的兜底话术直说「这个我没弄明白」。
+            _mt3.finish(_mtask["id"], _detail or _brief, ok=True)
+            logger.info(f"[MEDIA] 识图完成 #{_msg_mid} → 唤醒轮回答"
+                        f"（{len(_detail or _brief)} 字摘要）")
+        except Exception as _fe:
+            logger.debug(f"[MEDIA] finish 失败: {type(_fe).__name__}: {_fe}")
+        return
+
     if not reply:
         # 只看不回：识别结果已经写进 recent_group_msgs + 落盘了，
         # 后面聊天她"记得"这张图，但**不会为这张图单独开口**。
         logger.info("[VISION] 只看不回（没喊她名字）→ 已写入上下文，不进回复队列")
         return
 
+    try:
+        # 回复这一轮要引用这张图/视频：图可能被后面的文字挤出段尾，chat 靠这个 mid 兜底。
+        setattr(event, "_vision_mid", _msg_mid)
+    except Exception:
+        pass
     queue = session_queues[session_key]
     await queue.put((event, fake_text, ctx))
 

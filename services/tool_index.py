@@ -1,0 +1,210 @@
+# services/tool_index.py
+"""工具检索索引：和记忆语料完全分开的一份「工具文档库」。
+
+2026-11-30 用户：「工具做 RAG 检索动态调用，要和现有语料分开构建，工具用单独的。」
+所以这里只做三件事，不读任何用户内容：
+
+  · 建：工具文档（描述 + 别名 + 触发词）按 `TOOLS_SPEC` 指纹懒建索引，
+        注册表变了才重建；常驻内存、不落盘、不增量写库；
+  · 查：词面分（别名 ×3 / 触发词 ×2 / 描述二元组 ×1）+ 全库 IDF 加权。
+        IDF 在全量工具上算，不受本轮「可用性过滤」影响 —— 否则同一句话
+        在两轮里排出不同名次；
+  · 降级：索引建不起来 / 打分出错 → 退回纯词面序，检索挂了不许影响聊天。
+
+调用方（llm.tools_for）负责 scope / 黑名单 / 可用性过滤和协议工具常挂，
+这里只回答「给定的候选里，哪几个跟这句话最相关、各几分」。
+"""
+import math
+import re
+from collections import defaultdict
+
+_ASCII_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+# 检索停用词：这些二元组几乎每句都有，留着只会把无关工具顶上来
+# （「今天运势怎么样」曾因此给 set_call 加分：它的描述里有「怎么叫」）。
+_STOP = {
+    "怎么", "什么", "这个", "那个", "这些", "那些", "一下", "时候", "可以",
+    "一个", "我们", "你们", "他们", "自己", "东西", "就是", "还是", "不是",
+    "没有", "如果", "因为", "所以", "但是", "然后", "现在", "知道", "帮我",
+    "给我", "告诉", "觉得", "应该", "真的", "有点", "这样", "那样",
+}
+
+# 工具名别名（×3）。没列的工具只靠触发词和描述词打分，不会挂不上。
+_ALIAS = {
+    "sing": "唱歌 点歌 来一首",
+    "remember": "记住 记一下 帮我记",
+    "recall": "回忆 记忆 想起来 上次 之前",
+    "vision_source": "图片出处 以图搜图 这图哪来的",
+    "video_understand": "视频内容 看懂视频",
+    "web_fetch": "网页 链接 搜索 查资料",
+    "profile_card": "档案卡 印象卡 资料卡",
+    "profile_update": "改档案 更新档案",
+    "profile_search": "档案 好感 关系 印象 谁喜欢",
+    "set_call": "称呼 怎么叫 外号 改称呼",
+    "lore_add": "设定 世界观 设定集",
+    "sticker_save": "表情包 存表情 收藏表情",
+    "daily_luck": "运势 抽签 运气 吉凶",
+    "girls_2d": "二次元图片 来张图 涩图",
+    "rollpig": "摇猪 骰子 随机数",
+    "steam_judge": "steam 游戏评测 值不值",
+    "petpet": "摸摸 摸头 拍一拍 揉一揉",
+    "api_usage": "额度 用量 花费 token",
+    "hash_decode": "哈希 md5 base64 解码 解密",
+    "chat_switch": "安静 休息 别说话",
+}
+
+# 触发词（×2）。
+_KEYWORDS = {
+    "sing": "唱 歌 来一首 唱一个 点播",
+    "remember": "记住 别忘 记下来 帮我记",
+    "recall": "记得 还记得 说过 提过 回想",
+    "vision_source": "出处 哪来的 搜图 识别 什么图",
+    "video_understand": "视频 看看 解析 讲了什么",
+    "web_fetch": "搜 查 找 链接 网址 资料 新闻",
+    "profile_card": "档案 资料 名片 印象",
+    "profile_update": "档案 更新 改 补充",
+    "profile_search": "档案 好感 关系 印象 熟人 谁 认识 喜欢",
+    "set_call": "称呼 叫 外号 别名",
+    "lore_add": "设定 世界观 设定集 补充设定",
+    "sticker_save": "表情 表情包 存 收藏",
+    "daily_luck": "运势 抽签 运气 好运 吉凶",
+    "girls_2d": "图 图片 二次元 来一张",
+    "rollpig": "猪 摇 骰子 随机 转",
+    "steam_judge": "steam 游戏 评测 好不好玩 值不值",
+    "petpet": "摸 拍 揉 头 贴贴",
+    "api_usage": "额度 用量 花了 多少 token",
+    "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
+    "chat_switch": "安静 闭嘴 休息 别回",
+}
+
+# kind → 加分工具（atmosphere 意图类型透传进工具检索）。
+_KIND_BOOST = {
+    "ask": ("recall", "web_fetch", "vision_source", "video_understand",
+            "profile_card", "api_usage", "hash_decode", "steam_judge", "daily_luck"),
+    "command": ("sing", "petpet", "rollpig", "sticker_save", "girls_2d",
+                "set_call", "remember", "web_fetch", "daily_luck"),
+    "vent": ("petpet", "sticker_save"),
+}
+
+# 建好的索引：{"fp": 指纹, "docs": {工具名: 词集}, "idf": {词: 权重}}
+_CACHE: dict = {"fp": None, "docs": {}, "idf": {}}
+
+
+def words(text: str) -> set:
+    """检索用词：英文词 + 中文二元组（「一」「个」这类停用词剔掉）。"""
+    t = str(text or "").lower()
+    out = set(_ASCII_RE.findall(t))
+    for run in _CJK_RE.findall(t):
+        for i in range(len(run) - 1):
+            w = run[i:i + 2]
+            if w not in _STOP:
+                out.add(w)
+    return out
+
+
+def _alias_of(spec: dict) -> str:
+    """别名：内置表 + 注册时自带的 `_alias`（自己写的工具靠这个进索引）。"""
+    name = str((spec.get("function") or {}).get("name") or "")
+    return (_ALIAS.get(name, "") + " " + str(spec.get("_alias") or "")).strip()
+
+
+def _keywords_of(spec: dict) -> str:
+    """触发词：内置表 + 注册时自带的 `_keywords`。"""
+    name = str((spec.get("function") or {}).get("name") or "")
+    return (_KEYWORDS.get(name, "") + " " + str(spec.get("_keywords") or "")).strip()
+
+
+def _doc_words(spec: dict) -> set:
+    fn = spec.get("function") or {}
+    return words(str(fn.get("description") or "") + " "
+                 + _alias_of(spec) + " " + _keywords_of(spec))
+
+
+def trigger_score(query: str, spec: dict) -> float:
+    """别名 ×3 / 触发词 ×2 的子串命中分（不含描述词和 kind）。
+
+    「现有工具能不能干这件事」的查重只认这一档：描述里的通用词
+    （用户/文本/输出…）在长句上会累出假命中，把新工具全拦住。
+    """
+    q = str(query or "").lower()
+    score = 0.0
+    for w in _alias_of(spec).split():
+        if w and w in q:
+            score += 3
+    for w in _keywords_of(spec).split():
+        if w and w in q:
+            score += 2
+    return score
+
+
+def _fingerprint(corpus: list) -> tuple:
+    out = []
+    for s in corpus:
+        fn = s.get("function") or {}
+        out.append((str(fn.get("name") or ""), str(fn.get("description") or ""),
+                    str(s.get("_alias") or ""), str(s.get("_keywords") or "")))
+    return tuple(sorted(out))
+
+
+def _ensure(corpus: list) -> dict:
+    fp = _fingerprint(corpus)
+    if _CACHE["fp"] == fp:
+        return _CACHE
+    docs = {}
+    df = defaultdict(int)
+    for s in corpus:
+        name = str((s.get("function") or {}).get("name") or "")
+        if not name:
+            continue
+        ws = _doc_words(s)
+        docs[name] = ws
+        for w in ws:
+            df[w] += 1
+    n = max(1, len(docs))
+    _CACHE["fp"] = fp
+    _CACHE["docs"] = docs
+    _CACHE["idf"] = {w: math.log(1 + n / c) for w, c in df.items()}
+    return _CACHE
+
+
+def _score(query: str, qw: set, spec: dict, kind: str) -> float:
+    """别名词 ×3、触发词 ×2、描述词 ×1，意图 kind 再补一点。
+
+    别名/触发词按「子串」命中（中文单字如 查/摸/唱 才有用），
+    描述词用二元组求交（避免「一」「个」这类单字噪声）。
+    """
+    fn = spec.get("function") or {}
+    name = str(fn.get("name") or "")
+    score = trigger_score(query, spec)
+    score += len(qw & words(fn.get("description") or ""))
+    # 只给「已经有词命中」的工具加分：没命中的保持 0，不靠 kind 把无关工具顶上来
+    if score > 0 and kind and name in _KIND_BOOST.get(kind, ()):
+        score += 1.5
+    return score
+
+
+def search(items: list, query: str, kind: str = "",
+           corpus=None) -> tuple:
+    """给候选工具打分排序，返回 ([(原序, spec, 分)], "idf"|"lex")。
+
+    items：本轮过滤后的候选 [(原序, spec)]；
+    corpus：全量工具（算 IDF 用）；不传就只看候选本身。
+    """
+    q = str(query or "").lower()
+    qw = words(q)
+    base = [(i, s, _score(q, qw, s, kind)) for i, s in items]
+    lex = sorted(base, key=lambda it: (-it[2], it[0]))
+    if not qw:
+        return lex, "lex"
+    try:
+        idx = _ensure(list(corpus if corpus is not None
+                           else [s for _, s in items]))
+        docs, idf = idx["docs"], idx["idf"]
+        out = []
+        for i, s, sc in base:
+            name = str((s.get("function") or {}).get("name") or "")
+            ws = docs.get(name) or _doc_words(s)
+            out.append((i, s, sc + sum(idf.get(w, 0.0) for w in qw & ws)))
+        return sorted(out, key=lambda it: (-it[2], it[0])), "idf"
+    except Exception:
+        return lex, "lex"

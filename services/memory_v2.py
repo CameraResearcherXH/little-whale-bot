@@ -633,6 +633,12 @@ def recall(
     max_age_days: float = 0.0,
     gid: str = "",
     mark_hit: bool = True,
+    ts_range=None,
+    valence_min=None,
+    valence_max=None,
+    mood_dir: str = "",
+    affinity_min=None,
+    affinity_max=None,
 ) -> list[dict]:
     """
     检索相关记忆：BM25 + 说话人加权 + 重要性 + 情绪刻痕 + 遗忘曲线。
@@ -650,7 +656,54 @@ def recall(
       ⚠️ 只有「真的要注入 prompt」时才该计命中。目录浏览（recall_catalog）
         和翻页不算 —— 否则「越常被翻目录的记忆越不遗忘」，
         遗忘曲线会被自己的检索行为污染（2026-11-17 审计）。
+
+    2026-11-30（用户：「时间维度和情感阈值维度清洗」）：
+      ts_range / valence_min / valence_max / mood_dir 不传时，从查询里的
+      时间词（昨天/前天上午/上周…）和显式情绪短语（开心的事/难过的事）
+      自动推出；affinity_min/max 按 about_qq 的好感阈值过滤。
+      这些都是**过滤**，查询里没提就不生效。
     """
+    # ---- 查询侧结构化意图（时间 / 情绪阈值）----
+    _q = str(query or "")
+    if ts_range is None:
+        try:
+            ts_range = parse_time_expression(_q)
+        except Exception:
+            ts_range = None
+    if ts_range:
+        # 时间词不参与关键词匹配（「昨天」不该被当成主题词）
+        _q = strip_time_words(_q) or _q
+    if valence_min is None and valence_max is None:
+        try:
+            from . import rag_labels
+            _emo = rag_labels.emotion_intent(_q)
+            valence_min = _emo.get("valence_min")
+            valence_max = _emo.get("valence_max")
+        except Exception:
+            pass
+    _aff = (affinity_min is not None or affinity_max is not None)
+    _aff_of = None
+    if _aff:
+        try:
+            from . import profiles as _pf
+            _aff_of = _pf.affinity_now
+        except Exception:
+            _aff = False
+
+    def _clean(hits):
+        if not (ts_range or valence_min is not None or valence_max is not None
+                or mood_dir or _aff):
+            return hits
+        try:
+            from . import rag_labels
+            return rag_labels.clean_hits(
+                hits, ts_range=ts_range, valence_min=valence_min,
+                valence_max=valence_max, mood_dir=mood_dir,
+                affinity_min=affinity_min, affinity_max=affinity_max,
+                affinity_of=_aff_of)
+        except Exception:
+            return hits
+
     limit = int(limit or RET_EVIDENCE_MAX)
     _t0 = time.time()
     if BACKEND == "sqlite":
@@ -659,13 +712,15 @@ def recall(
         _cand = max(limit, limit * max(1, int(MMR_CAND or 1)))
         if PLANNER:
             _rows = memdb.recall_planned(
-                query, limit=_cand, speaker_qq=speaker_qq,
+                _q, limit=_cand, speaker_qq=speaker_qq,
                 min_score=min_score, max_age_days=max_age_days,
-                gid=gid, mark_hit=False)
+                gid=gid, ts_range=ts_range, valence_min=valence_min,
+                valence_max=valence_max, mark_hit=False)
         else:
-            _rows = memdb.recall(query, limit=_cand, speaker_qq=speaker_qq,
+            _rows = memdb.recall(_q, limit=_cand, speaker_qq=speaker_qq,
                                  min_score=min_score, max_age_days=max_age_days,
                                  gid=gid, mark_hit=False)
+        _rows = _clean(_rows or [])
         _pairs = [(float((r or {}).get("score") or 0.0), r) for r in (_rows or [])]
         _picked = _diversify(_pairs, limit)
         if _picked and mark_hit:
@@ -694,8 +749,14 @@ def recall(
     docs = [d for d in docs
             if not is_noise(d.get("summary") or "")
             and group_ok(d.get("summary") or "", gid)]
+    docs = _clean(docs)
 
-    qt = tokenize(query)
+    qt = tokenize(_q)
+    try:
+        from . import rag_labels
+        qt = qt + [t for t in rag_labels.expand_terms(qt) if t not in qt]
+    except Exception:
+        pass
     bm25 = _bm25_scores(qt, docs)
     # 如果 query 太短没命中，也允许"未命中但重要"的记忆带一点分
     now = time.time()

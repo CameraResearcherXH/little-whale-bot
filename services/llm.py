@@ -21,6 +21,7 @@ from .persona import persona_for, persona_name
 from . import attention, conv_state, expression, chat_switch, ctx_budget, diag
 from .memory import add_memory
 from . import agent_client, group_tuning, memory_v2, mood, profiles, group_scene
+from . import tool_index as _tool_index
 from .prompt_builder import PERSONA_RULE, build_packet, recall_hits
 from .web_search import fetch_web_search
 
@@ -223,6 +224,11 @@ def unavailable_hint() -> str:
 # 3 → 6：现在多了 napcat_help / napcat_call 这种「先看说明再动手」的两段式，
 # 3 轮不够（menu → help → call 就没了，她连开口的机会都没有）。
 MAX_TOOL_TURNS = tuning.i("MAX_TOOL_TURNS")
+# 工具「唤醒」续跑（2026-11-30，参考 Qoder 的工具回灌再叫模型）：
+#   工具 handler 在 TOOL_CTX["wake_text"] 里留一句「下一步做什么」，
+#   模型停在文字上不继续时，替它把这句话回灌再跑一轮 —— 一件事有头有尾。
+#   只允许 WAKE_MAX 次，且和 MAX_TOOL_TURNS 共用同一轮预算，不会无限续。
+WAKE_MAX = tuning.i("WAKE_MAX")
 # 工具执行时需要的运行时上下文（bot / event / speaker_qq），由 chat 插件在调用前塞进来。
 #
 # ⚠️ 必须是「每个协程自己一份」，不能是普通全局 dict：
@@ -433,80 +439,6 @@ CTX_HARD_CAP = tuning.i("CTX_HARD_CAP")
 is_long_doc = _ld.is_long_doc
 
 
-_TOOL_ASCII_RE = re.compile(r"[a-z0-9_]{2,}")
-_TOOL_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
-
-
-def _tool_words(s: str) -> set:
-    """检索用词：英文词 + 中文二元组。
-
-    原来按单字重合打分（「一」「个」全命中），中文工具挑选几乎随机；
-    词级之后「来一首」才分得清唱歌，「摸头」才分得清 petpet。
-    """
-    t = str(s or "").lower()
-    out = set(_TOOL_ASCII_RE.findall(t))
-    for run in _TOOL_CJK_RE.findall(t):
-        for i in range(len(run) - 1):
-            out.add(run[i:i + 2])
-    return out
-
-
-# 工具名别名（×3）。没列的工具只靠触发词和描述词打分，不会挂不上。
-_TOOL_ALIAS = {
-    "sing": "唱歌 点歌 来一首",
-    "remember": "记住 记一下 帮我记",
-    "recall": "回忆 记忆 想起来 上次 之前",
-    "vision_source": "图片出处 以图搜图 这图哪来的",
-    "video_understand": "视频内容 看懂视频",
-    "web_fetch": "网页 链接 搜索 查资料",
-    "profile_card": "档案卡 印象卡 资料卡",
-    "profile_update": "改档案 更新档案",
-    "set_call": "称呼 怎么叫 外号 改称呼",
-    "lore_add": "设定 世界观 设定集",
-    "sticker_save": "表情包 存表情 收藏表情",
-    "daily_luck": "运势 抽签 运气 吉凶",
-    "girls_2d": "二次元图片 来张图 涩图",
-    "rollpig": "摇猪 骰子 随机数",
-    "steam_judge": "steam 游戏评测 值不值",
-    "petpet": "摸摸 摸头 拍一拍 揉一揉",
-    "api_usage": "额度 用量 花费 token",
-    "hash_decode": "哈希 md5 base64 解码 解密",
-    "chat_switch": "安静 休息 别说话",
-}
-
-# 触发词（×2）。
-_TOOL_KEYWORDS = {
-    "sing": "唱 歌 来一首 唱一个 点播",
-    "remember": "记住 别忘 记下来 帮我记",
-    "recall": "记得 还记得 说过 提过 回想",
-    "vision_source": "出处 哪来的 搜图 识别 什么图",
-    "video_understand": "视频 看看 解析 讲了什么",
-    "web_fetch": "搜 查 找 链接 网址 资料 新闻",
-    "profile_card": "档案 资料 名片 印象",
-    "profile_update": "档案 更新 改 补充",
-    "set_call": "称呼 叫 外号 别名",
-    "lore_add": "设定 世界观 设定集 补充设定",
-    "sticker_save": "表情 表情包 存 收藏",
-    "daily_luck": "运势 抽签 运气 好运 吉凶",
-    "girls_2d": "图 图片 二次元 来一张",
-    "rollpig": "猪 摇 骰子 随机 转",
-    "steam_judge": "steam 游戏 评测 好不好玩 值不值",
-    "petpet": "摸 拍 揉 头 贴贴",
-    "api_usage": "额度 用量 花了 多少 token",
-    "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
-    "chat_switch": "安静 闭嘴 休息 别回",
-}
-
-# kind → 加分工具（atmosphere 意图类型透传进工具检索）。
-_TOOL_KIND_BOOST = {
-    "ask": ("recall", "web_fetch", "vision_source", "video_understand",
-            "profile_card", "api_usage", "hash_decode", "steam_judge", "daily_luck"),
-    "command": ("sing", "petpet", "rollpig", "sticker_save", "girls_2d",
-                "set_call", "remember", "web_fetch", "daily_luck"),
-    "vent": ("petpet", "sticker_save"),
-}
-
-
 def _tool_query_of(text: str) -> str:
     """从「整段群聊」里取最后一条真人消息当检索词（不然会拿提示语去匹配工具）。
 
@@ -533,28 +465,6 @@ def _tool_query_of(text: str) -> str:
     if ("→" in t or "#" in t or re.search(r"\(\d{4,}\)", t)) and ("：" in t or ": " in t):
         t = re.split(r"[:：]\s*", t, maxsplit=1)[-1]
     return t.strip()[:60]
-
-
-def _tool_score(q: str, qw: set, spec: dict, kind: str = "") -> float:
-    """别名词 ×3、触发词 ×2、描述词 ×1，意图 kind 再补一点。
-
-    别名/触发词按「子串」命中（中文单字如 查/摸/唱 才有用），
-    描述词用二元组求交（避免「一」「个」这类单字噪声）。
-    """
-    fn = spec.get("function") or {}
-    name = str(fn.get("name") or "")
-    score = 0.0
-    for w in _TOOL_ALIAS.get(name, "").split():
-        if w and w in q:
-            score += 3
-    for w in _TOOL_KEYWORDS.get(name, "").split():
-        if w and w in q:
-            score += 2
-    score += len(qw & _tool_words(fn.get("description") or ""))
-    # 只给「已经有词命中」的工具加分：没命中的保持 0，不靠 kind 把无关工具顶上来
-    if score > 0 and kind and name in _TOOL_KIND_BOOST.get(kind, ()):
-        score += 1.5
-    return score
 
 
 def tools_for(key: str, query: str = "", kind: str = "") -> list:
@@ -595,23 +505,22 @@ def tools_for(key: str, query: str = "", kind: str = "") -> list:
         name = (s.get("function") or {}).get("name")
         (core if name in _TOOL_CORE else rest).append((i, s))
     _q = _tool_query_of(query)
-    _ql = _q.lower()
-    qw = _tool_words(_ql)
-    rest.sort(key=lambda it: (-_tool_score(_ql, qw, it[1], kind), it[0]))
+    ranked, _src = _tool_index.search(rest, _q, kind, corpus=TOOLS_SPEC)
     keep_n = max(0, n - len(core))
-    picked = core + rest[:keep_n]
+    picked = core + [(i, spec) for i, spec, _ in ranked[:keep_n]]
     picked.sort(key=lambda it: it[0])
     result = [s for _, s in picked]
     try:
         logger.info(f"[TOOLS] {key} 挂 {len(result)}/{len(out)} 个"
-                    f"（top{RET_TOOLS_TOP}，kind={kind or '-'}，query={_q[:24]}）")
+                    f"（top{RET_TOOLS_TOP}，kind={kind or '-'}，src={_src}，"
+                    f"query={_q[:24]}）")
     except Exception:
         pass
     diag.emit("tools", key=key, q=_q, k=kind, total=len(out), n=len(result),
               names=[(s.get("function") or {}).get("name") for s in result],
-              top=[((s.get("function") or {}).get("name"),
-                    round(_tool_score(_ql, qw, s, kind), 1))
-                   for _, s in rest[:3]])
+              src=_src,
+              top=[((s.get("function") or {}).get("name"), round(sc, 1))
+                   for _, s, sc in ranked[:3]])
     return result
 
 
@@ -2828,6 +2737,7 @@ async def call_llm(
 ) -> tuple:
     logger.info(f"[LLM] 开始生成回复 key={key}")
     _FAILED_TURN.clear()        # 新的一轮：失败过的工具重新允许尝试
+    TOOL_CTX["wake_text"] = ""  # 清掉上一轮残留的唤醒指令
     # ================= 日预算刹车（2026-11-27） =================
     # 用户：「每日告警 200w token，接近超过的时候她就提前说今天休息啦，
     #        然后后续就暂时不消耗了。」
@@ -3460,6 +3370,7 @@ async def call_llm(
                 _m["content"] = str(_m.get("content") or "") + "\n\n" + _uh
                 break
     reply, reason = "", ""
+    _wake_left = WAKE_MAX if allow_tools else 0
 
     # 👇 接线快照：`/测函数 链路` 直接看这一份。
     #    用户 2026-11-19：「说不定很多参数传值没通」—— 与其猜，不如把
@@ -3617,6 +3528,19 @@ async def call_llm(
 
                 calls = msg.get("tool_calls") or []
                 if not calls:
+                    # 工具留下了「下一步」→ 别让模型停在半截，回灌一句再跑一轮。
+                    _wake = str(TOOL_CTX.get("wake_text") or "").strip()
+                    if _wake and _wake_left > 0 and not TOOL_CTX.get("silent"):
+                        _wake_left -= 1
+                        TOOL_CTX["wake_text"] = ""
+                        _last = str(msg.get("content") or "").strip()
+                        if _last:
+                            msgs.append({"role": "assistant", "content": _last})
+                        msgs.append({"role": "user", "content": (
+                            f"（工具这一步做完了，别停在这里，继续往下做：{_wake}）")})
+                        logger.info(
+                            f"[WAKE] 工具做完 → 自动续跑（剩 {_wake_left} 次）：{_wake[:60]}")
+                        continue
                     reply = msg.get("content") or ""
                     # 👇 推理模型（deepseek-reasoner 等）把思考放在 reasoning_content，
                     #    普通 deepseek-chat 没有这个字段。有就存下来给复盘用。

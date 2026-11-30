@@ -112,13 +112,36 @@ _TAG_STOP = {
 }
 
 
+def daypart_of(ts: float) -> str:
+    """时间戳 → 时段标签（和 memory_v2.parse_time_expression 的时段词对齐）。"""
+    try:
+        h = time.localtime(float(ts or 0)).tm_hour
+    except Exception:
+        return ""
+    if h < 5:
+        return "凌晨"
+    if h < 9:
+        return "早上"
+    if h < 12:
+        return "上午"
+    if h < 14:
+        return "中午"
+    if h < 18:
+        return "下午"
+    if h < 20:
+        return "傍晚"
+    if h < 23:
+        return "晚上"
+    return "深夜"
+
+
 def tags_for(*, text: str, about_qq: str = "", gid: str = "",
              kind: str = "event", mood_word: str = "", delta=None,
              ts: float = 0, top: int = 0) -> list:
     """一条记忆 → [(tag_type, tag_value, weight)]。
 
     标签只做**结构化过滤**，不做语义判断：
-      person / group / event_type / mood / mood_dir / time_bucket / topic
+      person / group / event_type / mood / mood_dir / time_bucket / daypart / topic
     """
     out = []
     qq = str(about_qq or "").strip()
@@ -144,6 +167,9 @@ def tags_for(*, text: str, about_qq: str = "", gid: str = "",
                         time.strftime("%Y-%m-%d", time.localtime(float(ts))), 0.5))
         except Exception:
             pass
+        _dp = daypart_of(ts)
+        if _dp:
+            out.append(("daypart", _dp, 0.6))
     toks = [t for t in tokenize(text)
             if len(t) == 2 and not t.isdigit() and t not in _TAG_STOP]
     cnt = {}
@@ -794,8 +820,15 @@ def recall_catalog(query: str, *, offset: int = 0, limit: int = 10,
     c = _conn()
     q = str(query or "").strip()
     if q:
-        hits = recall(q, limit=max(limit + offset, limit), speaker_qq=speaker_qq, gid=gid,
-                      mark_hit=False)
+        # 有「昨天上午」这类时间词时，时间窗必须是 WHERE：
+        # 以前走 recall() 只按相关度，时间被当普通词，翻出来的日期不对（2026-11-30 修）。
+        if time_range:
+            hits = recall_planned(q, limit=max(limit + offset, limit),
+                                  speaker_qq=speaker_qq, gid=gid,
+                                  ts_range=time_range, mark_hit=False)
+        else:
+            hits = recall(q, limit=max(limit + offset, limit), speaker_qq=speaker_qq,
+                          gid=gid, mark_hit=False)
         page = hits[offset:offset + limit]
         # `no` 是目录编号（翻页时连续）：json 后端一直有，sqlite 以前漏了，
         # 导致「目录条目带编号」这条契约在 sqlite 下不成立（2026-11-25 修）。
@@ -805,7 +838,8 @@ def recall_catalog(query: str, *, offset: int = 0, limit: int = 10,
                   "salience": h["salience"]}
                  for i, h in enumerate(page)]
         return {"items": items, "total": len(hits), "offset": offset,
-                "has_more": len(hits) > offset + limit, "mode": "relevance"}
+                "has_more": len(hits) > offset + limit,
+                "mode": "time" if time_range else "relevance"}
     # 2026-11-26 修：以前 `total` 用的是「全库 active 条数」，把 gid / 人 / 时间区间
     # 三个过滤都丢了 —— 翻某个人的目录时显示的是全库总数，`has_more` 也跟着错。
     # 现在过滤条件只写一次，select 和 count 共用。
@@ -917,11 +951,16 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
                    gid: str = "", max_age_days: float = 0,
                    direction: str = "", tag_values=None,
                    person_hard: bool = False, min_score: float = 0.0,
-                   mark_hit: bool = True) -> list:
+                   ts_range=None, valence_min=None, valence_max=None,
+                   expand: bool = True, mark_hit: bool = True) -> list:
     """**人 → 时间 → 情绪 → 标签 → 关键词**：结构化过滤在前，打分在后。
 
     和旧 `recall()` 的区别：时间/情绪/标签是 **WHERE**，不是加分项
     （旧版「上周的事」会混进去年，就是因为它们只是权重）。
+
+    2026-11-30：`ts_range` / `valence_min` / `valence_max` 也是 WHERE；
+    `expand` 打开时把查询词的近义词簇（rag_labels）加进 FTS 与标签匹配，
+    但覆盖率 bm 仍只按原词算（等价词不把无关记忆顶成强相关）。
     """
     init()
     c = _conn()
@@ -934,6 +973,13 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
     _qbig = {t for t in _qt if len(t) >= 2}
     qset = _qbig or set(_qt)
     qtag = {t for t in qset if len(t) >= 2}
+    _exp = set()
+    if expand:
+        try:
+            from . import rag_labels
+            _exp = rag_labels.expand_terms(qset)
+        except Exception:
+            _exp = set()
 
     where = ["m.status='active'"]
     args = []
@@ -959,6 +1005,18 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
             where.append("m.delta<-0.001")
         else:
             where.append("(m.delta IS NULL OR abs(m.delta)<=0.001)")
+    if ts_range:
+        try:
+            where.append("m.ts>=? AND m.ts<?")
+            args.extend([float(ts_range[0]), float(ts_range[1])])
+        except Exception:
+            pass
+    if valence_min is not None:
+        where.append("m.valence>=?")
+        args.append(float(valence_min))
+    if valence_max is not None:
+        where.append("m.valence<=?")
+        args.append(float(valence_max))
     _tags = [str(v) for v in (tag_values or []) if str(v).strip()]
     if _tags:
         where.append("EXISTS (SELECT 1 FROM memory_tags t WHERE t.memory_id=m.id "
@@ -966,6 +1024,7 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
         args += _tags
 
     rows = []
+    _fallback = False
     # 只为最终 limit 条打分，不必每次扫满 PLAN_CAND（400 条 × Python 打分是
     # 角色脑 50ms 目标的主要开销）。MMR 会多取候选，所以给 12×limit 的余量。
     _cand = max(48, min(int(PLAN_CAND or 400), max(1, int(limit)) * 8))
@@ -976,6 +1035,8 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
         # 中文 FTS 于是退化成「最近 N 条」。现在 bigram 优先，单字只在没有 bigram 时兜底。
         _big = sorted({t for t in qset if len(t) >= 2})
         _one = sorted({t for t in qset if len(t) < 2})
+        if _exp:
+            _big = _big + [t for t in sorted(_exp) if t not in qset]
         _terms = (_big[:12] if _big else _one[:6])
         match = " OR ".join(_terms)
         try:
@@ -986,6 +1047,7 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
         except Exception:
             rows = []
     if not rows:
+        _fallback = True
         rows = c.execute(
             "SELECT m.* FROM memories m WHERE " + " AND ".join(where) +
             " ORDER BY m.ts DESC LIMIT ?", args + [_cand]).fetchall()
@@ -1002,6 +1064,7 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
 
     # 先把每条候选的各路分数算出来（RRF 需要按路排名，不再直接加权求和）
     metrics = []
+    matched_ids = set()
     for r in rows:
         toks = set((r["tokens"] or "").split())
         bm = (len(qset & toks) / max(1, len(qset))) if qset else 0.0
@@ -1014,7 +1077,8 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
             hits += 1
         struct = (hits / struct_total) if struct_total else 0.0
         mtag = tagmap.get(r["id"], set())
-        tagov = (len(qtag & mtag) / max(1, len(qtag))) if qtag else 0.0
+        tagov = (min(1.0, len((qtag | _exp) & mtag) / max(1, len(qtag)))
+                 if qtag else 0.0)
         # 提取强度要按 kind 衰减：event 30 天 / fact 365 天（emotion §6）
         _last_hit = float(r["last_hit_at"] or r["ts"] or now)
         strength = float(r["retrieval_strength"] or 0.5) * _forget(
@@ -1024,6 +1088,9 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
         # 显著性 w（倒 U）：不是「情绪越强越加分」，极端冲击会回落
         w_sal = salience_weight(float(r["salience"] or 0.0))
         metrics.append((r, struct, bm, tagov, strength, recency, w_sal))
+        # 只算词面/标签命中；说话人(struct)是归属加分，不代表这句话查到了东西
+        if bm > 0 or tagov > 0:
+            matched_ids.add(r["id"])
 
     scored = []
     if FUSION_RRF and metrics:
@@ -1082,7 +1149,16 @@ def recall_planned(query: str = "", *, limit: int = 5, speaker_qq: str = "",
                     "(1-retrieval_strength)) WHERE id=?",
                     (now, STRENGTH_GAIN, r["id"]))
             c.commit()
-    return [_row_to_hit(r, s) for s, r in top]
+    out = []
+    for s, r in top:
+        h = _row_to_hit(r, s)
+        # matched=False 的行只靠 recency/显著性兜底（不是关键词真的命中）——
+        # 流水线据此决定要不要用段压缩再补一路背景（2026-11-30）。
+        h["matched"] = r["id"] in matched_ids
+        if _fallback:
+            h["fallback"] = True
+        out.append(h)
+    return out
 
 
 def backfill_tags(*, force: bool = False, limit: int = 0) -> dict:
@@ -1108,6 +1184,28 @@ def backfill_tags(*, force: bool = False, limit: int = 0) -> dict:
     tagged = c.execute("SELECT count(DISTINCT memory_id) FROM memory_tags").fetchone()[0]
     return {"tagged_now": n, "total": total, "tagged": tagged,
             "coverage": round(tagged / max(1, total), 4)}
+
+
+def backfill_daypart(limit: int = 0) -> int:
+    """给老记忆补 daypart 标签（2026-11-30 新增）。幂等，只补缺的。"""
+    init()
+    c = _conn()
+    sql = ("SELECT id, ts FROM memories WHERE status='active' AND id NOT IN "
+           "(SELECT memory_id FROM memory_tags WHERE tag_type='daypart')")
+    if limit:
+        sql += " LIMIT %d" % int(limit)
+    rows = c.execute(sql).fetchall()
+    n = 0
+    with _LOCK:
+        for r in rows:
+            dp = daypart_of(r["ts"])
+            if not dp:
+                continue
+            c.execute("INSERT OR REPLACE INTO memory_tags(memory_id,tag_type,"
+                      "tag_value,weight) VALUES (?,?,?,?)", (r["id"], "daypart", dp, 0.6))
+            n += 1
+        c.commit()
+    return n
 
 
 # ==================== 心情事件 / 实体 ====================

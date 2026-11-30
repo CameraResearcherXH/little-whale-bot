@@ -411,12 +411,17 @@ def _vocative(text: str, names: dict) -> tuple:
 
 def _infer_addressee(gid: str, qq: str, text: str, prev: dict,
                      nmap: dict, explicit_qq: str = "",
-                     explicit_reason: str = "", bot_qq: str = "") -> dict:
+                     explicit_reason: str = "", bot_qq: str = "",
+                     quote_qq: str = "", quote_name: str = "") -> dict:
     """
     返回 {to_qq, to_name, to_kind, to_conf, to_reason}。
 
     to_kind: bot / person / group / unknown
     to_conf: 0~1，低于 0.5 的不要当确定收件人展示
+
+    quote_qq：这条引用了谁的消息。**引用 ≠ 收件人**（2026-11-30 用户）：
+      「别人引用了其他人的话 @她 / 叫她，是把那句话题拉给她讨论，不是他去回这句」。
+    所以引用排在 @ / 称呼 / 点名之后：有人叫她就先算她，没人叫才按引用推定。
     """
     explicit_qq = str(explicit_qq or "")
     if explicit_qq:
@@ -437,16 +442,36 @@ def _infer_addressee(gid: str, qq: str, text: str, prev: dict,
     # ① 开头称呼（「阿明，你…」）
     vq, vn = _vocative(text, nmap)
     if vq and vq != str(qq):
+        if _is_bot_qq(vq, bot_qq):
+            return {"to_qq": _self_id() or vq, "to_name": "你",
+                    "to_kind": "bot", "to_conf": ADDR_VOCATIVE,
+                    "to_reason": "vocative"}
         return {"to_qq": vq, "to_name": vn, "to_kind": "person",
                 "to_conf": ADDR_VOCATIVE, "to_reason": "vocative"}
 
     # ② 正文里点了名字（不是开头也算，但置信度低一点）
     nq, nn = _guess_addressee(text, qq, nmap)
     if nq:
+        if _is_bot_qq(nq, bot_qq):
+            return {"to_qq": _self_id() or nq, "to_name": "你",
+                    "to_kind": "bot", "to_conf": ADDR_NAME,
+                    "to_reason": "name"}
         return {"to_qq": nq, "to_name": nn, "to_kind": "person",
                 "to_conf": ADDR_NAME, "to_reason": "name"}
 
-    # ③ 相邻轮次：上一句是别人说的，且时间很近
+    # ③ 引用：引用了谁，不等于在跟谁说话；但 QQ 里「引用回复」通常还是
+    #    冲被引用的人说的，所以没人叫她就按引用推定，交给审核 LLM 再纠错。
+    _qq = str(quote_qq or "")
+    if _qq:
+        if _is_bot_qq(_qq, bot_qq):
+            return {"to_qq": _self_id() or _qq, "to_name": "你",
+                    "to_kind": "bot", "to_conf": ADDR_QUOTE,
+                    "to_reason": "quote_me"}
+        return {"to_qq": _qq, "to_name": str(quote_name or ""),
+                "to_kind": "person", "to_conf": ADDR_QUOTE,
+                "to_reason": "quote_other"}
+
+    # ④ 相邻轮次：上一句是别人说的，且时间很近
     if prev and str(prev.get("qq") or "") != str(qq):
         try:
             gap = _now() - float(prev.get("ts") or 0)
@@ -539,13 +564,17 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
             text: str = "", to_qq: str = "", to_name: str = "",
             to_reason: str = "", reply_mid: str = "", is_bot: bool = False,
             bot_qq: str = "", names=None, ts: float = 0,
-            no_audit: bool = False) -> dict:
+            no_audit: bool = False, quote_qq: str = "",
+            quote_name: str = "", quote_text: str = "") -> dict:
     """
     记一条群消息，返回它的元信息：
       {thread_id, topic, to_qq, to_name, participants}
 
     ts: 保留原始时间（回放/从日志补现场时用），卡片上的「几分钟前」才是真的。
     no_audit: 占位消息（[图片]/[视频] 这种没有字可判的），不进审核。
+    quote_qq/quote_name/quote_text：这条引用了谁的消息（2026-11-30）。
+      **引用不是收件人**：引用只说明「话头从哪来」，收件人由 @/称呼/点名/引用依次推。
+      引用内容只用于审核 LLM 判语义（段里正文另有「〔引用 …〕」原块）。
     """
     gid = str(gid or "").strip()
     if not gid:
@@ -578,6 +607,19 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
 
     nmap = names_of(gid, names or {})
     prev_global = _LAST.get(gid) or {}
+    # 引用来源：引用了谁 ≠ 收件人。她自己被引用 → quote_kind=me，
+    # 引用别人 → other；两种都要告诉审核 LLM（它对这三类引用语义做判断）。
+    quote_qq = str(quote_qq or "")
+    quote_name = clean_name(quote_name or "")
+    quote_text = str(quote_text or "").strip()[:160]
+    if quote_qq and _is_bot_qq(quote_qq, bot_qq):
+        quote_kind = "me"
+        quote_qq = _identity.canon(quote_qq) or _self_id() or quote_qq
+        quote_name = quote_name or "你"
+    elif quote_qq:
+        quote_kind = "other"
+    else:
+        quote_kind = ""
     if is_bot:
         inf = {"to_qq": "", "to_name": "", "to_kind": "group",
                "to_conf": 0.0, "to_reason": "bot"}
@@ -593,8 +635,10 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
         strong = _infer_addressee(
             gid, qq, text, {}, nmap,
             explicit_qq=to_qq, explicit_reason=to_reason, bot_qq=bot_qq,
+            quote_qq=quote_qq, quote_name=quote_name,
         )
-        if str(strong.get("to_reason") or "") in ("at", "reply", "vocative", "name"):
+        if str(strong.get("to_reason") or "") in (
+                "at", "reply", "vocative", "name", "quote_me", "quote_other"):
             inf = strong
             t = _pick_thread(gid, qq, str(inf.get("to_qq") or ""), reply_mid)
         else:
@@ -732,6 +776,10 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
         "hard_kind": to_kind,
         "hard_conf": to_conf,
         "hard_reason": to_reason,
+        "quote_qq": quote_qq,
+        "quote_name": quote_name,
+        "quote_text": quote_text,
+        "quote_kind": quote_kind,
         "audited": False,
         "is_bot": bool(is_bot),
         # 占位消息（[图片]/[视频]/[语音]）没有字可判收件人，审核跳过；
@@ -751,6 +799,10 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
         "hard_kind": to_kind,
         "hard_conf": to_conf,
         "hard_reason": to_reason,
+        "quote_qq": quote_qq,
+        "quote_name": quote_name,
+        "quote_text": quote_text,
+        "quote_kind": quote_kind,
         "participants": dict(parts),
         "prev_qq": str(_tprev.get("qq") or ""),
         "prev_name": str(_tprev.get("name") or ""),
@@ -793,6 +845,48 @@ def find_by_mid(gid: str, mid: str) -> dict:
             if str(m.get("mid") or "") == mid:
                 return dict(m)
     return {}
+
+
+def update_media(gid: str, mid: str, *, text: str = "", to_kind: str = "",
+                 to_name: str = "", to_qq: str = "", to_conf: float = 0.0,
+                 to_reason: str = "") -> bool:
+    """媒体任务回写现场（2026-11-30）：摘要/收件人更新成最新那份。
+
+    为什么：识图先记占位（no_audit），@ 她的图在旧代码里没带 to_qq →
+    标签显示「→ 大家」；现在识完图把「→ 你」和真正的摘要一起回填，
+    后续 history / 判心情 / 唤醒轮看到的才是同一条。
+    """
+    mid = str(mid or "").strip()
+    if not mid:
+        return False
+    gid = str(gid or "").strip()
+    for t in _THREADS.get(gid, []):
+        for m in (t.get("msgs") or []):
+            if str(m.get("mid") or "") != mid:
+                continue
+            if text:
+                m["text"] = str(text)[:120]
+            if to_kind:
+                m["to_kind"] = str(to_kind)
+                m["to_name"] = str(to_name or "")
+                m["to_qq"] = str(to_qq or "")
+                try:
+                    m["to_conf"] = float(to_conf or 0.0)
+                except Exception:
+                    m["to_conf"] = 0.0
+                m["to_reason"] = str(to_reason or to_kind)
+                m["hard_kind"] = m["to_kind"]
+                m["hard_conf"] = m["to_conf"]
+                m["hard_reason"] = m["to_reason"]
+            _last = _LAST.get(gid) or {}
+            if str(_last.get("mid") or "") == mid:
+                _LAST[gid] = dict(_last, **{
+                    "text": m["text"], "to_kind": m["to_kind"],
+                    "to_name": m["to_name"], "to_qq": m["to_qq"],
+                    "to_conf": m["to_conf"], "to_reason": m["to_reason"],
+                })
+            return True
+    return False
 
 
 def replay(gid: str, rows, *, bot_qq: str = "", names=None,
@@ -1374,13 +1468,17 @@ def history_lines(gid: str, n: int = 8, *, width: int = 160,
     return out[-max(1, int(n)):]
 
 
-def needs_audit(gid: str, limit: int = 20) -> list:
+def needs_audit(gid: str, limit: int = 20, only_quote: bool = False) -> list:
     """
     哪些消息值得让审核 LLM 看：
       · 没审核过；
       · 不是她自己的话；
-      · 硬逻辑只给了「大家/不确定/推断」或置信度 < 0.75。
-    强信号（@/引用/开头称呼/正文点名）不需要审核。
+      · 硬逻辑只给了「大家/不确定/推断」或置信度 < 0.75；
+      · 引用行（quote_me / quote_other）一定要审：引用 ≠ 收件人，
+        「引用别人的话给她 / 引用她的话聊别的」只有 LLM 判得清（2026-11-30）。
+    强信号（@/开头称呼）不需要审核。
+
+    only_quote：节能模式下只审引用行（引用语义判错体验最差，其它行先靠硬逻辑）。
     """
     out = []
     for m in recent_messages(gid, limit):
@@ -1392,9 +1490,12 @@ def needs_audit(gid: str, limit: int = 20) -> list:
             conf = float(m.get("to_conf") or 0)
         except Exception:
             conf = 0.0
-        if reason in ("at", "reply", "vocative"):
+        if reason in ("at", "vocative"):
             continue
-        if kind in ("group", "unknown") or conf < 0.75:
+        if only_quote and reason not in ("quote_me", "quote_other"):
+            continue
+        if (reason in ("quote_me", "quote_other")
+                or kind in ("group", "unknown") or conf < 0.75):
             out.append(m)
     return out
 
@@ -1413,8 +1514,11 @@ def audit_skip_reason(m: dict) -> str:
     if m.get("no_audit"):
         return "占位（图片/视频，没有字可判）"
     reason = str(m.get("hard_reason") or m.get("to_reason") or "")
-    if reason in ("at", "reply", "vocative"):
+    if reason in ("at", "vocative"):
         return f"强信号·{reason_cn(reason)}"
+    # 引用行置信度再高也要审（needs_audit 同款规则），别在诊断里显示「已确定」
+    if reason in ("quote_me", "quote_other"):
+        return ""
     try:
         conf = float(m.get("to_conf") or 0)
     except Exception:
@@ -1436,7 +1540,8 @@ def apply_audit(gid: str, results, names: dict = None, bot_qq: str = "",
            给 /测函数 审核 显示用。
 
     规则：
-      · @ / 引用 这种强证据不推翻，只记 conflict；
+      · @ / 开头称呼 这种强证据不推翻，只记 conflict；
+      · 引用行（quote_me / quote_other）允许按引用语义改写（2026-11-30）；
       · 其它（推断/大家/不确定）以审核结果为准；
       · 审核说「不确定」时，如果硬逻辑有明确 person，保留硬逻辑。
     """
@@ -1502,8 +1607,8 @@ def apply_audit(gid: str, results, names: dict = None, bot_qq: str = "",
                 kind = "person"
             name, conf = to, 0.85
 
-        # 强证据（@/引用）不推翻
-        if hard_reason in ("at", "reply"):
+        # 强证据（@/开头称呼）不推翻；引用行允许审核按引用语义改写
+        if hard_reason in ("at", "vocative"):
             m["audit_conflict"] = f"llm:{to}"
             m["audited"] = True
             for store in (_LAST, _PREV):
@@ -1543,7 +1648,9 @@ _KIND_CN = {"bot": "你", "person": "某人", "group": "大家", "unknown": "不
 
 # 推断原因也翻译成人话：卡片上「硬:某人/second_person+adjacent」没人看得懂
 _REASON_CN = {
-    "none": "无线索", "at": "@你", "reply": "引用", "vocative": "称呼",
+    "none": "无线索", "at": "@你", "reply": "引用",
+    "quote_me": "引用了你的话", "quote_other": "引用别人",
+    "vocative": "称呼",
     "name": "点名", "second_person": "第二人称", "reaction": "反应词",
     "adjacent": "相邻", "question": "问答", "answer": "回答",
     "topic": "话题", "self_continue": "自我延续", "conflict": "冲突",

@@ -95,12 +95,17 @@ def push(session_key: str, ev, text: str, *, name: str = "", uid: str = "",
 
 def set_addressee(session_key: str, mid: str, *, to_kind: str = "",
                   to_name: str = "", to_qq: str = "",
-                  to_conf: float = 0.0) -> bool:
+                  to_conf: float = 0.0,
+                  quote_kind: str = "", quote_name: str = "") -> bool:
     """补写一条记录的收发件人。
 
     为什么要补：分段在 `_early_observe`（priority=1）就入 buffer 了，
     而「谁 → 谁」是后面 `_need_reply` 里 `group_scene.observe()` 才算出来的。
     以前这里没回填 → 分段/心情判读都看不到收发件人（用户 2026-11-22）。
+
+    quote_kind：这条引用了谁（me=引用了她的话 / other=引用别人）。
+      **引用 ≠ 收件人**（2026-11-30 用户），渲染行时单独标出来，
+      让模型分清「话头从哪来」和「这条说给谁」。
     """
     key = _key(session_key)
     mid = str(mid or "").strip()
@@ -115,6 +120,9 @@ def set_addressee(session_key: str, mid: str, *, to_kind: str = "",
                 r["to_conf"] = float(to_conf or 0.0)
             except Exception:
                 r["to_conf"] = 0.0
+            if quote_kind:
+                r["quote_kind"] = str(quote_kind)
+                r["quote_name"] = str(quote_name or "")
             if str(to_kind or "").lower() == "bot":
                 _URGENT[key] = True
             return True
@@ -123,6 +131,43 @@ def set_addressee(session_key: str, mid: str, *, to_kind: str = "",
 
 def current(session_key: str) -> list:
     return list(_BUF.get(_key(session_key)) or [])
+
+
+def drop(session_key: str, mid: str) -> bool:
+    """把一条从当前段里拿掉（媒体消息被搁置成任务后，别让它再被当普通消息回一遍）。"""
+    key = _key(session_key)
+    mid = str(mid or "").strip()
+    if not key or not mid:
+        return False
+    buf = _BUF.get(key) or []
+    for i in range(len(buf) - 1, -1, -1):
+        if str(buf[i].get("mid") or "") == mid:
+            del buf[i]
+            return True
+    return False
+
+
+def set_media(session_key: str, mid: str, *, kind: str = "",
+              state: str = "", brief: str = "") -> bool:
+    """给一条记录打上「媒体任务」状态（2026-11-30 方案二）。
+
+    搁置中的媒体行不能打 ⭐（`is_addressed` 里排除）：这一轮不要求模型回答，
+    ack 已经说「看完再回」，正式回答走任务完成后的唤醒轮。
+    """
+    key = _key(session_key)
+    mid = str(mid or "").strip()
+    if not key or not mid:
+        return False
+    for r in reversed(_BUF.get(key) or []):
+        if str(r.get("mid") or "") == mid:
+            if kind:
+                r["media_kind"] = str(kind)
+            if state:
+                r["media_state"] = str(state)
+            if brief:
+                r["media_brief"] = str(brief)
+            return True
+    return False
 
 
 def take(session_key: str) -> list:
@@ -177,6 +222,9 @@ async def wait_close(session_key: str, *, wait_sec: float = 0,
 
 def is_addressed(r: dict) -> bool:
     """这条是不是在叫她（@ 了她 / 喊了她名字）。"""
+    # 搁置中的媒体不要求这一轮回答：ack 已经发过，正式回答走唤醒轮。
+    if str((r or {}).get("media_state") or ""):
+        return False
     if (r or {}).get("mentioned"):
         return True
     return str((r or {}).get("to_kind") or "").strip().lower() == "bot"
@@ -235,6 +283,14 @@ def addressee_of(r: dict) -> str:
     return "→ 大家"
 
 
+def shown(records: list, limit: int = 20) -> list:
+    """模型实际看到的那几行（format 用；发送层按行号映射 mid 也用它）。"""
+    _all = list(records or [])
+    if _all and not any(is_addressed(r) for r in _all):
+        limit = min(int(limit or 20), max(2, int(INSERT_WINDOW or 5)))
+    return _pick_rows(_all, limit)
+
+
 def format(records: list, *, limit: int = 20) -> str:
     """把一段记录渲染成给模型看的文本（编号 + 谁 → 谁 + 内容）。
 
@@ -249,10 +305,7 @@ def format(records: list, *, limit: int = 20) -> str:
     #    插话时给 13 条上下文，她容易捡起前面早就翻篇的话题
     #    （真机 11:02：帧数已经聊完 8 条，她还在答「帧数优先」）。
     #    插话只给最后 `SEG_INSERT_WINDOW` 条：够判断气氛，不会翻旧账。
-    _all = list(records or [])
-    if _all and not any(is_addressed(r) for r in _all):
-        limit = min(int(limit or 20), max(2, int(INSERT_WINDOW or 5)))
-    rows = _pick_rows(records, limit)
+    rows = shown(records, limit)
     if not rows:
         return ""
     lines = []
@@ -264,15 +317,32 @@ def format(records: list, *, limit: int = 20) -> str:
         who = f"{name}({uid})" if uid and uid != _raw_name else name
         _mid = str(r.get("mid") or "")
         _tag = f"#{_mid} " if _mid else ""
-        _txt = str(r.get("text") or "（图片/表情）")
-        _txt = _txt[:_SEG_LINK_MAX] if _LINK_MARK in _txt else _txt[:220]
+        _mst = str(r.get("media_state") or "")
+        if _mst:
+            _mk = {"image": "图片", "gif": "动图", "video": "视频",
+                   "card": "卡片", "forward": "转发", "voice": "语音"}.get(
+                       str(r.get("media_kind") or ""), "媒体")
+            _ms = {"pending": "正在看", "running": "正在处理",
+                   "done": "看完了", "answered": "已回",
+                   "failed": "没弄懂", "expired": "超时没弄完"}.get(_mst, _mst)
+            _mb = str(r.get("media_brief") or "").strip()
+            _txt = f"（{_mk}消息·{_ms}" + (f"：{_mb[:60]}" if _mb else "") + "）"
+        else:
+            _txt = str(r.get("text") or "（图片/表情）")
+            _txt = _txt[:_SEG_LINK_MAX] if _LINK_MARK in _txt else _txt[:220]
         _star = "⭐" if is_addressed(r) else ""
-        lines.append(f"[{i}] {_star}{_tag}{who} {addressee_of(r)}：{_txt}")
+        # 引用 ≠ 收件人（2026-11-30 用户）：引用了谁的话单独标出来，
+        # 别让模型以为「引用框/被引用的内容」就是这条在跟谁说话。
+        _qk = str(r.get("quote_kind") or "")
+        _qsuf = ""
+        if _qk == "me":
+            _qsuf = "（引用了你的话）"
+        elif _qk == "other" and _star:
+            _qname = str(r.get("quote_name") or "").strip() or "别人"
+            _qsuf = f"（借了{_qname}的话头）"
+        lines.append(f"[{i}] {_star}{_tag}{who} {addressee_of(r)}{_qsuf}：{_txt}")
         if _star:
             addressed.append(f"· #{_mid or '?'} {name}：{_txt[:120]}")
-    _last = rows[-1]
-    _last_who = render_name(_last.get("name") or _last.get("uid") or "?")
-    _last_star = is_addressed(_last)
     _omitted = max(0, len(list(records or [])) - len(rows))
     _omit_note = (f"，更早的 {_omitted} 条被略（看不懂就 `[[[HISTORY|20]]]` 往上翻）"
                   if _omitted else "")
@@ -282,17 +352,22 @@ def format(records: list, *, limit: int = 20) -> str:
         "⚠️ **这一段里每一条 ⭐ 都必须回应，但用一条消息全部答完**："
         "「你问的X…；你问的Y…」这样一句话覆盖，**不要一人一条连发**"
         "（群里每分钟有发送上限，连发会被限流/吞掉）；最多 2 条气泡，"
-        "只引用最主要的那条（例如 `<reply:%s>`；"
+        "只引用最主要的那条（`<reply:#消息号>`；"
         "**用行首 # 后面那串数字，不是方括号里的编号**，写错会引到别人身上）。\n"
         "· **`<reply:>` 只能引本段里的消息号**：更早的消息用名字提，不要引用"
         "（引了会被系统丢掉，还容易答成旧话题）。\n"
         "· **没有 ⭐ 就是你在插话**：只接最后 2 条里的话题；最后两条是图片/表情就当话题断了，"
         "别翻旧账；插话时不要用「你」，用「他/她/名字」。\n"
-        "带「〔引用 …〕」的是被引用的旧消息，只作指代，"
-        "**不要在回复里复述/朗读引用内容**（文字、图片都一样）。\n"
-        "不写 `<reply:消息号>` 就默认回最后一条%s（%s）。）\n"
-        % (len(rows), _omit_note, str(_last.get("mid") or ""),
-           "⭐" if _last_star else "", _last_who)
+        "带「〔引用 …〕」的是**被引用的旧消息**，只当话头/指代，不要复述；"
+        "**引用 ≠ 收件人**：他引用别人的话，不表示他在跟被引用的人说话——"
+        "引用了别人的话还叫你 → 他把那个话题拉给你一起聊，你回应话题就行；"
+        "引用了你的话，也不一定是在回你那句——**看他正文实际想干嘛**"
+        "（附和别人 / 聊别的事就接着正文说，别回头去答被引用的旧内容）。\n"
+        "**引用框只在你写了 `<reply:消息号>` 时出现**，不写就不引用；"
+        "要引哪句就写哪句的号，**别顺手引最后一条**。）\n"
+        "· 带「媒体消息·正在看 / 正在处理」的行 = 你答应过看完再回，"
+        "**这一轮别再回答它**（处理完会单独再叫你一次）。\n"
+        % (len(rows), _omit_note)
     )
     tail = ""
     if addressed:
@@ -314,8 +389,13 @@ def short(records: list, *, n: int = 3, width: int = 80) -> str:
 
 
 def add_processed(session_key: str, text: str, *, mood: str = "",
-                  value: float = 0.0, addressee: str = "") -> None:
-    """把处理过的一段存下来（下一轮上下文 / 翻历史用）。"""
+                  value: float = 0.0, addressee: str = "",
+                  brief: str = "") -> None:
+    """把处理过的一段存下来（下一轮上下文 / 翻历史 / 记忆背景检索用）。
+
+    brief：这一段的压缩（流水线总结 + 她回了什么），只用来给检索**补背景词**，
+    不直接进 prompt；没有就留空，不影响旧调用方。
+    """
     key = _key(session_key)
     t = str(text or "").strip()
     if not key or not t:
@@ -324,6 +404,7 @@ def add_processed(session_key: str, text: str, *, mood: str = "",
     lst.append({
         "at": time.time(),
         "text": t[:4000],
+        "brief": str(brief or "").strip()[:240],
         "mood": str(mood or "")[:20],
         "value": round(float(value or 0.0), 3),
         "addressee": str(addressee or "")[:60],

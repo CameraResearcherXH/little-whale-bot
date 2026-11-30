@@ -525,6 +525,23 @@ MEMORY_DUAL_WRITE=1
 对账：`python3 scripts/check_memory_dual.py --strict`（要求 sqlite ≥ json 90%、
 最近 200 条 turn_id 全在）。切后端前先备份 `data/memory.db`。
 
+### 5.11 工具 / 检索新增（2026-11-30，无需额外配置）
+
+- **工具 RAG**：`services/tool_index.py` 自动给工具建内存索引，按当前消息挂
+  `RET_TOOLS_TOP`（默认 6）个；协议工具常挂，索引异常自动退回词面序。
+- **工具唤醒**：`WAKE_MAX`（默认 3）限制工具执行后的自动续跑轮数，0 = 关；
+  与 `MAX_TOOL_TURNS` 共用预算。
+- **自工具**：`SELF_TOOL_*` 全部有默认值；写工具 / 跑工具默认只允许私聊，
+  写之前会查重（`SELF_TOOL_GUARD`、`SELF_TOOL_DUP_SCORE`）。
+- **记忆 / 好感分区**：sqlite 记忆新增 `daypart` 时间标签；旧库跑一次
+  `backfill_daypart()`（容器内 `python3 -c "from services import memdb; print(memdb.backfill_daypart())"`）。
+  好感 / 档案走 `services/profile_zone.py`，主人可用 `profile_search`。
+- **前情背景**：无需配置；短题面时自动用上一段 brief 补一路召回，旧事只作背景。
+- **媒体回复引用**：无需配置；媒体任务唤醒 / 识图回复默认引用原消息，语音复读已引用
+  过的不重复引；这两类长回复不切合并转发（保住真引用）。
+- 验收脚本：`probe_zones.py`、`probe_brief.py`、`probe_toolkit.py`、`probe_wake.py`、
+  `probe_dynamic_tools.py`、`probe_wake_quote.py`、`replay_quote_scenarios.py`。
+
 ## 6. 可选：算力机（画图 / 翻唱 / 语音 / 视频）
 
 在一台有 NVIDIA GPU 的机器上：

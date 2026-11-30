@@ -1370,6 +1370,55 @@ async def _resolve_song_meta(song_name: str) -> dict:
 
 
 # ---------- 公共：等结果 / 渲染报告 / 发成品 ----------
+async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
+    """把一段音频变声成她的声音（独立于 /翻唱 的最小入口）。
+
+    给「语音复读」skill 用（用户 2026-11-30）：同一套 RVC 参数、同一台算力机。
+    返回 (成品路径 Path|None, 错误说明)。
+    """
+    from plugins.tool_dispatcher import STATUS
+    caps = STATUS.get("caps") or set()
+    if "rvc" not in caps:
+        return None, "算力机不在线或不支持变声"
+    ps = VOICE_PRESETS[DEFAULT_PRESET_KEY]
+    pitch = int(ps["pitch"])
+    try:
+        from services.song_gender import probe_vocal
+        probe = await probe_vocal(str(src_path))
+        if probe.get("pitch") is not None:
+            pitch = int(probe["pitch"])
+    except Exception as e:
+        logger.debug(f"[RVC] 音高探测失败，沿用预设: {type(e).__name__}: {e}")
+    task_id = f"rvc_{int(time.time())}_{int(time.time() * 1000) % 1000}"
+    STATUS["tasks"][task_id] = {
+        "type": "rvc", "status": "pending", "input": str(src_path),
+        "with_inst": False,
+        "bitrate": os.getenv("COVER_MP3_BITRATE", "192k"),
+        "voice": ps["voice"], "pitch": pitch,
+        "f0_method": ps["f0_method"],
+        "index_rate": ps["index_rate"],
+        "rms_mix_rate": ps["rms_mix_rate"],
+        "protect": ps["protect"],
+        "rvc_env": {}, "output": "",
+    }
+    logger.info(f"[RVC] 下发变声任务 {task_id} pitch={pitch}")
+    wait = float(wait_sec or tuning.f("MEDIA_REPEAT_WAIT_SEC") or 300)
+    for _ in range(max(30, int(wait / 2))):
+        await asyncio.sleep(2)
+        t = STATUS["tasks"].get(task_id) or {}
+        if t.get("status") == "completed":
+            out = str(t.get("output") or "")
+            STATUS["tasks"].pop(task_id, None)
+            if out and os.path.exists(out):
+                return Path(out), ""
+            return None, "变声返回文件丢失"
+        if t.get("status") == "failed":
+            STATUS["tasks"].pop(task_id, None)
+            return None, "变声失败"
+    STATUS["tasks"].pop(task_id, None)
+    return None, "变声超时"
+
+
 async def _wait_probe_out(task_id: str, wait: float) -> dict:
     """轮询算力机结果，返回 dict（可能为空 = 超时）。"""
     from plugins.tool_dispatcher import STATUS

@@ -11,7 +11,7 @@ import re
 from . import diag
 
 _PATTERNS = (
-    re.compile(r"([^\s，。,.!?！？、：:\"“”]{1,10})(?:是谁|是哪位|是哪个|是谁啊|是谁呀|是啥人)"),
+    re.compile(r"([^\s，。,.!?！？、：:\"“”]{1,10})[.。]?(?:是谁|是哪位|是哪个|是谁啊|是谁呀|是啥人)"),
     re.compile(r"(?:把|叫|让|@)([^\s，。,.!?！？、：:\"“”]{1,10})(?:@?出来|出来一下|过来)"),
     re.compile(r"(?:查一下|看看|搜一下)([^\s，。,.!?！？、：:\"“”]{1,10})(?:是谁|的档案|的资料)"),
 )
@@ -19,28 +19,60 @@ _SKIP = {"你", "我", "他", "她", "它", "大家", "谁", "这个", "那个",
          "这", "那", "哪", "哪位", "你们", "我们", "他们", "她们", "有人"}
 
 
+# 群聊进流水线前已被 segments.format 包成
+# `[n] ⭐#mid 名字(uid) →你：正文` / `· #mid 名字：正文`，
+# 前后还有几百字固定说明 —— 问句在这些行的「：」后面。
+_ROW_RES = (
+    re.compile(r"^\[\d+\]\s.*?：(.+)$"),
+    re.compile(r"^·\s#\S+\s.*?：(.+)$"),
+)
+
+
+def _question_parts(text: str) -> list:
+    """从流水线给全文里切出真正要回的正文；非分段格式原样返回。"""
+    t = str(text or "").strip()
+    if not t:
+        return []
+    parts = []
+    for ln in t.splitlines():
+        for rgx in _ROW_RES:
+            m = rgx.match(ln.strip())
+            if m:
+                parts.append(m.group(1).strip())
+                break
+    return parts or [t]
+
+
 def candidate(text: str) -> str:
     """从一句问话里取「被问的人」。取不到返回空串。"""
-    t = str(text or "").strip()
-    if not t or len(t) > 120:
-        return ""
-    for rgx in _PATTERNS:
-        m = rgx.search(t)
-        if not m:
+    for part in _question_parts(text):
+        if not part or len(part) > 120:
             continue
-        nm = m.group(1).strip("「」『』“”\"'：:@ ")
-        if nm and nm not in _SKIP and len(nm) <= 10:
-            return nm
+        for rgx in _PATTERNS:
+            m = rgx.search(part)
+            if not m:
+                continue
+            nm = m.group(1).strip("「」『』“”\"'：:@ ")
+            if nm and nm not in _SKIP and len(nm) <= 10:
+                return nm
     return ""
 
 
+_FMT_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
+
+def _norm(s: str) -> str:
+    """名册/档案里的名字带不可见格式符、空格、句点（如 `sanku.`），归一后比。"""
+    return re.sub(r"[\s.。·]+", "", _FMT_RE.sub("", str(s or ""))).lower()
+
+
 def _profile_by_name(name: str, gid: str = "") -> str:
-    """档案里按昵称/称呼/别名找人；只有**唯一**命中才返回 QQ。"""
+    """档案里按 QQ/昵称/称呼/别名找人；只有**唯一**命中才返回 QQ。"""
     from . import profiles
-    nm = str(name or "").strip()
-    if not nm:
+    target = _norm(name)
+    if not target:
         return ""
-    hits = set()
+    hits, loose = set(), set()
     for f in profiles.PROFILE_DIR.glob("*_profile.json"):
         try:
             p = json.loads(f.read_text(encoding="utf-8"))
@@ -49,14 +81,20 @@ def _profile_by_name(name: str, gid: str = "") -> str:
         qq = str(p.get("qq") or f.name.split("_")[0])
         if not qq.isdigit():
             continue
-        cand = [str(p.get("nickname") or ""), str(p.get("call_name") or "")]
+        cand = [qq, str(p.get("nickname") or ""), str(p.get("call_name") or "")]
         cand += [str(a) for a in (p.get("aliases") or [])]
         g = (p.get("groups") or {}).get(str(gid)) if gid else None
         if isinstance(g, dict):
             cand.append(str(g.get("call_name") or ""))
-        if nm in cand:
+        names = {_norm(c) for c in cand if str(c or "").strip()}
+        if target in names:
             hits.add(qq)
-    return hits.pop() if len(hits) == 1 else ""
+        elif len(target) >= 2 and any(n.endswith(target) for n in names):
+            # 昵称里带空格（「二見原 莉々子さいこう」）时问句只能截到后半段
+            loose.add(qq)
+    if len(hits) == 1:
+        return hits.pop()
+    return loose.pop() if not hits and len(loose) == 1 else ""
 
 
 def _resolve(name: str, gid: str = "") -> tuple:

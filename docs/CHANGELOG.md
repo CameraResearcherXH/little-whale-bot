@@ -1,4 +1,63 @@
 # 更新日志
+## 2026-11-30（引用语义 / 人物事实 / 工具 RAG / 记忆好感分区 / 前情背景）
+
+详见 [feature-notes-20261130.md](feature-notes-20261130.md)。
+
+**1. 引用语义：引用 ≠ 收件人**
+
+- 收件人优先级固定为 **@ > 呼唤 > 名字 > 引用 > 相邻**；引用只作为话题来源。
+- `group_scene` 记录 `quote_qq/quote_name/quote_text/quote_kind`；引用行必须过审核，
+  eco 模式只审引用行（`only_quote`）。
+- `segments` 行内标注（引用了你的话）/（借了 X 的话头），表头写明「引用 ≠ 收件人」，
+  删掉会诱导「引用下一条」的 `<reply:…>` 示例。
+- 验证：28 条纯逻辑断言 + 4 个场景回放（引用他人 + @ / 引用他人 + 名字 /
+  引用她 + 附和 / 引用她 + 问时间）。
+- 媒体任务唤醒 / 识图回复默认引用原消息：唤醒轮直接引任务 `mid`，识图轮记
+  `_vision_mid` 兜底；这两类长回复不切合并转发，保住真引用。语音复读已引用过
+  原消息（`sent=True`）时补话不再重复引。验证：`scripts/probe_wake_quote.py`。
+
+**2. 人物事实：谁是谁**
+
+- `person_facts._question_parts()` 从段落行里抽问题正文，不再因整段 >120 字放弃；
+  纯数字名按 QQ、昵称做不可见字符归一化、带空格昵称唯一后缀回退。
+- 自动引用只在「这一段恰好一条被叫且是最后一行」时触发，不再用 `ev.is_tome()`；
+  行号→mid 改用模型可见的 `segments.shown()`。
+- 验证：24 题档案问答修复前 3/24 → 修复后 24/24。
+
+**3. 工具 RAG + 自工具协议 + 唤醒**
+
+- 新增 `services/tool_index.py`：工具文档独立索引（别名 ×3 / 触发词 ×2 /
+  描述二元组 ×1 + 全库 IDF），不读用户内容、不落盘，异常退回词面序。
+- `llm.tools_for` 按 scope / 黑名单 / 可用性过滤后取 `RET_TOOLS_TOP`（默认 6），
+  协议工具常挂；每轮记 `diag tools`。
+- 自工具：写工具必须带 `keywords` 并进工具 RAG；写之前查重
+  （`SELF_TOOL_DUP_SCORE`），命中就拒写并点名现有工具。
+- 唤醒：工具可在 `TOOL_CTX["wake_text"]` 留下一步，`WAKE_MAX`（默认 3）
+  与 `MAX_TOOL_TURNS` 共用预算。新增 `plugins/toolkit`（doc_read / code_analyze / calc）。
+- 验证：`probe_toolkit / probe_wake / probe_dynamic_tools` 全通过。
+
+**4. 记忆区 / 好感区双检索**
+
+- 记忆区：`daypart` 时间标签（回填 11,635 条）、`recall_planned` 时间/情绪
+  WHERE 过滤、标签 + 近义词扩展（bm 仍按原句）、`clean_hits` 清洗；
+  `memory_v2.recall` 自动推时间窗与情绪阈值。
+- 好感区：新增 `services/profile_zone.py`，独立 IDF 与指纹，
+  `search / catalog / detail`，支持 affinity / gid；主人专用 `profile_search`。
+- 验证：`probe_zones.py` 本地 13/13、离线容器 14/14；线上只读抽查通过。
+
+**5. 段压缩前情背景（brief）**
+
+- 每段存 ≤240 字 brief（总结 + 她回复前 50 字，不新增模型调用）。
+- 主路真命中 < 2 时用上一段 brief 补一路召回，最多 2 条，标 `bg`；
+  prompt 明说「旧背景，不要主动提起，对方提起再接」。
+- `recall` 结果新增 `matched / fallback`，兜底与说话人匹配不算真命中。
+- 验证：`probe_brief.py` 5/5（20 天前旧事能被 brief 捞回，且带「别主动提」）。
+
+**6. 输入体积实测**
+
+- 群聊一轮中位 10,847 字（≈7.2k token），p95 12,548；
+  固定成本（规矩 + 人格 + 工具 schema）约 56%，动态流水线约 3%（有流水线时约 8%）。
+
 ## 2026-11-28（第五十三轮：审计修复落地 + 六环诊断 + 闭环回放 + 节能模式）
 
 ### 一、审计修复落地（P1–P3，16 项）

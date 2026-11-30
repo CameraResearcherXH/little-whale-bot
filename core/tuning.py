@@ -305,6 +305,7 @@ DEFAULTS = {
     'MAX_REQ_ROUNDS': 6,
     'MAX_REQ_ROUNDS_FAST': 2,
     'MAX_TOOL_TURNS': 6,
+    'WAKE_MAX': 3,
     # long_doc（DESIGN §3.3 / ADR-033）：用户明确要长答时，单轮给更大的输出与证据预算
     'LONG_DOC_ENABLED': 1,
     'LONG_DOC_MAX_TOKENS': 4000,
@@ -553,6 +554,7 @@ DEFAULTS = {
     'SELF_TOOL_MEM_MB': 1536,
     'SELF_TOOL_READ_MAX': 1500,
     'SELF_TOOL_TIMEOUT': 60.0,
+    'SELF_TOOL_DUP_SCORE': 6.0,
 
     # ---------- 回复 / 限流 / 主动插话 ----------
     'SLEEP_HOUR_END': 8,
@@ -753,6 +755,7 @@ DOCS = {
     'MAX_REQ_ROUNDS': '单次生成最多请求几轮',
     'MAX_REQ_ROUNDS_FAST': '快路径最多请求几轮',
     'MAX_TOOL_TURNS': '一次对话里最多几轮工具调用',
+    'WAKE_MAX': '工具做完自动唤醒模型继续的轮数上限（0=关）',
     'LONG_DOC_ENABLED': '长答模式总开关（1=用户明确要长答时放开输出/证据预算；0=回滚成普通回复）',
     'LONG_DOC_MAX_TOKENS': '长答模式单次生成的最大 token（默认 4000，含 thinking）',
     'LONG_DOC_EVIDENCE': '长答模式检索候选条数（普通模式按 RET_EVIDENCE_MAX）',
@@ -896,6 +899,7 @@ DOCS = {
     'SELF_TOOL_MEM_MB': '自检工具内存上限（MB）',
     'SELF_TOOL_READ_MAX': '自检工具最多读取多少行',
     'SELF_TOOL_TIMEOUT': '自检工具执行超时（秒）',
+    'SELF_TOOL_DUP_SCORE': '写自造工具前查重命中阈值（越高越宽松，6 起步）',
     'SLEEP_HOUR_END': '群聊免打扰结束小时（0-23）',
     'SLEEP_HOUR_START': '群聊免打扰开始小时（0-23）',
     'STICKER_COLLECT_MIN': '表情收集阈值：视觉强度绝对值低于它就不收（0.25）',
@@ -1067,6 +1071,7 @@ FILES = {
     'MAX_REQ_ROUNDS': 'services/llm.py',
     'MAX_REQ_ROUNDS_FAST': 'services/llm.py',
     'MAX_TOOL_TURNS': 'services/llm.py',
+    'WAKE_MAX': 'services/llm.py',
     'LONG_DOC_ENABLED': 'services/long_doc.py',
     'LONG_DOC_MAX_TOKENS': 'services/long_doc.py',
     'LONG_DOC_EVIDENCE': 'services/long_doc.py',
@@ -1211,6 +1216,7 @@ FILES = {
     'SELF_TOOL_MEM_MB': 'plugins/self_tools/__init__.py',
     'SELF_TOOL_READ_MAX': 'plugins/self_tools/__init__.py',
     'SELF_TOOL_TIMEOUT': 'plugins/self_tools/__init__.py',
+    'SELF_TOOL_DUP_SCORE': 'plugins/self_tools/__init__.py',
     'SLEEP_HOUR_END': 'plugins/chat/__init__.py',
     'SLEEP_HOUR_START': 'plugins/chat/__init__.py',
     'STICKER_COLLECT_MIN': 'services/sticker_receiver.py',
@@ -1909,6 +1915,30 @@ FILES.update({
     'RHYTHM_SCATTERED': 'services/proactive.py',
     'RHYTHM_WILD': 'services/proactive.py',
     'RHYTHM_OFF': 'services/proactive.py'
+})
+
+
+# ============ 媒体任务账本（2026-11-30） ============
+DEFAULTS.update({
+    # 一条媒体任务从记账到唤醒答复的最长寿命（秒）；超时标 expired
+    'MEDIA_TASK_TTL': 900,
+    # 同时在处理的媒体任务上限（超了退回旧流程，不排队）
+    'MEDIA_TASK_GLOBAL_CONC': 4,
+    'MEDIA_TASK_SESSION_CONC': 2,
+    # 语音复读：等算力机变声的最长时间（秒）
+    'MEDIA_REPEAT_WAIT_SEC': 300,
+})
+DOCS.update({
+    'MEDIA_TASK_TTL': '媒体任务最长寿命（秒），超时标 expired 不再唤醒',
+    'MEDIA_TASK_GLOBAL_CONC': '全局同时处理的媒体任务上限',
+    'MEDIA_TASK_SESSION_CONC': '单会话同时处理的媒体任务上限',
+    'MEDIA_REPEAT_WAIT_SEC': '语音复读等算力机变声的上限（秒）',
+})
+FILES.update({
+    'MEDIA_TASK_TTL': 'services/media_tasks.py',
+    'MEDIA_TASK_GLOBAL_CONC': 'services/media_tasks.py',
+    'MEDIA_TASK_SESSION_CONC': 'services/media_tasks.py',
+    'MEDIA_REPEAT_WAIT_SEC': 'plugins/song_cover/__init__.py',
 })
 
 

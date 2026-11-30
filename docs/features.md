@@ -300,3 +300,57 @@ python3 scripts/dump_tuning.py --write   # 重新生成 docs/tuning.md
 - **防重复**：刚回过这个群 `GROUP_REPLY_COOLDOWN`（默认 45s）内，没点她的消息只进上下文、
   不单独开一轮；@ 她 / 喊名字不受影响。
 - **协议残留**：`〔引用…〕` / `〔引〕` / 半个 `〔` 一律当残留清掉，不再出现在气泡里。
+
+## 22. 引用语义：引用 ≠ 收件人（2026-11-30）
+
+- **是什么**：收件人按 **@ > 呼唤 > 名字 > 引用 > 相邻** 判定；「引用谁」只决定话题来源。
+  引用她的话去附和王五 → 收件人是王五，不是她；引用别人 + @ 她 → 把话题拉给她。
+- **媒体回复引用**：图片 / 视频 / 卡片 / 语音任务处理完的唤醒轮，以及识图旧链路，
+  默认引用原消息；语音复读已引用过的只补一句，不重复引。长回复也不切合并转发，
+  避免「引用」只剩卡片里的「回复 @名字」。
+- **怎么用**：自动；`/测函数 现场` 看每行的 ⭐ / →X。
+- **代码**：`services/group_scene.py`、`services/segments.py`、`services/scene_auditor.py`、
+  `plugins/chat/__init__.py`、`plugins/vision_agent/__init__.py`
+- **回放**：`scripts/replay_quote_scenarios.py`；离线探针 `scripts/probe_wake_quote.py`
+
+## 23. 人物事实：谁是谁（2026-11-30）
+
+- **是什么**：「A 是谁」「把 A @ 出来」这类问题不再答「不知道」；从段落行里抽问题正文，
+  纯数字名按 QQ、昵称做不可见字符归一化，带空格昵称允许唯一后缀匹配。
+- **自动引用**：只有「这一段恰好一条被叫且是最后一行」才自动引用，多条被叫不猜。
+- **怎么用**：自动；`/测函数 现场`、`/档案 @某人` 对照。
+- **代码**：`services/person_facts.py`、`plugins/chat/__init__.py`
+
+## 24. 工具 RAG / 自工具协议 / 唤醒（2026-11-30）
+
+- **工具 RAG**：工具单独建索引（别名 ×3 / 触发词 ×2 / 描述二元组 ×1 + 全库 IDF），
+  与记忆、图书馆语料完全分开；每轮按这句话挂 `RET_TOOLS_TOP`（默认 6）个，
+  协议工具常挂，索引挂了退回词面序。
+- **自工具**：她写的工具必须带 `keywords`，跟内置工具一起进检索；
+  写之前查重，命中就拒写并点名现有工具。
+- **唤醒**：工具可留一句「下一步做什么」，模型停在文字上时自动回灌续跑，
+  `WAKE_MAX`（默认 3）与 `MAX_TOOL_TURNS` 共用预算。
+- **工具组**：`doc_read`（pdf/docx/txt）、`code_analyze`（静态分析，不执行）、`calc`（AST 白名单）。
+- **代码**：`services/tool_index.py`、`services/llm.py`、`plugins/self_tools/`、`plugins/toolkit/`
+- **参数**：`RET_TOOLS_TOP`、`WAKE_MAX`、`SELF_TOOL_*`
+
+## 25. 记忆区 / 好感区双检索（2026-11-30）
+
+- **是什么**：记忆（发生过什么）和好感 / 档案（这个人是谁）分两套索引：
+  - 记忆区：`daypart` 时间标签、时间窗 / 情绪阈值 WHERE、标签 + 近义词扩展、
+    `clean_hits` 清洗；目录负责概括、详细内容负责检索。
+  - 好感区：独立 IDF（`data/profiles/*.json` + `_bond.json`），
+    `search / catalog / detail`，支持好感与群号过滤；主人专用 `profile_search` 工具。
+- **怎么用**：自动；`/档案 @某人`、`/测函数 记忆`；主人可让她直接查「谁的档案」。
+- **代码**：`services/rag_labels.py`、`services/profile_zone.py`、`services/memdb.py`、
+  `services/memory_v2.py`
+- **验证**：`scripts/probe_zones.py`
+
+## 26. 前情背景：段压缩 brief（2026-11-30）
+
+- **是什么**：每段处理完存一句 ≤240 字 brief（已有总结 + 她回复前 50 字，不新增模型调用）。
+  主路真正命中少于 2 条时，用上一段 brief 再召回一次，最多补 2 条。
+- **边界**：brief 只做检索词，不进 prompt；补回来的旧事标「旧背景」，
+  **不主动提，对方提起再接**。
+- **代码**：`services/segments.py`、`services/reply_pipeline.py`、`services/memdb.py`
+- **验证**：`scripts/probe_brief.py`

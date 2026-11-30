@@ -73,7 +73,7 @@ SUMMARY_MAX_CHARS = tuning.i("SCENE_SUMMARY_MAX_CHARS")
 # 有这个号，一眼就能确认「服务器上到底是哪一版」，不用再靠猜。
 # 这个号是「现场/审核这一套」的批次标记：改 chat/persona/group_scene/profile_card
 # 里任何一处相关逻辑都要跟着 +1，这样 `/测函数 审核` 一跑就知道服务器同步到没。
-VERSION = "2026-11-20l"
+VERSION = "2026-11-30b"
 
 _LAST_AUDIT: dict = {}
 # 诊断用：/测函数 现场 / 审核 会打印这些，定位「为什么没审」
@@ -195,6 +195,13 @@ def _build_prompt(rows: list, todo_idx: set, bot_name: str, names: list) -> str:
         if m.get("is_bot"):
             who = "你（机器人自己）"
         text = str(m.get("text") or "").replace("\n", " ")[:160]
+        # 引用来源（2026-11-30）：引用 ≠ 收件人，审核得看见「引用了谁」才判得准。
+        qnote = ""
+        if m.get("quote_kind"):
+            _qn = ("你（机器人自己）" if m.get("quote_kind") == "me"
+                   else str(m.get("quote_name") or "某人"))
+            _qt = str(m.get("quote_text") or "").replace("\n", " ")[:60]
+            qnote = f"（引用了{_qn}的消息" + (f"：{_qt}" if _qt else "") + "）"
         mark = "   【待判断】" if i in todo_idx else ""
         # 隔了很久才接一句，必须让审核看见（用户 2026-11-19：两句隔 10 分钟，
         # 在 LLM 眼里就是两句莫名其妙的话）
@@ -206,7 +213,7 @@ def _build_prompt(rows: list, todo_idx: set, bot_name: str, names: list) -> str:
             prev_ts = ts or prev_ts
         except Exception:
             pass
-        lines.append(f"{i}. {who}{gap}: {text}{mark}")
+        lines.append(f"{i}. {who}{gap}{qnote}: {text}{mark}")
     lines += [
         "",
         "判断规则：",
@@ -221,10 +228,21 @@ def _build_prompt(rows: list, todo_idx: set, bot_name: str, names: list) -> str:
         "· 正文提到某人名字，不代表在叫他（可能只是提到）；",
         "· 不要因为上一句是谁说的就机械认定，要看内容是否在回应；",
         "· 行首是「你（机器人自己）」的是机器人说的话，只当上下文，不用判断收件人；",
+        "· 「（引用了X的消息）」表示这句在引用 X 的话：**X 不是收件人**，"
+        "引用只是把那个话头/话题带过来；",
+        "· 引用了别人的话、又 @/叫她 → 收件人是她（他在拉那个话题跟她讨论，"
+        "不是要她去回被引用的那个人）；",
+        "· 引用了她的话、但正文在附和别人/聊别的事 → 按正文实际对象判"
+        "（可能是“大家”或某个人），别机械判给她；",
         "· 「找打了」「欠揍」「你完了」「他咋这样」这种**冲着某个人**的短句："
         "先看前面几条里最近被提到 / 被吐槽的是谁 —— 收件人更可能是**那个人**，"
         "而不是紧挨着的上一句发送者（用户 2026-11-19：「找打了」其实是对「肥鱼」说的）；",
         "· 拿不准就写“不确定”，不要硬猜。",
+    ]
+    if bot_name:
+        lines.append(f"· 要判给机器人，写她的名字「{bot_name}」"
+                     "（行首「你（机器人自己）」就是她）。")
+    lines += [
         "",
         f"另外，用 1~2 句中文总结这段群聊**在聊什么**（谁和谁、主题、有没有在问什么），"
         f"控制在 {SUMMARY_MAX_CHARS} 字以内。",
@@ -260,9 +278,11 @@ def _parse_json(text: str) -> dict:
 
 async def audit_recent(gid: str, *, bot_qq: str = "", bot_name: str = "",
                        names: dict = None, limit: int = 0,
-                       force: bool = False) -> int:
+                       force: bool = False, only_quote: bool = False) -> int:
     """
     审核最近一段群聊，返回实际改写的条数；失败返回 0（静默）。
+
+    only_quote：节能模式下只审引用行（不做总结、不审其它行）。
     """
     global _LAST_ERROR, _LAST_RAW, _LAST_TODO, _LAST_ROWS, _LAST_ITEMS
     global _LAST_CHANGED, _LAST_SUMMARY, _LAST_SKIP, _LAST_ELAPSED, _LAST_AT
@@ -290,8 +310,9 @@ async def audit_recent(gid: str, *, bot_qq: str = "", bot_name: str = "",
     rows = group_scene.recent_messages(gid, limit)
     if not rows:
         return 0
-    todo = group_scene.needs_audit(gid, limit)
-    need_summary = bool(SUMMARY_ENABLED and group_scene.summary_stale(gid, SUMMARY_TTL))
+    todo = group_scene.needs_audit(gid, limit, only_quote=only_quote)
+    need_summary = bool(SUMMARY_ENABLED and not only_quote
+                        and group_scene.summary_stale(gid, SUMMARY_TTL))
     _LAST_ROWS = len(rows)
     _LAST_TODO = len(todo)
     _LAST_ITEMS = 0

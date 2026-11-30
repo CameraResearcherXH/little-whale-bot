@@ -27,6 +27,12 @@
   SELF_TOOL_TIMEOUT    脚本超时秒数，默认 60
   SELF_TOOL_READ_MAX   读文件最多返回多少字，默认 1500（跟工具结果上限对齐）
   SELF_TOOL_SCOPE      挂哪些会话：private / private,group，默认 private
+  SELF_TOOL_GUARD      写工具前查重（已有能力不许重写），默认 true
+  SELF_TOOL_DUP_SCORE  查重命中阈值，默认 6（越高越宽松）
+
+工具协议（2026-11-30 用户要求）：写工具时必须带 keywords（触发词），跟说明一起
+存进 .meta.json，注册时写进 spec 的 `_keywords`，由 services/tool_index 一起建进
+工具 RAG —— 她自己写的工具必须能跟内置工具一样被动态检索到。
 """
 from core import tuning
 import asyncio
@@ -40,6 +46,7 @@ from pathlib import Path
 from nonebot import logger
 
 from services import llm as llm_mod
+from services import tool_index as tool_index_mod
 from services.access import is_owner
 
 ROOT = Path(__file__).resolve().parents[2]          # 项目根目录
@@ -69,6 +76,12 @@ SCOPE = tuple(s.strip() for s in _scope_raw.split(",") if s.strip()) or ("privat
 # 想放开：SELF_TOOL_EXEC_SCOPE=private,group
 _EXEC_SCOPE_RAW = (os.getenv("SELF_TOOL_EXEC_SCOPE", "private") or "private").lower()
 EXEC_SCOPE = tuple(s.strip() for s in _EXEC_SCOPE_RAW.split(",") if s.strip()) or ("private",)
+
+# 2026-11-30 用户：「tool agent 里有的工具就先调我们 tool 里的，有的情况下她不许自己写工具。」
+# 写工具前拿 name+description 去现有工具里检索，命中度够高就拒写并点名该用哪个。
+SELF_TOOL_GUARD = os.getenv("SELF_TOOL_GUARD", "true").lower() != "false"
+SELF_TOOL_DUP_SCORE = tuning.f("SELF_TOOL_DUP_SCORE")
+_KW_MAX = 120
 
 # 工具名规则：小写字母开头，后面只能小写字母/数字/下划线。函数名用 mytool_<name>。
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -162,18 +175,18 @@ def _limit_launcher(tool_path: str, args_json: str) -> list:
 # ============================================================
 # 执行一个她自己写的工具脚本（子进程，带超时）
 # ============================================================
-async def _run_script(name: str, args: dict) -> str:
-    """在子进程里跑 tools/<name>.py，stdout 当结果返回，并追加写 runs/<name>.log。"""
+async def _run_script(name: str, args: dict) -> tuple:
+    """在子进程里跑 tools/<name>.py，返回 (结果文本, 是否成功)，并追加写 runs/<name>.log。"""
     tool_path = TOOLS_DIR / f"{name}.py"
     if not tool_path.exists():
-        return f"没有 {name} 这个自造工具（tools/{name}.py 不存在）。先 self_tool_write 写一个。"
+        return f"没有 {name} 这个自造工具（tools/{name}.py 不存在）。先 self_tool_write 写一个。", False
 
     # 执行前再扫一遍危险操作（write 已拦，这里防的是旧文件/手改文件绕过）
     try:
         _src = tool_path.read_text(encoding="utf-8", errors="replace")
         _hit = _dangerous_hit(_src)
         if _hit:
-            return (f"拒绝执行 {name}：代码里有危险操作「{_hit}」。{_DANGEROUS_NOTE}")
+            return (f"拒绝执行 {name}：代码里有危险操作「{_hit}」。{_DANGEROUS_NOTE}"), False
     except Exception as e:
         logger.warning(f"[SELFTOOL] 读 {name} 源码做安全检查失败: {type(e).__name__}: {e}")
 
@@ -191,7 +204,7 @@ async def _run_script(name: str, args: dict) -> str:
             env=env,
         )
     except Exception as e:
-        return f"启动 {name} 失败：{type(e).__name__}: {e}"
+        return f"启动 {name} 失败：{type(e).__name__}: {e}", False
 
     timed_out = False
     try:
@@ -244,17 +257,17 @@ async def _run_script(name: str, args: dict) -> str:
 
     tail = "（完整输出在 runs/{}.log，用 self_tool_file 看）".format(name)
     if timed_out:
-        return f"{name} 跑了 {SELF_TOOL_TIMEOUT:.0f} 秒还没结束，被强制杀掉。{tail}"
+        return f"{name} 跑了 {SELF_TOOL_TIMEOUT:.0f} 秒还没结束，被强制杀掉。{tail}", False
     if code == 0:
         body = stdout or "（执行成功，但没有打印任何内容）"
-        return f"{body}\n{tail}"
+        return f"{body}\n{tail}", True
     detail = stdout or ""
     if stderr:
         detail += ("\n" if detail else "") + stderr
     if not detail:
         detail = "（没有输出）"
     return (f"{name} 执行失败（exit={code}）：\n{detail}\n"
-            f"{tail}。改好代码用 self_tool_write 重写，再 self_tool_run 重试。")
+            f"{tail}。改好代码用 self_tool_write 重写，再 self_tool_run 重试。"), False
 
 
 # ============================================================
@@ -265,10 +278,19 @@ def _make_handler(name: str):
         # 自造工具跑的是她自己写的代码，同样只对主人开放（和 write/run 一致）。
         if not _speaker_is_owner():
             return "这个能力只有主人能用。"
-        result = await _run_script(name, args or {})
-        await _echo(f"🧪 mytool_{name} 测试：{_brief(result)}")
+        result, ok = await _run_script(name, args or {})
+        if not ok:
+            await _echo(f"⚠️ mytool_{name} 没跑通：{_brief(result)}")
         return result
     return _handler
+
+
+def _wake(next_step: str) -> None:
+    """给 llm 的工具循环留一句「下一步」：模型停在半截时会被自动唤醒续跑。"""
+    try:
+        llm_mod.TOOL_CTX["wake_text"] = str(next_step or "")[:300]
+    except Exception:
+        pass
 
 
 def _load_meta(name: str) -> dict:
@@ -281,10 +303,20 @@ def _load_meta(name: str) -> dict:
     return {}
 
 
-def _save_meta(name: str, description: str, parameters: dict) -> None:
+def _norm_keywords(raw) -> str:
+    """触发词规整成一行：逗号/顿号/分号/空白都是分隔符，最多 _KW_MAX 字。"""
+    if isinstance(raw, (list, tuple)):
+        raw = " ".join(str(x) for x in raw)
+    s = re.sub(r"[,，、;；|/]+", " ", str(raw or ""))
+    return re.sub(r"\s+", " ", s).strip()[:_KW_MAX]
+
+
+def _save_meta(name: str, description: str, parameters: dict,
+               keywords: str = "") -> None:
     meta = {
         "name": name,
         "description": description,
+        "keywords": keywords,
         "parameters": parameters or {
             "type": "object",
             "properties": {
@@ -299,7 +331,8 @@ def _save_meta(name: str, description: str, parameters: dict) -> None:
     )
 
 
-def _register_dynamic(name: str, description: str, parameters: dict) -> None:
+def _register_dynamic(name: str, description: str, parameters: dict,
+                      keywords: str = "") -> None:
     """把一个自造工具挂进 function calling（名字带 mytool_ 前缀以示区别）。"""
     desc = str(description or "").strip() or f"我自己写的工具 {name}。"
     params = parameters if isinstance(parameters, dict) and parameters else {
@@ -317,6 +350,9 @@ def _register_dynamic(name: str, description: str, parameters: dict) -> None:
             "parameters": params,
         },
     }
+    if keywords:
+        # 工具 RAG 的协议字段：tool_index 建文档时会带上它（指纹也含它 → 会自动重建）
+        spec["_keywords"] = keywords
     # 自造工具也是「跑代码」→ 跟 self_tool_run 一样只给私聊
     llm_mod.register_tool(spec, _make_handler(name), scope=EXEC_SCOPE)
     logger.info(f"[SELFTOOL] 已注册自造工具 mytool_{name}")
@@ -331,7 +367,8 @@ def _scan_and_restore() -> int:
             if not _NAME_RE.match(name):
                 continue
             meta = _load_meta(name)
-            _register_dynamic(name, meta.get("description", ""), meta.get("parameters"))
+            _register_dynamic(name, meta.get("description", ""),
+                              meta.get("parameters"), meta.get("keywords", ""))
             n += 1
     except Exception as e:
         logger.warning(f"[SELFTOOL] 恢复自造工具失败: {type(e).__name__}: {e}")
@@ -367,6 +404,32 @@ def _brief(result: str, limit: int = 120) -> str:
 # ============================================================
 # 工具 1：写工具（写入工具）
 # ============================================================
+def _existing_match(name: str, description: str, keywords: str = "") -> tuple:
+    """现有工具里谁已经能干这件事：返回 (工具名, 说明, 分)，没有就 ("", "", 0.0)。
+
+    只认别名/触发词这类强信号（tool_index.trigger_score），描述词不参与：
+    长说明里的通用词（用户/文本/输出…）会累出假命中，rev_str 曾被 rollpig
+    以 7 分拦住，连续重试 6 轮全被拒——比漏拦更糟。
+    """
+    try:
+        q = (name.replace("_", " ") + " " + description + " " + keywords).lower()
+        best_name, best_desc, best_sc = "", "", 0.0
+        for s in llm_mod.TOOLS_SPEC:
+            n = str((s.get("function") or {}).get("name") or "")
+            if not n or n == _tool_name_for(name) or n.startswith("self_tool_"):
+                continue
+            sc = tool_index_mod.trigger_score(q, s)
+            if sc > best_sc:
+                fn = s.get("function") or {}
+                best_name = n
+                best_desc = str(fn.get("description") or "")
+                best_sc = float(sc)
+        return best_name, best_desc, best_sc
+    except Exception as e:
+        logger.debug(f"[SELFTOOL] 写前查重失败（放行）: {type(e).__name__}: {e}")
+    return "", "", 0.0
+
+
 async def _tool_write(args: dict) -> str:
     if not _speaker_is_owner():
         return "这个能力只有主人能用。"
@@ -380,6 +443,18 @@ async def _tool_write(args: dict) -> str:
     description = str(args.get("description") or "").strip()
     if not description:
         return "description 不能为空（一句话说清这工具干嘛、什么时候用）。"
+    keywords = _norm_keywords(args.get("keywords"))
+    if not keywords:
+        return ("keywords 不能为空：写 3-8 个用户可能说的触发词（空格分隔，"
+                "如「汇率 换算 美元」）。工具 RAG 靠它把这工具动态挂上。")
+
+    # 已有能力不许重写：拿名字+说明+触发词查现有工具的别名/触发词，命中就点名
+    if SELF_TOOL_GUARD:
+        _hit_name, _hit_desc, _hit_sc = _existing_match(name, description, keywords)
+        if _hit_name and _hit_sc >= SELF_TOOL_DUP_SCORE:
+            return (f"没写：现有工具 {_hit_name} 已经能做这件事"
+                    f"（{_brief(_hit_desc, 80)}）。直接调它就行，"
+                    f"别换个说法反复重写；确实管不了这个新场景，就停下向主人说明差异。")
 
     # 保存前先做语法检查，别把一个明显写坏的脚本挂上去
     try:
@@ -403,17 +478,20 @@ async def _tool_write(args: dict) -> str:
 
     try:
         (TOOLS_DIR / f"{name}.py").write_text(code, encoding="utf-8")
-        _save_meta(name, description, parameters)
-        _register_dynamic(name, description, parameters)
+        _save_meta(name, description, parameters, keywords)
+        _register_dynamic(name, description, parameters, keywords)
     except Exception as e:
         return f"保存失败：{type(e).__name__}: {e}"
 
     await _echo(f"✍️ 写了个工具 mytool_{name}：{_brief(description, 60)}")
+    _wake(f"工具已保存。下一步立刻调 self_tool_run(name='{name}', args={{...}}) 实测："
+          f"失败就 self_tool_write 改代码重试；跑通后一句话向主人汇报结果，"
+          f"需要主人拍板就给 1/2/3 选项。")
     return (
         f"已保存并挂上工具 mytool_{name}（这是你自己的工具）。\n"
         f"说明：{description}\n"
-        f"接下来调 self_tool_run(name='{name}', args={{...}}) 跑一次试试，"
-        f"跑挂了看返回里的报错，再用 self_tool_write 改代码重试。"
+        f"触发词：{keywords}（已进工具 RAG，之后她按语义检索就会挂上）\n"
+        f"下一步：跑一次实测。"
     )
 
 
@@ -430,8 +508,16 @@ async def _tool_run(args: dict) -> str:
     run_args = args.get("args")
     if not isinstance(run_args, dict):
         run_args = {}
-    result = await _run_script(name, run_args)
-    await _echo(f"🧪 mytool_{name} 测试：{_brief(result)}")
+    result, ok = await _run_script(name, run_args)
+    if ok:
+        _wake("已跑通。用一句话向主人汇报这个工具现在能干什么；"
+              "如果下一步要主人拍板（保留 / 继续改 / 拿它办正事），"
+              "回复时列 1/2/3 选项让他选。")
+    else:
+        await _echo(f"⚠️ mytool_{name} 没跑通：{_brief(result)}")
+        _wake("根据上面的报错修代码：用 self_tool_write 覆盖同名工具，改完立刻 "
+              "self_tool_run 再试；连续两次还修不好就停下，如实说卡在哪，"
+              "并给主人 1/2/3 选项（我再试 / 先放着 / 放弃）。")
     return result
 
 
@@ -576,7 +662,9 @@ llm_mod.register_tool(
                 f"mytool_<名字> 挂进你的 function calling（带 mytool_ 前缀 = 你自己造的，"
                 f"跟系统给的 draw_image/pixiv_search/rollpig/petpet/napcat_call 等区分开）。"
                 f"⚠️ 只有在现有工具（我给你的那批 + 你自己已写的）确实干不了这件事时，"
-                f"才自己写；已有能力优先用现成的。写代码前先想清楚：脚本会以 "
+                f"才自己写；已有能力优先用现成的 —— 保存前系统会自动拿 name + description "
+                f"检索一遍现有工具，命中已有能力会直接拒写并告诉你去调哪个。"
+                f"写代码前先想清楚：脚本会以 "
                 f"sys.argv[1]（JSON 字符串）收到参数，用 print 把结果打到 stdout，"
                 f"stdout 就是返回给你的结果。执行结果也会自动存进 runs/<名字>.log。"
                 f"同一个名字再次写 = 覆盖更新（比如今天写了 read_pdf，改天来了 doc 文件，"
@@ -602,12 +690,19 @@ llm_mod.register_tool(
                         "type": "string",
                         "description": "一句话说清这工具干嘛、什么时候该调它（会写进 function 说明）",
                     },
+                    "keywords": {
+                        "type": "string",
+                        "description": (
+                            "必填。3-8 个用户可能说的触发词，空格分隔（如「汇率 换算 美元」）。"
+                            "会进工具 RAG 索引，决定她聊天时能不能动态检索到这个工具。"
+                        ),
+                    },
                     "parameters": {
                         "type": "object",
                         "description": "可选，这个工具的 JSON Schema 参数表；不填就默认一个 arg 参数",
                     },
                 },
-                "required": ["name", "code", "description"],
+                "required": ["name", "code", "description", "keywords"],
             },
         },
     },

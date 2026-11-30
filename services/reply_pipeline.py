@@ -117,6 +117,36 @@ def _hdr(name: str) -> str:
     return f"▍{name}｜{SUMMARY.get(name, '')}".rstrip("｜")
 
 
+# 记忆「旧背景」补位：主路命中太少（题面短）时才多查一路 —— 用上一段的
+# 压缩 brief（总结 + 她回了什么）当检索词。结果只作背景，标注「别主动提」。
+BG_TRIGGER = 2
+BG_HITS = 2
+
+
+def merge_background(primary, extra, cap=BG_HITS, trigger=BG_TRIGGER) -> list:
+    """主路结果在前；只有主路不足 trigger 条时才从 extra 补，标 bg=True。
+
+    trigger=0 表示调用方已自行判定（流水线按「真实命中」计数，而非总条数）。
+    """
+    out = list(primary or [])
+    if int(trigger or 0) > 0 and len(out) >= int(trigger):
+        return out
+    seen = {str(h.get("id")) for h in out}
+    added = 0
+    for h in extra or []:
+        _id = str(h.get("id") or "")
+        if not _id or _id in seen:
+            continue
+        g = dict(h)
+        g["bg"] = True
+        out.append(g)
+        seen.add(_id)
+        added += 1
+        if added >= max(0, int(cap)):
+            break
+    return out
+
+
 # 只留「明确在提旧事 / 追问事实」的词；「那个 / 什么 / 怎么 / 知道」在闲聊里
 # 太常见，留着会让图书馆几乎每轮都触发（2026-11-25 真机日志实锤）。
 _LIB_QUESTION_HINTS = (
@@ -459,9 +489,33 @@ async def build(
                                   limit=(_ld.EVIDENCE if _long else 4),
                                   speaker_qq=speaker_qq, gid=gid),
                 min(3.0, left()), default=[]) or []
+            # 题面太短（主路 0~1 条）时，用上一段的压缩 brief 补一路背景召回。
+            # 只补词、不改主路覆盖率；命中标记 bg，prompt 里只能当背景，不许主动提。
+            # 只按「真正命中」计数：recall 没命中时会用最近记忆兜底，
+            # 那不算题面查到了东西（2026-11-30 集成探针发现）。
+            _real = [h for h in _hits if h.get("matched", True)]
+            if not _long and len(_real) < BG_TRIGGER and session_key:
+                try:
+                    from . import segments as _seg
+                    _briefs = " ".join(
+                        str(r.get("brief") or "").strip()
+                        for r in _seg.recent_processed(session_key, 1)
+                        if str(r.get("brief") or "").strip()).strip()
+                    if _briefs:
+                        _bg = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                memory_v2.recall, _briefs,
+                                limit=BG_HITS + 2, speaker_qq=speaker_qq,
+                                gid=gid, mark_hit=False),
+                            timeout=min(1.5, left()))
+                        # 门槛已用 _real 判过；这里只负责补位，别再按总数拦一次
+                        _hits = merge_background(_hits, _bg, trigger=0)
+                except Exception as e:
+                    logger.debug(f"[PIPE] 背景召回跳过: {type(e).__name__}: {e}")
             if not _hits:
                 stages["记忆"] = "0"
                 return ""
+            _has_bg = any(h.get("bg") for h in _hits)
             if _long:
                 _parts = []
                 for i, h in enumerate(_hits[: max(1, int(_ld.PIECES or 3))], 1):
@@ -474,10 +528,17 @@ async def build(
                                            source="pipeline")
                 stages["记忆"] = f"{len(_parts)}(长答)"
                 return _blob
-            _lines = [f"{i}. {str(h.get('ago') or '')}｜{str(h.get('summary') or '')[:40]}"
-                      for i, h in enumerate(_hits, 1)]
+            _lines = []
+            for i, h in enumerate(_hits, 1):
+                _s = (f"{i}. {str(h.get('ago') or '')}"
+                      f"｜{str(h.get('summary') or '')[:40]}")
+                if h.get("bg"):
+                    _s += "（旧背景：对方没提就别主动说）"
+                _lines.append(_s)
             stages["记忆"] = str(len(_hits))
-            return _hdr("记忆") + "\n" + "\n".join(_lines)
+            _note = ("· 标「旧背景」的只是参考，**不要主动提起这些旧事**；"
+                     "对方提起再接。\n" if _has_bg else "")
+            return _hdr("记忆") + "\n" + _note + "\n".join(_lines)
         except Exception as e:
             fail("记忆", e)
             return ""
