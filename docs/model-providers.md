@@ -115,9 +115,11 @@ PROFILE_MODEL=deepseek-v4-1-flash-1017
 REFEREE_PROVIDER=jieshu
 REFEREE_MODEL=deepseek-v4-1-flash-1017
 
-# 识图保持 qwen3-vl-plus（deepseek-v4-1-flash 也能读图，但中文 OCR/动漫识图未对比）
-VISION_PROVIDER=qwen
-VISION_MODEL=qwen3-vl-plus
+# 识图也走中转站；失败时 fallback 仍是 glm-4v-plus（VISION_FALLBACK_PROVIDER）
+VISION_PROVIDER=jieshu
+VISION_MODEL=deepseek-v4-1-flash-1017
+# 实测：容器内阿尼亚图 2.8s 出结果，能认角色/画面；VISION_TIMEOUT=40
+# 如果发现动漫识图/OCR 明显变差，把这两行改回 qwen / qwen3-vl-plus 即可
 ```
 
 实测 `deepseek-v4-1-flash-1017`：
