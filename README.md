@@ -27,7 +27,8 @@
   `/测函数 prompt` 看 prompt 各段占比与缓存报告。
 - **换号不丢记忆**：人格 ID 与登录 QQ 解耦；旧号的发言/记忆仍算「她」。
 - **戳一戳屏蔽**：同一个人 2 小时内戳超过 3 次就不再回，2 小时后自动恢复。
-- **算力机开关**：`NODE_COMPUTE=1` 走 `node.py`；`0` 时画图/唱歌交给 `plugins/third` 的本机插件。
+- **能力开关**：`NODE_COMPUTE` 总开关 + `NODE_RAG/LIBRARY/DRAW/COVER/TTS/REFLECT…`
+  逐项 1（算力机）/0（本地）；本地检索、复盘、画图、翻唱、语音都有兜底。
 - **Harness 改代码桥**：`CODE_AGENT=harness` 把 QQ 会话接到本机 DeepSeek Harness，
   可以直接改仓库代码、跑测试；与 `self_tool` 互斥。
 - **分段回复**：群聊不是一条一回 —— 等这一段说完（默认安静 6 秒 / 最长 30 秒）再整体回，
@@ -49,14 +50,31 @@
 
 ## 快速开始
 
+**一键（推荐）**：
+
+```bash
+bash scripts/bootstrap.sh          # Linux/macOS
+scripts\bootstrap.bat              # Windows
+```
+
+**手动**：
+
 1. 安装 Python 3.11+，`pip install -r requirements.txt`
 2. 复制配置：`cp .env.example .env`，至少填：
    - `SUPERUSERS` / `OWNER_QQ`（主人）
    - `ALLOWED_GROUPS` / `ALLOWED_PRIVATE`（允许的群和私聊）
    - `NAPCAT_ACCOUNT` / `SELF_ID`（当前登录号 / 人格 ID）
-   - `XAI_BASE_URL` / `XAI_API_KEY` / `XAI_MODEL`（主对话模型）
+   - `ROLEPLAY_PROVIDER` / `ROLEPLAY_API_KEY` / `ROLEPLAY_MODEL`（主对话模型；
+     兼容老的 `XAI_*`）
 3. 启动 NapCat（QQ 协议端），配置反向 WS：`ws://127.0.0.1:8080/onebot/v11/ws`
 4. 启动机器人：`python bot.py`
+5. 体检：`python3 scripts/deploy_check.py`
+
+> **不用算力机也能跑**：`.env` 里 `NODE_COMPUTE=0`（默认）即可，
+> 检索/记忆/档案全本地；画图/翻唱/语音可接本机 ComfyUI / Demucs / edge-tts。
+> 每个能力一个开关（`NODE_RAG` / `NODE_DRAW` / `NODE_COVER` / `NODE_TTS`…），
+> 详见 [docs/deploy-local.md](docs/deploy-local.md)；
+> 想让 IDE 代配看 [docs/deploy-with-ide.md](docs/deploy-with-ide.md)。
 
 Docker 用户：`docker compose up -d`（`data/` 与 `.env` 用挂载，不打进镜像）。
 完整步骤见 [docs/deployment.md](docs/deployment.md)。

@@ -1,5 +1,194 @@
 # 更新日志
 
+## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
+
+- **默认额度 100w**（用户：「每天每个群和人默认用量 100w，可以单独增加」）：
+  `services/budget_guard.py` 新增 `LLM_QUOTA_DEFAULT`（默认 1000000）；
+  群/人没单独设置时直接套默认值。`/tokenadd 群号 0` = 回默认，`-1` = 不限；
+  `/token` 显示「默认」标记；`/自检` 新增「额度」项。文档：`token-quota-design.md` §1/§3。
+- **能力开关**（`services/capabilities.py` 新增）：`NODE_COMPUTE` 总开关 +
+  `NODE_RAG / LIBRARY / STYLE / TOOL / MEMORY / ARCHIVE / DRAW / COVER / TTS / VIDEO / REFLECT`
+  逐项 1（算力机）/ 0（本地）；不写继承总开关，老部署行为不变。
+- **本地检索**（`services/local_rag.py` 新增）：`NODE_RAG=0` 时用
+  memory_v2 BM25 + archive FTS5 + lorebook，返回结构跟 `agent_client.recall` 一致；
+  `agent_client.recall` 在本地模式直接走它，算力机掉线时可 `LOCAL_RAG_FALLBACK`
+  兜底；可选 `LOCAL_RAG_VECTOR=1` + `scripts/local_rag_index.py`（Ollama bge-m3）。
+- **本地复盘**（`services/local_reflect.py` 新增）：`NODE_REFLECT=0` 时用本机 provider
+  跑同一份 `REFLECT_INSTRUCTION`，没配模型就诚实失败，不编日记。
+- **本地画图 / 翻唱 / 语音**（`services/local_draw.py` / `local_cover.py` / `local_tts.py` 新增）：
+  本机 ComfyUI（占位符模板同 `comfy_workflows/`）、`LOCAL_COVER_CMD` 外挂
+  （附 Demucs+RVC 参考脚本 sh/bat）、edge-tts 或 `LOCAL_TTS_CMD`。
+  `plugins/draw`、`plugins/song_cover`、`chat.speak_voice` 已接本地分支；
+  `bot.py` 按「本地后端是否就绪」决定是否加载画图/翻唱插件。
+- **工具可用性**：`llm.register_tool` / `chat._tool_available` 从「NODE_COMPUTE=0 一刀切」
+  改成按能力判断——本地后端就绪时，画图/唱歌工具仍然注册。
+- **一键部署**：`scripts/bootstrap.sh` / `.bat`（建 venv、装依赖、生成 .env、建目录、
+  可选拉 Ollama、建索引、体检）；`scripts/deploy_check.py`（三种形态体检 + 推荐配置，
+  支持 `--json` / `--write-env`）；`scripts/prepare_third_party.py`（pixiv cookie /
+  Tavily / 网易云 API / 百炼 key 一条龙写 .env）。
+- **文档**：新增 `docs/deploy-local.md`（三种形态 / 小模型与 RAG 选型 / 本地画图翻唱语音 /
+  三方 cookie 表 / 排障）与 `docs/deploy-with-ide.md`（给 IDE 的部署提示词与验收清单）；
+  `README.md` 快速开始、`.env.example` 顶部部署区、`core/tuning.py` 默认值已同步。
+- 顺手修两条 stale selftest：`Agent 地址` 断言（host 模式应 127.0.0.1，旧断言要求
+  host.docker.internal）、`要听整首吗`（2026-12-01 起话术交给模型，不再固定）；
+  菜单补 `/token` `/tokenadd`。验证：`selftest_all --only menu,static` 292 项全过。
+- **自己的 WebUI**（不再依赖 NapCat 的 WebUI）：`webui/server.py` 拆出
+  `webui/ui.html`，新增概览（磁盘/记忆/表情/token/能力矩阵）、记忆搜索、档案搜索、
+  表情库预览、按用途/会话用量、三方插件清单；后端新增 `/api/memory`、`/api/archive`、
+  `/api/usage`、`/api/stickers`、`/api/plugins`、`/media`（只允许 data 下指定目录）。
+  仍然只读 `.env`/`data/`，写操作走白名单 + `X-WebUI: 1` + HttpOnly Cookie。
+- 部署文档扩写：`docs/deployment.md` 增加三条路线、一键脚本、自己的 WebUI（含 systemd）、
+  本地画图/翻唱/语音/视频与 node 的选择；`docs/DESIGN.md` 新增 §2.1 部署形态与能力开关；
+  `CONTRIBUTING.md` 补提交前检查、提交信息格式、脱敏与 `make_dist` 流程。
+- 新增 `scripts/selftest_deploy.py`：不连外网/不调模型的本地部署自检
+  （能力开关矩阵、本地检索、本地复盘失败路径、画图模板、翻唱/语音降级、
+  默认额度、脚本文件、WebUI 登录/state/记忆/档案/用量/表情/插件/媒体/CSRF）。
+- 发行仓 `nonebot2-qq-little-whale-bot-main` 由 `scripts/make_dist.py` 重新生成，
+  `.env.example` 顶部固定「部署模式」块（`NODE_COMPUTE=0` + 默认额度 100w），
+  并检查 `DIST_REPORT.md` 的脱敏命中。
+
+## 2026-12-02（去掉心情卡尔曼 / 记忆标题改成事件概括 / 引用与图片收件人）
+
+- **心情：去掉卡尔曼滤波**（`MOOD_FILTER=fixed`，默认）。
+  线上 7 天 1219 次判读实测：同一个 `impact` 档位，`K` 在 0.05~0.63 之间飘，
+  实际位移差 **23 倍**；同一个名词（「被夸得有点飘」）差 **21 倍**；
+  而 LLM 给的档位本身很稳（`±1` 占 631/803）。结论：`K` 不是压噪，是放大噪。
+  现在 `impact → 固定位移`（`MOOD_DV_1/2/3` = 0.025/0.12/0.22，按实测中位数定标），
+  平均手感不变、方差归零。`K/P/Q/R` 只在 `MOOD_FILTER=kalman` 回滚时使用。
+  锚点（绝对纠偏）保留。文档：`docs/emotion-dynamics-design.md` §1.3、`docs/DESIGN.md` §3.1。
+- **记忆目录标题改成「一句事」**：`title` 不再兜底 `text[:30]`（原话），
+  改用流水线第④步的事实摘要；顺手修掉「推理模型 reasoning 吃光 max_tokens →
+  摘要永远为空」的根因（`providers.call_tokens` 给推理模型垫底 1024 token）。
+  回填历史 5900+ 条（`scripts/backfill_memory_titles.py`）。
+- **引用规则按「有没有 ⭐」分岔**：插话轮不再说「这一轮是 ⭐ 把你叫来的」，
+  改成「要引就引你真正在评论的那一条，找不到就不引，别为了凑规则引段尾」。
+- **图片收件人**：`group_scene.image_target()` 不再把「上一条是某人说的」当成
+  「图是发给他的」（因果倒置）；只有上一条明确在要图才算 `person`，否则 `group`。
+- **状态块改成「残留体」**：`mood.status_block()` 去掉数值刻度说明、
+  不再并列两个状态、心理活动只给碎片、关系数值翻成人话（「已经很熟了」）。
+- 删除 `▍06c 心情`（`[[MOOD]]` 协议）：心情名词改由判读模型从 `[[THINK]]` 取。
+
+### 13:55 追加（识图「正常」/ 疑惑表情包）
+
+- **GIF 识图把 NSFW 标记词当成画面描述**（用户：「她好几次说『正常』，我翻上下文没有这个词」）。
+  `qwen3-vl-plus` 对动图抽帧网格经常丢掉「标记：」「类型：」前缀，输出第一行就是 `正常`；
+  `parse_structured` 兜底取第一行 → `desc="正常"` → 上下文写成 `[图片] 正常` →
+  她当成对方说的话，回复里反复提「正常」；判读模型还会写成「施发了一张图并说『正常』」。
+  线上实测：247 个动图缓存里 **119 个（48%）** 是坏条目，14 天 256 条带图消息 `vision=正常`。
+  修：兜底跳过标记词并把裸「表情包」救成类型、`compose` 拒绝标记词、GIF 发现标记词就再要
+  一次一句话总结、忽略 `desc` 是标记词的旧缓存；上下文改成 `[图片]（画面：…）`
+  （`vision_report.brief`），不再和「他说的话」同形。`scripts/purge_bad_vision_cache.py`
+  清掉 125 条老缓存（备份 `data/vision_cache.bad.json`）。
+  验证：同一张「小问号」GIF 复现 `desc="正常"` → 修后
+  `蓝发女仆角色先是托腮思考，随后困惑挠头，最终被满屏问号包围而陷入彻底懵圈`。
+- **「疑惑」表情包刷屏**：① 戳一戳模板写死「可以疑惑、无语、反问、撒娇」，等于把
+  「疑惑」塞进她嘴里（近 8 天 45 次「疑惑」里 29 次是戳一戳）；② 「疑惑」标签桶里
+  只有 1 张图，每次都同一张。修：模板改中性（只给方向、不点名情绪、要求换着用）；
+  `sticker_sender.TAG_ALIAS`（疑惑→思考 / 嫌弃→无语 / 无辜可爱→撒娇）+ 单图桶自动换
+  近义大桶；`sticker_library` 记最近发过的 12 张，桶里够多时避开连发。
+- 顺手修 `scripts/selftest_all.py` 里 5 处 `VV.GLM_VISION`（11-27 已改成可配第二视觉源，
+  旧断言让整个 vision 分组直接抛异常、动图测试静默跳过）。现在 vision 150 项全过。
+- **图片回复不再当旁白解说**（用户：「她会以旁白解释视角来回复，最好直接针对内容回答」）。
+  根因不是模型不听话，是我们让她讲：`media_tasks.wake_text` 原文
+  「把上面的结果用你自己的话讲给对方」+ GIF 报告「评论时可以提『动图里…』」。
+  真机样本：「猫耳朵、蝴蝶结，还眯着眼被人摸头，配字写着『摸摸笨蛋』」。
+  现在按 kind 分岔：图片/动图 → 「就内容回应，不转述画面（发色/服装/姿势/构图）」；
+  视频 → 「说结论或反应，不逐段复述」；语音/卡片/转发保持原样。
+  `_post_rules` 再压一条「图/视频只是背景：回应内容或接梗，不当旁白解说」。
+- 新增 `docs/understanding-layer-design.md`（理解层 Gloss 设计稿）：
+  谐音/错字只在**内部**注解，喂给检索 / 她的理解 / 认人三个消费者，回复里永不出现；
+  含分期（P0 旁白已上线，P1 Gloss 待做，P2 拼音索引先测再上）与验收指标。
+  `DESIGN.md` 文档地图、`retrieval-design.md` §5/§10 已挂链接。
+
+### 14:25 追加（理解层 P1 落地 / 心情写回静默失效修复）
+
+- **理解层 Gloss 上线**（`services/gloss.py` 新增）：用户原话「拼装里也要跟她说这里的
+  什么什么是谐音，让她明白原文和理解」。现在一层注解喂三处：
+  · **检索**：`_recall_query` / `fetch_agent_recall` 追加规范词（原词不动）；
+  · **理解**：流水线新增 `▍这句的意思｜谐音/错别字：只给你自己看，别复述、别纠正`
+    ——「这条里的「蚌埠住了」＝「绷不住了」（按后者理解）」；
+  · **认人**：`group_roster.find` 第 5 档同音（`小京鱼`→`小鲸鱼`，必须唯一才认）。
+  `pypinyin` 懒加载（没装只退化到词表精确匹配，不影响启动）；`GLOSS=off` 可关。
+  LLM 那一路复用流水线第④步摘要：同一次调用多给「｜检索词：X」，**零额外成本**。
+- **修 P0 回归：心情写回整条链路静默失效**。`mood_judge.judge_and_store()` 里
+  `_word_conflict(..., impact)` 的 `impact` 只存在于 `judge()` 作用域 → `NameError`，
+  被外层 `except` 用 **debug** 吞掉：判读日志看着正常，但心情值/好感/刻痕/群心情
+  全都没写。已改为 `int(res.get("impact") or 0)`，写回失败日志升到 **warning**。
+  修后 `moodjudge` 30/30 通过、`v` 恢复步进（复现：impact +2 → v 0 → +0.226）。
+### 14:41 追加（识图分级 / 引用图补画面）
+
+- **识图分级**：用户「不必每一条图片消息都去调用看下」。实测近 1 小时：带图 14 条 →
+  `[VISION] 触发` 18 次 → 只有 2 条回复（另有 87 条空文本是 **mface 表情包**，
+  段类型不是 image，本来就不进识图链路；只有 image 型表情会进）。
+  贵的不是「交给 LLM 决策」，是识图本身，所以闸门前移到识图之前：
+  `VISION_STICKER=engaged`（表情包只在被 @/引用她/正在对话时看）、
+  `VISION_SAMPLE=0.35`（非对话中的普通图按概率抽样）、
+  `VISION_HOUR_MAX=10`（每会话每小时上限）、`VISION_ENGAGED_SEC=180`。
+  跳过的图写 `名字: [图片]` 占位、**不占** 5 分钟冷却额度。
+  上线 75 秒后线上就出现 `表情包且没在对话 → 不识别，只记占位`。
+- **引用图补画面**：以前被引用的图只剩 `[图]`（真机：`〔引用 …：[图]〕神了`）。
+  识图时按 `message_id` 存 `mid → desc`（`vision_agent.note_desc`，上限 300），
+  拼引用时补成 `[图]（画面：…）`。
+### 15:13 追加（token 三层额度 / `/tokenadd` 按群按人 / `/token`）
+
+- **按群、按人的每日 token 额度**：`usage` 表加 `qq` 列（老库自动 ALTER），
+  按 `day+session` / `day+qq` 建索引；额度存 `data/budget_quota.json`。
+  判定顺序「群 → 人 → 全局」，取最严重一档（`budget_guard.scope_state`）。
+- **到顶只通知主人**：群里一个字都不说（避免"额度用完"破坏人设），只私聊
+  `OWNER_QQ`；每个 scope+key 每天一次（`claim("quota_group", …)`，落 `budget_notice.json`）。
+- **命令**：`/tokenadd 群号 1000000`（设群额度，覆盖）｜`/tokenadd 人 QQ 200000`｜
+  `/tokenadd 群 …`（显式，防撞号）｜`/tokenadd 1000000`（全局追加，老行为）｜
+  `/token`（别名 `/额度`）查「已用 / 额度」，主人额外看到所有群/人明细。
+- **归因**：主对话记 `session`+`qq`；判读、气氛记 `session`（覆盖 ~85% 消耗）；
+  `audit`/`preflight` 仍只进全局 —— 口径写在 `docs/token-quota-design.md` §2。
+- 验证：`usage 表补 qq 列` 自动完成；按人/按群查询、`rest` 判定、`quota_text` 均实测通过；
+  selftest `timing/moodjudge/memory` 200 项 0 失败。
+- **`/用量` 图表加「按群用量」饼图**（用户要求）：`llm_usage.by_session()` +
+  `usage_chart.group_items()`，`/用量` 现在发 3 张图（purpose 柱状 / purpose 饼 / 按群饼），
+  私聊合并成一项，超过 6 项并「其他」。实测：群100000016 58.1%｜私聊 27.6%｜群100000017 11.2%｜群100000013 3.1%。
+  顺手给 purpose 中文表补了 `atmosphere → 读气氛`（之前显示英文）。
+
+### 15:03 追加（前文摘要接线 / 工具冻结与唤醒）
+
+- **判读摘要被上下文带跑**（14:33 真机：当前句是「哎，鱼八股（。）」，`▍总结` 却写成
+  「他在接免费 DeepSeek 中转站的话题」）。根因不是 8 句截断，而是**每段已经加工好的结论
+  从来没人读**：`segments.add_processed(brief=流水线总结｜她回：…)` 存了，但唯一读点是
+  「补检索词」，既没喂给摘要、也没出现在翻历史里。三处接线：
+  1. `reply_pipeline` 给 `mood_judge.summarize` 的 ctx 最前面拼最近 3 段 `brief`；
+  2. `segments.processed_text()` 渲染 `brief`（翻历史/调试都是「标签 + 结论」的上帝视角）；
+  3. `llm._history_slice()` 开头加〔前文摘要〕——她 `[[HISTORY|20]]` 拉上来就看到结论。
+- **工具「冻结 + 唤醒」**：调工具那一轮只算「我要去看」，**正文作废**（查资料类：
+  HISTORY/SEARCH/MEMORY/PROFILE/WHO/LIBRARY/TOOLS/STICKER/ARCHIVE），半成品换成
+  「（我调用了 [[KIND|arg]]，等结果）」——否则模型会顺着半句话往下写，等于没综合。
+  唤醒语按 kind 分岔：HISTORY 用「先把前后文合起来看，再决定这句怎么接；别只接最后一句、
+  别复述历史」。
+- **HISTORY 不占普通轮数**：快速档只有 2 轮，翻一次历史就用掉一半。现在
+  `HISTORY_ROUNDS=2` 单独计数，不占 `MAX_REQ_ROUNDS_FAST`。
+- 验证：`processed_text` 渲染出 `（这段：…）`；`_history_slice` 输出〔前文摘要〕；
+  14:33 那段原文 + 前文摘要 → 摘要「…接上文调侃其说话八股」含「八股」
+  （不带前文摘要时是概率性的：3 次里 1 次飘、1 次空、1 次对）。
+
+### 14:52 追加（复读 / tease / 表情防连发 / 「疑惑」改名）
+
+- **复读检测**：`group_scene.repeat_of()`（去标点完全相同、≥2 个不同的人、≥3 条），
+  `reply_pipeline` 在气氛块后插 `▍复读`：「被 N 条消息重复 —— 这是复读刷屏，
+  **不是多少人一起这么说**；别跟着复述、别顺着里面的话骂人」。
+  起因：真机同一句「群里就有个玩gal玩傻的脑残黑武玩家」3 分钟内被 4 个人复读。
+- **意图 kind 加 `tease` / `praise`**：以前「哎，鱼八股（。）」这种调侃都落到 `meme`，
+  她只能自己猜该不该回嘴。现在渲染成「这句是：tease（可以回嘴，但轻一点）」/
+  「praise（接住夸，别自夸过头）」。
+- **同一张表情 30 分钟内不重复发**：`STICKER_REPEAT_SEC=1800`。用户原话
+  「感觉每句话都发这张」——小桶会反复挑中同一张，光靠「最近 12 张」挡不住半小时后又来。
+- **「疑惑」那张图改名 `小鱼疑惑`**：`index.json` 里 tag 与目录一起改
+  （`data/stickers/小鱼疑惑/`），备份 `index.json.bak_20261202`。
+  `<sticker:疑惑>` 仍走别名 → `思考`（28 张），不会因为改名变成发不出去。
+- **`scripts/eval_gloss.py`**（新增）：A 正例 / B 负例（她真实回复 + 手写）/ C 词法缺口
+  （同一文档，变体 query 的 BM25 分），外加 `--mine` 统计候选词在本群 dialogue 的出现次数。
+  实测：**A 10/10=100%、B 有效误注解 0/65=0%、C 10/10 提升平均 +32%，PASS**。
+  据此把词表从 24 条砍到 10 条（7 簇）：谐音是长尾，规则层只留高频高置信，
+  长尾交给 LLM 那行「检索词」。被否掉的典型：`芜湖` 在本群 91 次全是 @ 昵称叫
+  「芜湖」的群友（QQ 1162706792），注解成「呜呼」会把她对群友的称呼搞错。
+
 ## 2026-11-30（人格串味修复 / 部署与迁移方案 / WebUI）
 
 - 修人格串味：`services/llm.py` 通信协议里每轮都会出现的例句「…别答成『我叫小鲸鱼』」

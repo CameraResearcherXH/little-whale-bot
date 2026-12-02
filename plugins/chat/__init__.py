@@ -17,7 +17,7 @@ from services import group_tuning
 from services.llm import call_llm, register_tool
 from services.persona import (current_personality, persona_name,
                              PERSONALITY_MAP, DEFAULT_PERSONA, list_personas)
-from services.text import limit_hanzi, hanzi_count, strip_html
+from services.text import limit_hanzi, hanzi_count, strip_html, clean_name
 from services.tts import AliyunVoiceTTS
 # ⚠️ 故意**不**导入 services.reply.reply_with_multimodal：
 #    它内部有 30% 概率直接调云端 CosyVoice，会绕过 indextts。
@@ -395,6 +395,25 @@ async def speak_voice(bot: Bot, event: MessageEvent, text: str) -> bool:
         except Exception as e:
             logger.warning(f"[TTS] 算力机 indextts 异常: {type(e).__name__}: {e}")
 
+    # ①.5 本地 TTS（NODE_TTS=0 / 没接算力机时）：edge-tts 或 LOCAL_TTS_CMD
+    if not sent:
+        try:
+            from services import capabilities as _cap
+            if not _cap.use_node("tts"):
+                from services import local_tts
+                if local_tts.available():
+                    _lp = await local_tts.synthesize(text)
+                    if _lp:
+                        sent = await send_voice_base64(bot, event, _lp)
+                        try:
+                            os.remove(_lp)
+                        except Exception:
+                            pass
+                    if not sent:
+                        logger.warning("[TTS] 本地合成失败/发送失败，降级云端")
+        except Exception as e:
+            logger.warning(f"[TTS] 本地 TTS 异常: {type(e).__name__}: {e}")
+
     # ② 降级：阿里云 CosyVoice
     if not sent:
         try:
@@ -558,7 +577,14 @@ def _msg_label(event) -> str:
     if not name:
         name = display_name(event) or qq or "某人"
 
-    label = f"{name}({qq[-4:]})" if len(qq) >= 4 else name
+    # 2026-12-01：昵称里可能混进 U+FFFC（图片占位符）/ 零宽字符（\u2067 等），
+    # 统一洗一遍；洗完只剩括号/标点（如 `￼(8930)` → `(8930)`）也算没名字，退回 QQ。
+    name = clean_name(name)
+    if not name or not re.search(r"[\w\u4e00-\u9fff]", name):
+        name = qq or "某人"
+
+    # 名字本身就是 QQ 号（档案没称呼）时，别拼成 `2629261602(1602)`
+    label = f"{name}({qq[-4:]})" if (len(qq) >= 4 and name != qq) else name
     if ck:
         if len(_LABEL_CACHE) > 800:      # 简单上限，别让缓存无限涨
             _LABEL_CACHE.clear()
@@ -1486,7 +1512,17 @@ def _quote_from_msg(d, max_chars: int) -> str:
             elif st == "at":
                 body.append("@" + str(sd.get("qq") or ""))
             elif st in ("image", "mface"):
-                body.append("[图]")
+                # 2026-12-02：被引用的图不能只剩一个 [图]。
+                # 真机：`〔引用 …：[图]〕神了` —— 她不知道被引的是哪张，只能瞎接。
+                # 识图时按 mid 存过描述（vision_agent.note_desc），这里补回来。
+                _qmid = str(d.get("message_id") or d.get("msg_id") or "")
+                _qdesc = ""
+                try:
+                    from plugins.vision_agent import desc_of_mid
+                    _qdesc = desc_of_mid(_qmid)
+                except Exception:
+                    _qdesc = ""
+                body.append(f"[图]（画面：{_qdesc}）" if _qdesc else "[图]")
             elif st == "record":
                 body.append("[语音]")
             elif st == "face":
@@ -3605,10 +3641,60 @@ async def _usage_cmd(event: MessageEvent, arg=CommandArg()):
     await usage_cmd.finish(msg)
 
 
-# 主人加当日额度（2026-11-28 用户）：「每天限制 200 万 token，主人可以
-# `/tokenadd 1000000` 这样增加每日 token 用量。」
+# 主人加额度（2026-11-28）｜按群 / 按人额度（2026-12-02 用户）
+#   /tokenadd 1000000               → 全局今天追加（老行为）
+#   /tokenadd 群号 1000000          → 设这个群的每日额度（覆盖）
+#   /tokenadd 群 100000016 1000000  → 同上（显式，避免群号/QQ 撞号）
+#   /tokenadd 人 100000012 200000   → 设这个人的每日额度
+#   /tokenadd 群号 0                → 取消该群额度（不限）
 tokenadd_cmd = on_command("tokenadd", aliases={"加额度", "token加"},
                           priority=1, block=True)
+
+_TOKENADD_USAGE = (
+    "用法（默认每个群/人 100w/天）：\n"
+    "· /tokenadd 1000000 → 全局今天追加\n"
+    "· /tokenadd 群号 1000000 → 这个群每天多少\n"
+    "· /tokenadd 人 QQ 200000 → 这个人每天多少\n"
+    "· /tokenadd 群号 0 → 恢复默认额度\n"
+    "· /tokenadd 群号 -1 → 不限（永远不刹车）")
+
+
+def _quota_notify(text: str):
+    """额度用尽 → **只私聊主人**（群里一个字都不说）。返回协程，由 budget_guard 调度。"""
+    try:
+        from services import access as _acc
+        owner = str(_acc.OWNER_QQ or "")
+        bot = llm_mod.TOOL_CTX.get("bot")
+        if not owner or bot is None:
+            logger.info(f"[BUDGET] 通知主人跳过（owner={bool(owner)} bot={bool(bot)}）")
+            return None
+        return bot.send_private_msg(user_id=int(owner), message=text)
+    except Exception as e:
+        logger.warning(f"[BUDGET] 通知主人失败: {type(e).__name__}: {e}")
+        return None
+
+
+try:
+    from services import budget_guard as _bgd_reg
+    _bgd_reg.set_notifier(_quota_notify)
+except Exception as _ne:
+    logger.warning(f"[BUDGET] 注册额度通知失败: {type(_ne).__name__}: {_ne}")
+
+
+def _is_known_group(key: str, event) -> bool:
+    """这个数字是群号还是 QQ？先看是不是当前群，再看 data/state 里有没有这个群的档。"""
+    k = str(key or "").strip()
+    if not k.isdigit():
+        return False
+    try:
+        if isinstance(event, GroupMessageEvent) and k == str(event.group_id):
+            return True
+    except Exception:
+        pass
+    try:
+        return (Path("data") / "state" / f"group_{k}.json").exists()
+    except Exception:
+        return False
 
 
 @tokenadd_cmd.handle()
@@ -3617,24 +3703,73 @@ async def _tokenadd_cmd(event: MessageEvent, arg=CommandArg()):
         await tokenadd_cmd.finish("这个只有主人能加。")
     from services import budget_guard
     raw = str(arg or "").strip().replace(",", "").replace("_", "").replace("，", "")
+    parts = [p for p in re.split(r"\s+", raw) if p]
+    scope, key, num = "", "", ""
+    if len(parts) >= 3 and parts[0] in ("群", "群号", "group", "g"):
+        scope, key, num = "group", parts[1], parts[2]
+    elif len(parts) >= 3 and parts[0] in ("人", "用户", "user", "u"):
+        scope, key, num = "user", parts[1], parts[2]
+    elif len(parts) == 2:
+        key, num = parts[0], parts[1]
+        scope = "group" if _is_known_group(key, event) else "user"
+    elif len(parts) == 1:
+        num = parts[0]
+    else:
+        await tokenadd_cmd.finish(_TOKENADD_USAGE)
     try:
-        n = int(float(raw))
+        n = int(float(num))
     except Exception:
+        await tokenadd_cmd.finish(_TOKENADD_USAGE)
+    if scope:
+        if not str(key).isdigit():
+            await tokenadd_cmd.finish("群号 / QQ 要是数字。\n" + _TOKENADD_USAGE)
+        budget_guard.set_quota(scope, key, n)
+        what = "群" if scope == "group" else "人"
+        if n == 0:
+            await tokenadd_cmd.finish(
+                f"已恢复{what} {key} 的默认额度"
+                f"（{int(budget_guard.DEFAULT_QUOTA)} tokens/天）。")
+        if n < 0:
+            await tokenadd_cmd.finish(f"已取消{what} {key} 的每日额度（不限）。")
+        try:
+            from services import llm_usage as _lu2
+            used = (_lu2.used_today_for(session=f"group_{key}") if scope == "group"
+                    else _lu2.used_today_for(qq=str(key)))
+        except Exception:
+            used = 0
         await tokenadd_cmd.finish(
-            "用法：/tokenadd 1000000（正数加额度，负数减额度；按自然日，跨重启有效）")
+            f"已设置{what} {key} 每日额度 {n} tokens（今天已用 {used}）。\n"
+            f"查看：/token")
+    # 单参数 = 全局今天追加（老行为）
     if n == 0:
         await tokenadd_cmd.finish("要加多少？例如 /tokenadd 1000000")
     base = budget_guard.base_limit()
     if base <= 0:
         await tokenadd_cmd.finish(
-            "现在没设日预算（LLM_DAILY_BUDGET=0），加额度没意义；"
-            "先在 .env 里给个基础值再 /tokenadd。")
+            "现在没设全局日预算（LLM_DAILY_BUDGET=0），追加没意义；"
+            "要按群/按人限，直接用 /tokenadd 群号 1000000。")
     budget_guard.add(n)
     await tokenadd_cmd.finish(
         f"今日额度已调整：基础 {int(base)}"
         + (f" + 追加 {int(budget_guard.extra())}" if budget_guard.extra() > 0 else "")
         + f" = {int(budget_guard.limit())}；已用 {budget_guard.used()}"
         f"（{budget_guard.ratio() * 100:.0f}%），档位 {budget_guard.state()}")
+
+
+# 查额度：已用 / 每日分配（2026-12-02）
+token_cmd = on_command("token", aliases={"额度", "token用量"}, priority=1, block=True)
+
+
+@token_cmd.handle()
+async def _token_cmd(event: MessageEvent):
+    from services import budget_guard
+    if isinstance(event, GroupMessageEvent):
+        session = f"group_{event.group_id}"
+    else:
+        session = f"private_{event.user_id}"
+    txt = budget_guard.quota_text(session, str(event.user_id),
+                                  is_owner=is_owner(str(event.user_id)))
+    await token_cmd.finish(txt)
 
 
 # 调参表（2026-11-20）：所有阈值的当前生效值都在 core/tuning.py
@@ -5710,6 +5845,9 @@ async def _session_worker(bot: Bot, session_key: str):
                     focus_qqs=_focus_qqs,
                     addressed=_addressed,
                     scene_text=_scene_text,
+                    # 2026-12-01：告诉 prompt 这是「一段」而不是「一条」，
+                    # 否则整段会被包在「重点看这条」下面，她只回激活的那句。
+                    segment_n=len(_seg_records or []),
                 )
             except Exception as e:
                 logger.warning(f"[PROMPT] 组装上下文失败，退回纯文本: {e}")
@@ -6032,6 +6170,15 @@ async def _session_worker(bot: Bot, session_key: str):
                         bot_names=_my_names(session_key, target_qq))
 
                     # ③ 删除 / 写入
+                    # 2026-12-01 用户：「只有当事人可以让互相称呼，不能随便一个其他人就可以改」。
+                    # `/叫他` 有 is_owner 校验，但这条 [[CALL]] 软路径一直没有 ——
+                    # 任何人说一句「你要叫他表哥」就能改别人档案。这里拦住。
+                    if (target_qq and target_qq != speaker_qq
+                            and not is_owner(speaker_qq)):
+                        logger.info(
+                            f"[CALL] {speaker_qq} 想改 {target_qq} 的称呼"
+                            f"（{bot_alias or user_name or del_what}）→ 不是当事人，拒绝")
+                        continue
                     if del_what:
                         _old = ""
                         try:
@@ -6254,12 +6401,32 @@ async def _session_worker(bot: Bot, session_key: str):
                         _turn_text = str(_wake.get("src") or "").strip()
                     if not _turn_text:
                         _turn_text = llm_mod._tool_query_of(text)
+                    # 目录标题（用户 2026-12-01：「记忆目录好像还是对话啊，
+                    # 不是我描述的事情概括类」）：
+                    #   title = 流水线第④步的事实摘要（「这句在接哪句、到底在说什么」），
+                    #   一句「事」；原话留在 detail 里（展开才看），
+                    #   说话方式另有风格库 —— 目录不再是一行行聊天记录。
+                    #   摘要没跑出来（超时/媒体）才退回正文首行。
+                    _evt_title = str((_pl or {}).get("summary") or "").strip()
+                    if not _evt_title:
+                        # 媒体轮流水线**故意跳过**「总结」（否则会把视觉报告再压一遍），
+                        # 这时别让 OCR 原文/画面描述当目录标题 —— 用一句人话兜底。
+                        try:
+                            _evt_title = _media_hint(ev)
+                        except Exception:
+                            _evt_title = ""
                     memory_v2.remember(
                         # 用「这是你之前的回复」而不是「我：」，避免模型把两条都当成别人说的
                         text=f"{speaker_name}：{_turn_text[:200]}\n{_SELF_PREFIX}{clean_reply[:120]}",
+                        title=_evt_title,
                         kind="event",
                         about_qq=speaker_qq,
                         importance=0.5,
+                        # 2026-12-01：来源幂等（和 MaiBot 的 observation_id 同一思路）。
+                        # 同一条消息的 turn 占位和 auto 对话对用**同一个 turn_id**，
+                        # 后写的 auto 覆盖 turn 的 detail（更全），不再产生两份记忆。
+                        # 这不是「文本去重」，是「同一来源只存一份」。
+                        turn_id=_turn_id,
                         emotion_hit=bool(memo_emotions) or strong_emotion,
                         # 维度②：取这一轮里最强的那个情绪
                         emotion_weight=(
@@ -6682,6 +6849,18 @@ async def _session_worker(bot: Bot, session_key: str):
                                     f"不引用（避免引错人）")
                                 _explicit_rid = ""
                     _rid = _explicit_rid
+                    # 2026-12-01 用户：看了整段背景后，引用别引错句子。
+                    # 引用默认应该挂 ⭐ 那几条；引到非激活行时记一笔，便于复盘。
+                    # 只记日志、不改行为 —— 她有时确实在回背景里的某句，
+                    # 硬改成「必须引 ⭐」会制造另一种错。
+                    if _rid and _seg_records:
+                        _addr_mids = {str(r.get("mid") or "")
+                                      for r in _seg_records
+                                      if segments.is_addressed(r)}
+                        if _addr_mids and _rid not in _addr_mids:
+                            logger.info(
+                                f"[REPLY] 引用的是非激活行"
+                                f"（段内 {len(_addr_mids)} 条 ⭐）→ mid={_rid}")
                     # 模型没自己引用 → 用系统兜底的「被 @ 自动引用」。
                     # 自动引用**不阻止**长文走合并转发（显式引用才阻止）。
                     _auto_used = False
@@ -6972,6 +7151,8 @@ async def _random_chat_loop(bot: Bot):
     from services.aura_logic import (
         policy_for, topic_relevance, decide_group_reply, parse_reply, bubble_delay,
     )
+    # 👇 2026-12-01 心情驱动接话（人 / 事件两条通路），见 services/mood_drive.py
+    from services import mood_drive
 
     await asyncio.sleep(15)
     while True:
@@ -6997,7 +7178,25 @@ async def _random_chat_loop(bot: Bot):
                     if now_ts - act > 300:
                         recent_group_msgs[gid].clear()
                         continue
-                    if now_ts - last_random_chat.get(gid, 0) < _cool:
+                    # 👇 2026-12-01 心情驱动（用户设计）：
+                    #    窗口内「这个人导致的 |Δ| × 好感」或「事件导致的 |Δ|」过阈值
+                    #    → 优先接话，并且**绕过冷却 / 查看频率 / 群日上限**。
+                    #    这两条取代原来的「冷却 + 概率 × 亲密度」。
+                    try:
+                        _drive = mood_drive.scan(f"group_{gid}")
+                    except Exception as e:
+                        _drive = {"ready": False, "person": {}, "event": {}}
+                        logger.debug(f"[DRIVE] {gid} 判定失败：{e}")
+                    _drive_ok = bool(_drive.get("ready"))
+                    if _drive_ok:
+                        _dp = _drive.get("person") or {}
+                        logger.info(
+                            f"[DRIVE] {gid} "
+                            + (f"因人触发 {_dp.get('name')}({_dp.get('qq')}) "
+                               f"score={_dp.get('score')} 好感={_dp.get('affinity')}"
+                               if _dp.get("ok") else
+                               f"因事件触发 sum={(_drive.get('event') or {}).get('sum')}"))
+                    if not _drive_ok and now_ts - last_random_chat.get(gid, 0) < _cool:
                         continue
                     # 👇 群里正在刷屏时别主动插话：本来也接不上话，
                     #    而且这时候她要回的是「最新那条」，再插一句只会更吵。
@@ -7211,7 +7410,7 @@ async def _random_chat_loop(bot: Bot):
                         pass
                     _ext = min(1.0, max(0.0, _ext))
                     _vf = _VIEW_FREQ[gid]
-                    if not _vf.decide(_ext, random.random()):
+                    if not _drive_ok and not _vf.decide(_ext, random.random()):
                         logger.info(
                             f"[VIEW] {gid} 本轮不放行（{_vf.describe()}｜external={_ext:.2f}）")
                         diag.emit("view", gid=gid, ok=False, gate="freq",
@@ -7221,7 +7420,7 @@ async def _random_chat_loop(bot: Bot):
 
                     # 群主动接话日上限（proactive §A）：每个群每天 ≤ N 次
                     _gdone = proactive.group_count_today(gid)
-                    if _gdone >= proactive.GROUP_MAX_PER_DAY:
+                    if not _drive_ok and _gdone >= proactive.GROUP_MAX_PER_DAY:
                         logger.info(f"[PROACTIVE] {gid} 今天已主动 {_gdone} 次"
                                     f"（上限 {proactive.GROUP_MAX_PER_DAY}）→ 跳过")
                         diag.emit("view", gid=gid, ok=False, gate="cap",
@@ -7235,6 +7434,20 @@ async def _random_chat_loop(bot: Bot):
                     # 否则同一条话会被插两次（"接话两次"的另一半原因）。
                     last_random_chat[gid] = time.time()
                     proactive.mark_group_sent(gid)
+                    # 👇 心情驱动的回写（用户设计）：
+                    #    · 人驱动接话成功 → 给这个人加一点好感；
+                    #    · 事件驱动接话成功 → 记下「她更感兴趣的事」。
+                    if _drive_ok:
+                        try:
+                            _dp = _drive.get("person") or {}
+                            if _dp.get("ok"):
+                                mood_drive.note_person_reply(_dp.get("qq") or "")
+                            elif (_drive.get("event") or {}).get("ok"):
+                                mood_drive.note_event_interest([
+                                    str(r.get("mind") or r.get("label") or "")
+                                    for r in (_drive["event"].get("items") or [])])
+                        except Exception:
+                            pass
                     # 这段上下文已经看过（不管最后是开口还是潜水）→ 下个 tick 不再重复判断
                     _interject_seen[gid] = _latest_human_ts
 
@@ -7273,8 +7486,12 @@ async def _random_chat_loop(bot: Bot):
                     # 👇 所有群共用的「接话底层逻辑」（用户 2026-11-18）：
                     #    先分类（在找我 / 我可以接 / 不关我事），再决定怎么说。
                     #    分类由模型自己做，代码只负责频率和额度。
+                    # 👇 心情驱动的提示：告诉她是「被谁/被什么事」唤醒的，
+                    #    并给出这件事 + 这件事带来的心情（用户 2026-12-01）。
+                    _drive_txt = mood_drive.render_prompt(_drive) if _drive_ok else ""
                     prompt = (
-                        "（系统提示：下面是群里刚才的对话。先判断这条是不是在找你，再决定怎么接。）\n"
+                        (_drive_txt + "\n\n" if _drive_txt else "")
+                        + "（系统提示：下面是群里刚才的对话。先判断这条是不是在找你，再决定怎么接。）\n"
                         + ((_scene_txt + "\n\n") if _scene_txt else "")
                         + "【第一步·这属于哪种】\n"
                         "A. 在找你 → 问你问题、点你名字、让你做事、接着你上一句话说的 → **你要回答**\n"
@@ -8879,6 +9096,10 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
             _lines.append(f"· 依据：{_jd['why']}")
         if _jd.get("src"):
             _lines.append(f"· 判读输入（她的话，或最后一条）：{_jd['src']}")
+        # 2026-12-02 弃权门：这次观测不可靠时，明确说「为什么没生效」
+        if _jd.get("unreliable"):
+            _lines.append(f"· ⚠️ 这次观测不可靠（{_jd['unreliable']}）"
+                          "→ 只记了流水，没进好感 / 记忆刻痕")
         if _jd.get("at"):
             _lines.append("· 判于：" + time.strftime(
                 "%m-%d %H:%M:%S", time.localtime(float(_jd["at"]))))
@@ -9545,6 +9766,19 @@ def _tool_available(name: str) -> tuple:
         pass
     need = _NODE_CAP_TOOLS.get(str(name))
     if need:
+        try:
+            from services import capabilities as _cap
+            _cn = {"draw": "draw", "tts": "tts", "cover": "cover",
+                   "rvc": "cover", "split": "cover",
+                   "video_understand": "video"}.get(need, "")
+            if _cn and (not _cap.use_node("tool") or not _cap.use_node(_cn)):
+                # 本地模式：只有画图/翻唱需要本地后端；TTS/视频永远有降级
+                _ok, _why = _cap.local_ready(_cn)
+                if not _ok and _cn in ("draw", "cover"):
+                    return False, _why
+                return True, ""
+        except Exception:
+            pass
         try:
             from plugins.tool_dispatcher import STATUS
             caps = set(STATUS.get("caps") or [])
@@ -10338,6 +10572,239 @@ register_tool(
         },
     },
     _tool_vision_source,
+    scope=("private", "group"),
+)
+
+
+# ================= 看一张图（不是搜出处）/ 看头像（2026-12-02） =================
+async def _img_of_message(bot, mid: str) -> str:
+    """从一条消息里抠图片直链（没有就返回空）。"""
+    if not bot or not str(mid or "").strip():
+        return ""
+    try:
+        data = await bot.call_api("get_msg", message_id=int(mid))
+    except Exception as e:
+        logger.debug(f"[LOOK] 取消息 {mid} 失败: {type(e).__name__}: {e}")
+        return ""
+    for seg in (data.get("message") or []):
+        if seg.get("type") == "image":
+            return str((seg.get("data") or {}).get("url") or "")
+    return ""
+
+
+async def _tool_look_image(args: dict) -> str:
+    """**看**一张图（描述内容），不是搜出处。
+
+    用户 2026-12-02：「她姐让她看图，她找不到这张图」。
+    以前只有 `vision_source`（搜出处），且「最近一张」是**会话级**的 ——
+    中间有人插了张图就覆盖，也找不到「某个人刚发的那张」。
+
+    取图优先级：
+      ① message_id（显式给）→ NapCat 取那张
+      ② 当前消息**引用的**那条 → 同上（姐姐引用一张图说「这个」）
+      ③ 指定 qq（或默认当前说话人）→ `dialogue_log` 里该人最近带图的消息（**本地文件**）
+      ④ 本会话最近一张（`vision_agent.last_image`，兜底）
+    """
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    gid = str(getattr(ev, "group_id", "") or "")
+    sk = _get_session_key(ev) if ev is not None else ""
+
+    mid = str(args.get("message_id") or "").strip()
+    qq_arg = str(args.get("qq") or "").strip()
+    try:
+        hours = float(args.get("hours") or 6.0)
+    except Exception:
+        hours = 6.0
+
+    from services import dialogue_log as _dl
+    from plugins import vision_agent as _va
+
+    local = ""          # 本地图片路径
+    url = ""            # 兜底直链
+    where = ""
+
+    # ① 显式消息号
+    if mid:
+        url = await _img_of_message(bot, mid)
+        if url:
+            where = f"消息 {mid} 那张"
+
+    # ② 当前消息引用的那条
+    if not url and not local and ev is not None:
+        try:
+            _rp = getattr(ev, "reply", None)
+            _rid = str(getattr(_rp, "message_id", "") or "")
+        except Exception:
+            _rid = ""
+        if _rid:
+            url = await _img_of_message(bot, _rid)
+            if url:
+                where = "你引用的那张"
+
+    # ③ 按人找（默认当前说话人）
+    if not url and not local:
+        _qq = ""
+        if qq_arg:
+            _qq = (qq_arg if qq_arg.isdigit()
+                   else await _resolve_name_in_group(bot, ev, qq_arg))
+            if not _qq:
+                return f"群里没找到叫「{qq_arg}」的人，换个名字或直接给 QQ。"
+        elif ev is not None:
+            _qq = str(getattr(ev, "user_id", "") or "")
+        try:
+            rows = _dl.recent_images(gid=gid, qq=_qq, hours=hours)
+        except Exception:
+            rows = []
+        if rows:
+            rec = rows[0]
+            local = str(Path(_dl.IMG_DIR).parent / str(rec.get("img") or ""))
+            _who = str(rec.get("who") or _qq or "他")
+            _ago = int((time.time() - float(rec.get("ts") or time.time())) / 60)
+            where = f"{_who} {_ago} 分钟前发的那张"
+
+    # ④ 会话最近一张
+    if not url and not local:
+        try:
+            url = str(_va.last_image(sk).get("url") or "")
+        except Exception:
+            url = ""
+        if url:
+            where = "群里最近那张"
+
+    raw = b""
+    if local:
+        try:
+            raw = Path(local).read_bytes()
+        except Exception:
+            raw = b""
+    if not raw and url:
+        try:
+            raw = await _va._download(url)
+        except Exception:
+            raw = b""
+    if not raw:
+        return ("那张图我这边没存到（可能太早、已经清掉了，或者链接过期）。"
+                "让他再发一次，或者引用那张图再问我一句。")
+
+    try:
+        desc = await _va.describe_image_bytes(
+            raw, prompt=("用一句话说清这张图是什么（不超过 60 字）："
+                         "是什么画面 / 有没有字 / 是什么梗。只输出这一句。"))
+    except Exception as e:
+        return f"图拿到了但没看懂：{type(e).__name__}"
+    if not desc:
+        return "图拿到了，但画面没认出来（可能太糊），让他换个说法或重发。"
+
+    return (f"看到了（{where or '这张图'}）：{desc}\n"
+            "（画面描述只给你自己看：别复述画面、别报颜色姿势，直接说你的反应；"
+            "不是发给你的也可以只插一句。）")
+
+
+register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "look_image",
+            "description": (
+                "**看**一张图里是什么（描述内容）。别人说「你看这个」「这张图」「刚发的那张」"
+                "而你没看到图时用它。\n"
+                "· 不给参数 = 看**当前说话人**最近 6 小时发的那张图；\n"
+                "· 别人引用了图说「这个」→ 不用传参数，会自动沿引用找；\n"
+                "· 想看某个人的图 → qq 传名字或 QQ 号；\n"
+                "· 知道消息号 → message_id 传消息号。\n"
+                "（要查「这图出自哪部番」用 vision_source，不是这个。）"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "qq": {"type": "string", "description": "看谁发的图（名字或 QQ，可省略）"},
+                    "message_id": {"type": "string", "description": "那条图的消息号（可选）"},
+                    "hours": {"type": "number", "description": "往前找几小时，默认 6"},
+                },
+                "required": [],
+            },
+        },
+    },
+    _tool_look_image,
+    scope=("private", "group"),
+)
+
+
+async def _tool_see_avatar(args: dict) -> str:
+    """看一个人的头像长什么样（NapCat 拉 → 本地缓存 → 视觉描述）。
+
+    用户 2026-12-02：「有人问自己头像好不好看，可以通过 napcat 拉头像然后视觉看，
+    看完醒 llm 再回复」。头像能力其实早就有（`_ensure_avatar` / petpet 在用），
+    这里只是接一个「能看」的工具。
+    """
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    gid = str(getattr(ev, "group_id", "") or "")
+    qq_arg = str(args.get("qq") or "").strip()
+
+    if qq_arg:
+        _qq = (qq_arg if qq_arg.isdigit()
+               else await _resolve_name_in_group(bot, ev, qq_arg))
+        if not _qq:
+            return f"群里没找到叫「{qq_arg}」的人，换个名字或直接给 QQ。"
+    else:
+        _qq = str(getattr(ev, "user_id", "") or "")
+    if not _qq.isdigit():
+        return "不知道该看谁的头像：给个名字或 QQ 号。"
+
+    why = ""
+    try:
+        why = await _ensure_avatar(bot, _qq, gid)
+    except Exception as e:
+        why = f"{type(e).__name__}"
+    from services import profile_card as _pc
+    p = Path(_pc.AVATAR_DIR) / f"{_qq}.jpg"
+    if not p.exists() or p.stat().st_size < 200:
+        return (f"这个人的头像没拿到（{why or '缓存里没有'}）。"
+                "可能是没设置头像，或者 NapCat 那边取不到 —— 别编，直接说看不到。")
+
+    try:
+        raw = p.read_bytes()
+    except Exception as e:
+        return f"头像读不出来：{type(e).__name__}"
+    try:
+        from plugins import vision_agent as _va
+        desc = await _va.describe_image_bytes(
+            raw, prompt=("这是一个人的 QQ 头像。用一句话说清：画面是什么、"
+                         "什么风格（二次元/真人/文字/表情包等）、给人什么感觉。"
+                         "不超过 50 字，只输出这一句。"))
+    except Exception as e:
+        return f"头像拿到了但没看懂：{type(e).__name__}"
+    if not desc:
+        return "头像拿到了，但画面没认出来（可能太小或太糊）。"
+
+    return (f"看到了他的头像：{desc}\n"
+            "（描述只给你自己看：别复述画面细节，直接说你觉得怎么样；"
+            "喜不喜欢是你自己的事，别客套。）")
+
+
+register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "see_avatar",
+            "description": (
+                "看一个人的 QQ 头像长什么样（别人问「我头像好看吗」「你看我头像」时用）。\n"
+                "· 不给参数 = 看当前说话人的头像；\n"
+                "· 想看别人 → qq 传名字或 QQ 号。\n"
+                "拿到的是头像画面描述，好不好看由你自己判断，别客套。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "qq": {"type": "string", "description": "看谁的头像（名字或 QQ，可省略）"},
+                },
+                "required": [],
+            },
+        },
+    },
+    _tool_see_avatar,
     scope=("private", "group"),
 )
 
@@ -11209,6 +11676,12 @@ async def _tool_rollpig(args: dict) -> str:
     except Exception:
         count = 1
     user_id = str(ev.user_id)
+    # 2026-12-01：@ 某人看 TA 的猪（以前写死 ev.user_id，@ 谁都没用）。
+    # 只对「针对某个人」的 action 生效；random/find/catalog 是全局的，
+    # roast_member 有自己的 @ 解析，都不要覆盖。
+    _target = "".join(ch for ch in str(args.get("qq") or "") if ch.isdigit())
+    if _target and action in ("today", "yesterday", "tomorrow"):
+        user_id = _target
 
     async def _send(msg) -> bool:
         try:
@@ -11786,7 +12259,10 @@ register_tool(
                 "拿不准英文就填中文说法（「明日小猪」「我的猪圈」「图鉴」），系统会自动识别。"
                 "find 要 keyword；random 可选 count；catalog 可选 page（放在 keyword 里）。"
                 "roast_member 是烤群友（消息里 @ 谁就烤谁，只能群聊）。目标默认说话人自己。"
-                "抽到的卡片不会自动发：结果里会给编号，想发就调 send(pending=编号)。"
+                "⚠️ 用户 @ 某人 说「看看他的猪/给他抽/他今天是什么猪」时，"
+                "qq 填**被 @ 的那个人**的 QQ 号（today/yesterday/tomorrow 支持）。"
+                "抽到的卡片不会自动发：结果里会给编号，"
+                "必须用 send(pending=编号, text=你的一句话) 图和话一起发，别只发图。"
             ),
             "parameters": {
                 "type": "object",
@@ -11798,6 +12274,13 @@ register_tool(
                     },
                     "keyword": {"type": "string", "description": "找猪关键词（find 时必填），或图鉴页码（catalog 时）"},
                     "count": {"type": "integer", "description": "随机小猪数量（random 时可选，默认1）"},
+                    "qq": {
+                        "type": "string",
+                        "description": (
+                            "看/抽谁的猪（QQ 号）。用户 @ 某人 时填那个人的 QQ；"
+                            "省略 = 当前说话人。只对 today/yesterday/tomorrow 生效。"
+                        ),
+                    },
                 },
                 "required": ["action"],
             },
@@ -12287,11 +12770,16 @@ async def _(bot: Bot, event: NoticeEvent):
             return
         _POKE_LAST[session_key] = _now_p2
 
+        # ⚠️ 2026-12-02 用户：「她最近老是发疑惑表情包，但很多时候场景并不是疑惑」。
+        #    根因之一就在这句话：原来写死「可以疑惑、无语、反问、撒娇」，
+        #    等于把「疑惑」两个字塞进她嘴里 —— 近 8 天 45 次「疑惑」里 29 次是戳一戳。
+        #    现在只给「按当时心情」的方向，不再点名任何具体情绪。
         _poke_text = (
             f"【（系统）{_nm or ('QQ' + uid)} 戳了你一下{_act_s}。"
             f"这不是一条消息，是戳一戳；括号里就是他刚做的动作/说的话。"
-            f"用你自己的语气回一句（可以疑惑、无语、反问、撒娇），"
-            f"别用固定台词，也别解释「这是戳一戳」。】"
+            f"用你自己的语气回一句（按你当时的心情来：高兴、嫌烦、想逗他、反问都行），"
+            f"别用固定台词，也别解释「这是戳一戳」；"
+            f"表情换着用，别每次都甩同一张。】"
         )
         _pctx = list(recent_group_msgs.get(str(gid)) or [])[-6:] if gid else None
         _old_ctx = dict(llm_mod.TOOL_CTX)

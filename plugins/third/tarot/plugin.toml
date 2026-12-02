@@ -1,13 +1,20 @@
 [plugin]
 name = "tarot"
-version = "0.1.0"
+version = "0.1.1"
 description = "塔罗牌：22 张大阿卡纳，正/反位随机，每人每天一张"
 
 [[tools]]
 name = "tarot_draw"
-description = "抽一张塔罗牌（22 张大阿卡纳，正/反位随机，每人每天一张）。用户说「塔罗牌」「抽张塔罗」「帮我占卜一下」时用。抽完用自己的语气解读，别照抄牌义。"
+description = """
+抽一张塔罗牌（22 张大阿卡纳，正/反位随机，每人每天一张）。
+什么时候抽：用户明确说「抽张塔罗」「塔罗牌」「帮我占卜一下」「给我抽一张」时才抽。
+什么时候不抽：问「塔罗牌功能能用吗」「怎么用」「介绍一下」时，只介绍玩法，**不要抽**。
+@ 别人：用户 @ 某人 说「给他抽/看看他的牌」时，qq 填**被 @ 的那个人**的 QQ 号。
+抽完用她自己的语气解读，别照抄牌义；牌面图会进待发列表，
+必须用 send(pending=编号, text=你的解读) 图和一句解说一起发，不要只发图。
+"""
 level = "safe"
 handler = "services.tarot_tool:draw"
 scope = ["private", "group"]
 hold = true
-parameters = { type = "object", properties = { qq = { type = "string", description = "抽给谁（QQ 号），省略=当前说话人" } } }
+parameters = { type = "object", properties = { qq = { type = "string", description = "抽给谁（QQ 号）。用户 @ 某人 时填那个人的 QQ；省略 = 当前说话人" } } }

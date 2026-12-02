@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from collections import deque
 from pathlib import Path
@@ -99,6 +100,8 @@ SUMMARY = {
     "状态": "心情值 · 当前状态 · 那件事的心理",
     "档案": "称呼 · 身份 · 好感 · 印象最深的事",
     "总结": "判读模型：这句在接哪句、到底在说什么",
+    "这句的意思": "谐音/错别字：只给你自己看，别复述、别纠正",
+    "复读": "同一句被刷屏，别当成人多意见",
     "记忆": "按这句话检索到的旧事",
     "档案库": "30 天以前的旧事（只她自己能查）",
     "图书馆": "外部语料/书，人称仅供参考",
@@ -106,8 +109,8 @@ SUMMARY = {
     "白月光": "借他习惯的说话方式，不做他",
 }
 # 打印顺序（也是 /测函数 流水线 的顺序）
-STAGE_ORDER = ("气氛", "称呼", "状态", "档案", "人物", "总结", "记忆", "档案库",
-               "图书馆", "已回", "白月光")
+STAGE_ORDER = ("气氛", "复读", "称呼", "状态", "档案", "人物", "总结", "这句的意思",
+               "记忆", "档案库", "图书馆", "已回", "白月光")
 # 单独一个块标题：/看模板 里一眼能认出「这是流水线取回来的数据」，
 # 而不是混在人格/规矩/历史里找（用户 2026-11-24）。
 PIPE_HEADER = "▍PIPELINE｜回复前动态取数（优先参考，别复述块名；某步失败只丢那步）"
@@ -115,6 +118,67 @@ PIPE_HEADER = "▍PIPELINE｜回复前动态取数（优先参考，别复述块
 
 def _hdr(name: str) -> str:
     return f"▍{name}｜{SUMMARY.get(name, '')}".rstrip("｜")
+
+
+_VIS_MARK = ("[图片识别结果]", "[视频解析结果]",
+             "【图片识别结果】", "【视频解析结果】")
+
+
+def split_summary(raw: str) -> tuple:
+    """把「事实摘要｜检索词：绷不住了」拆成 (摘要, 检索词)。
+
+    2026-12-02 理解层：`mood_judge.summarize` 在同一次调用里顺带给谐音/错别字的
+    规范写法（不额外花钱），这里拆出来：
+      · 摘要 → 「▍总结」块（和以前一样）
+      · 检索词 → 只喂检索 + 「▍这句的意思」私有块，**不进总结、不进记忆正文**
+    """
+    s = str(raw or "").strip()
+    if not s:
+        return "", ""
+    parts = re.split(r"[｜|]?\s*检索词\s*[:：]\s*", s, maxsplit=1)
+    head = parts[0].strip(" ｜|")
+    hint = (parts[1] if len(parts) > 1 else "").strip(" 。，,｜|")
+    if hint in ("-", "—", "无", "none", "None", "空", "没有"):
+        hint = ""
+    if len(hint) > 12:          # 太长的一定不是词
+        hint = ""
+    return (head or s), hint
+
+
+def only_shells(text: str) -> bool:
+    """剥完视觉报告后是不是只剩「名字：」「（这一段群聊共 N 条…）」这类空壳。
+
+    ⚠️ 不能用「字数 < 4」判：短句（「冲鸭！」「在吗」）只有两三个字，
+    那样会被当成媒体 → 又跳过总结 → 记忆标题退回原话（2026-12-01 踩过）。
+    """
+    for ln in str(text or "").split("\n"):
+        ln = re.sub(r"^\s*\d+[.、]\s*", "", ln).strip()
+        if not ln or ln.startswith("（"):
+            continue
+        body = re.sub(r"^[^：:]{0,24}[：:]\s*", "", ln).strip()
+        if body:
+            return False
+    return True
+
+
+def strip_visual_blocks(text: str) -> str:
+    """去掉视觉报告行，只留文字对话。
+
+    2026-12-01：以前只要段里有**任何一条**带图，整段都被判成「媒体」→
+    跳过总结 → 记忆的目录标题只能退回原话（用户：「记忆目录好像还是对话」）。
+    现在剥掉报告行，只要还剩文字就照常总结。
+    """
+    out = []
+    for ln in str(text or "").split("\n"):
+        if any(m in ln for m in _VIS_MARK):
+            head = ln
+            for m in _VIS_MARK:
+                head = head.split(m)[0]
+            if head.strip():
+                out.append(head.rstrip())
+            continue
+        out.append(ln)
+    return "\n".join(out)
 
 
 # 记忆「旧背景」补位：主路命中太少（题面短）时才多查一路 —— 用上一段的
@@ -391,17 +455,39 @@ async def build(
         except Exception as e:
             fail("气氛", e)
 
+    # ---------- ⓪-b 复读（2026-12-02，零模型调用） ----------
+    # 真机：同一句被 4 个人刷屏。她若接话，会把 4 条当成 4 个人的共同意见；
+    # 而且那句带骂人词。这里只加一行提示，不改任何状态。
+    try:
+        if gid:
+            from . import group_scene as _gs_rep
+            _rep_txt, _rep_n = _gs_rep.repeat_of(gid, 10)
+            if _rep_n >= 3:
+                _rep_line = (
+                    _hdr("复读")
+                    + f"\n· 「{_rep_txt[:24]}」被 {_rep_n} 条消息重复"
+                    + "\n· 这是复读刷屏，**不是多少人一起这么说**；别跟着复述、"
+                      "别顺着里面的话骂人，想接就接这个「在复读」本身"
+                )
+                if blocks:
+                    blocks.insert(1, _rep_line)
+                else:
+                    blocks.append(_rep_line)
+                stages["复读"] = f"×{_rep_n}"
+    except Exception as e:
+        logger.debug(f"[PIPE] 复读检测失败: {type(e).__name__}: {e}")
+
     # ---------- ④ 总结 + 图书馆：并行启动 ----------
     summary = ""
+    _sum_hint = ""      # 摘要顺带给的「检索词」（谐音/错字的规范写法，理解层用）
     # ⚠️ 2026-11-24：图片/视频的 text 里带着完整视觉报告（[图片识别结果]…），
     # 再让总结 LLM 压一遍，会把「画面描述」重新塞回 prompt —— 她就会先描述图再回答。
-    # 视觉分支自己已经有「不要复述画面」的最高 recency 规则；这里直接跳过总结。
-    _txt_s = str(text or "")
+    # 2026-12-01 修：不再「有图就整段不总结」，改成**先剥掉报告行**，
+    #   只要还剩文字就正常总结（否则段里一条图会把整轮的摘要/目录标题都废掉）。
+    _txt_s = strip_visual_blocks(str(text or ""))
     _is_media = (
-        "[图片识别结果]" in _txt_s
-        or "[视频解析结果]" in _txt_s
-        or _txt_s.strip() in ("[图片]", "[表情]", "[视频]")
-        or "【对方发了一个表情包" in _txt_s
+        _txt_s.strip() in ("", "[图片]", "[表情]", "[视频]")
+        or only_shells(_txt_s)
     )
     # 图书馆（RAG v3）实测 5~14s：串在总结后面就必然超时（以前写死 2.5s，
     # 结果「图书馆=0」10/10）。这里先发出去，跟总结/记忆并行，最后再收。
@@ -424,7 +510,8 @@ async def build(
             from . import config as _cfg
             if _cfg.power_on("library"):
                 _lib_task = asyncio.create_task(
-                    _ac0.recall(_lib_seed, speaker_qq=speaker_qq, recent_ctx=[]))
+                    _ac0.recall(_lib_seed, speaker_qq=speaker_qq,
+                                recent_ctx=[], gid=str(gid or "")))
     except Exception:
         _lib_task = None
 
@@ -448,11 +535,26 @@ async def build(
                         _ctx4 = [f"（之前群里在聊：{str(_sm4)[:120]}）"] + _ctx4
                 except Exception:
                     _ctx4 = []
-            summary = await _step(
+            # 2026-12-02 用户：「前文也应该有前文的标签和摘要啊，等于她拉了就是上帝视角看了」。
+            # 每段的 `brief`（流水线总结｜她回了什么）一直存着，但只被拿去补检索词，
+            # 从没喂给摘要 —— 摘要只能对着裸文本猜，于是把上下文话题当成了当前句。
+            # 这里把最近 3 段结论塞到最前面（加工过的结论优先于裸文本）。
+            try:
+                from . import segments as _seg4
+                _bfs4 = [str(r.get("brief") or "").strip()
+                         for r in _seg4.recent_processed(session_key, 3)]
+                _bfs4 = [b for b in _bfs4 if b]
+                if _bfs4:
+                    _ctx4 = (["（前文摘要，已经加工过的结论；用它理解指代，别复述）"
+                              + "；".join(_bfs4[-3:])] + list(_ctx4))
+            except Exception as _be:
+                logger.debug(f"[PIPE] 前文摘要拼接失败: {type(_be).__name__}: {_be}")
+            _sum_raw = await _step(
                 "总结",
-                mood_judge.summarize(text, session_key, _ctx4,
+                mood_judge.summarize(_txt_s or text, session_key, _ctx4,
                                      speaker=speaker_name),
                 min(6.0, left())) or ""
+            summary, _sum_hint = split_summary(_sum_raw)
             if summary:
                 blocks.append(_hdr("总结") + "\n· " + summary)
                 stages["总结"] = "✓"
@@ -462,6 +564,31 @@ async def build(
             fail("总结", e)
             summary = ""
 
+    # ---------- ④' 理解层：谐音 / 错字（2026-12-02） ----------
+    # 用户：「拼装里也要跟她说这里的什么什么是谐音，让她明白原文和理解，有助于回复」。
+    # 产出只做两件事：① 扩检索词 ② 一个「只给她自己看」的私有块。
+    # ⚠️ 绝不写进「历史对话」/群聊现场，也绝不复述/纠正（见 docs/understanding-layer-design.md）。
+    _gloss = {}
+    try:
+        from . import gloss as _gloss_mod
+        _gloss = _gloss_mod.gloss_of(_txt_s or "", extra=_sum_hint)
+    except Exception:
+        _gloss = {}
+    if _gloss.get("pairs"):
+        _ptxt = "、".join(f"「{a}」＝「{b}」" for a, b in _gloss["pairs"])
+        blocks.append(
+            _hdr("这句的意思")
+            + f"\n· 这条里的 {_ptxt}（谐音/错别字，按后者理解）"
+            + "\n· 顺着这个意思接话就行，不用点破：别复述这一行、别纠正他、也别解释这个词"
+        )
+        stages["理解"] = f"✓({_gloss.get('source')})"
+        try:
+            diag.emit("gloss", raw=_gloss.get("raw", "")[:80],
+                      gloss=_gloss.get("gloss", ""), conf=_gloss.get("conf"),
+                      src=_gloss.get("source"))
+        except Exception:
+            pass
+
     # 总结失败就用原话当检索词；媒体消息不要拿整段视觉报告去检索，
     # 否则记忆/图书馆块里又会出现画面细节。
     # 2026-11-27：意图层给了 memory 检索词就优先用它（它只留关键词，
@@ -470,6 +597,9 @@ async def build(
         query = f"{speaker_name or '对方'} 图片"
     else:
         query = _qs.get("memory") or summary or str(text or "")[:120]
+    # 谐音/错字：把规范写法追加到检索词后面（原词不动）
+    if _gloss.get("terms"):
+        query = f"{query} {' '.join(_gloss['terms'])}"
     diag.emit("query", gid=gid,
               src=("media" if _is_media else
                    "atmo" if _qs.get("memory") else

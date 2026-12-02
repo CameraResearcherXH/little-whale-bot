@@ -145,6 +145,9 @@ def remember(
     # 她当时的心理活动（判读模型推断的 mind）：档案里「印象最深的一件事」
     # 要连这句话一起给她看（用户 2026-11-20）。
     mind: str = "",
+    # 目录标题 = 一句「事」（流水线事实摘要 / 她自己记的 MEMO），不是原话。
+    # 2026-12-01 用户：「记忆目录好像还是对话啊，不是我描述的事情概括类」。
+    title: str = "",
 ) -> str:
     """
     返回这条记忆的 id。
@@ -162,7 +165,7 @@ def remember(
             emotion_weight=emotion_weight, mood_word=mood_word,
             mood_value=mood_value, gid=gid, session=session,
             delta=delta, salience=salience, valence=valence,
-            turn_id=turn_id, mind=mind,
+            turn_id=turn_id, mind=mind, title=title,
         )
     _diag.emit("write", about=about_qq, kind=kind, gid=gid, src="json",
                txt=text[:60], imp=importance, sal=salience)
@@ -184,7 +187,7 @@ def remember(
         emotion_weight=emotion_weight, mood_word=mood_word,
         mood_value=mood_value, gid=gid, session=session,
         delta=delta, salience=salience, valence=valence,
-        turn_id=turn_id, mind=mind)
+        turn_id=turn_id, mind=mind, title=title)
     tokens = tokenize(text)
     token_set = set(tokens)
 
@@ -208,6 +211,8 @@ def remember(
                 d["valence"] = _val
             if mind:
                 d["mind"] = str(mind)[:100]
+            if title:
+                d["title"] = str(title)[:60]
             _save_index(idx)
             # 顺便把完整版也更新一下（保留 timestamp 追加）
             f = BLOCK_DIR / f"{d['id']}.json"
@@ -254,6 +259,8 @@ def remember(
             d["valence"] = _val
         if mind:
             d["mind"] = str(mind)[:100]
+        if title:
+            d["title"] = str(title)[:60]
         _save_index(idx)
         f = BLOCK_DIR / f"{best_id}.json"
         try:
@@ -293,7 +300,9 @@ def remember(
         "last_hit_at": now,
         "hit_count": 0,
         "status": "active",
+        # summary 仍留原话（去重/兼容口径）；title 是目录里给人看的那句「事」
         "summary": text[:80],
+        "title": str(title or "")[:60],
     }
     (BLOCK_DIR / f"{mid}.json").write_text(
         json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -301,6 +310,7 @@ def remember(
     idx["items"].append({
         "id": mid,
         "summary": full["summary"],
+        "title": full["title"],
         "kind": kind,
         "about_qq": full["about_qq"],
         "tags": full["tags"],
@@ -834,7 +844,9 @@ def recall(
                 detail = ""
         results.append({
             "id": d["id"],
-            "summary": d["summary"],
+            # 目录/证据里显示的那一行：优先 title（一句「事」），没有才退回原话摘要
+            "summary": d.get("title") or d["summary"],
+            "title": d.get("title") or "",
             # text = 原文（截到 RECALL_TEXT_MAX，防止把 prompt 撑爆）
             "text": (detail.strip() or d["summary"])[:RECALL_TEXT_MAX],
             "text_full": detail,
@@ -903,7 +915,7 @@ def recall_catalog(query: str, *, offset: int = 0, limit: int = 10,
             _ts = float(d.get("created_at") or 0)
             items.append({
                 "no": i, "id": d["id"],
-                "summary": str(d.get("summary") or "")[:60],
+                "summary": str(d.get("title") or d.get("summary") or "")[:60],
                 "ago": _humanize_ago(now_ts - _ts),
                 "time_str": time.strftime("%m-%d %H:%M", time.localtime(_ts)),
                 "emotion_mark": emotion_mark(_emo_of(d)) or "·",
@@ -1151,7 +1163,8 @@ def recall_by_time(start_ts: float, end_ts: float, *,
                 detail = ""
         results.append({
             "id": d["id"],
-            "summary": d["summary"],
+            "summary": d.get("title") or d["summary"],
+            "title": d.get("title") or "",
             "text": (detail.strip() or d["summary"])[:RECALL_TEXT_MAX],
             "text_full": detail,
             "kind": d["kind"],

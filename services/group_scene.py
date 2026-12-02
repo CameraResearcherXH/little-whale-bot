@@ -1351,6 +1351,14 @@ def _rows(gid: str, limit: int = 20, window: float = 0.0) -> list:
     return rows[-max(1, int(limit)):]
 
 
+# 「上一条是不是在要图」：只有这种才算「图是发给他的」。
+# 只是聊到图/接话（「没看过」「这玩意出漫剧了」）不算 —— 那多半是发给大家的。
+_WANT_IMAGE_RE = re.compile(
+    r"(图|照片|截图|原图).{0,6}(呢|看看|发我|给我|来一张|在哪)"
+    r"|(发|拍|截|传).{0,4}(图|照片|截图)"
+)
+
+
 def image_target(gid: str, sender_qq: str, at_qqs=None, bot_qq: str = "",
                  names: dict | None = None) -> tuple:
     """
@@ -1364,8 +1372,16 @@ def image_target(gid: str, sender_qq: str, at_qqs=None, bot_qq: str = "",
       1. @ 了她 → bot
       2. @ 了别人 → person（那个人的名字）
       3. 上一条是她说的话 → bot（他在接她）
-      4. 上一条是某人说的 → person（他在接那个人）
-      5. 都没有 → unknown（看不出来，让她自己判断）
+      4. 上一条**明确在要图/问图** → person（那个人在等这张图）
+      5. 上一条只是别人在聊天 → group（多半是发给大家的）
+      6. 都没有 → unknown（看不出来，让她自己判断）
+
+    ⚠️ 2026-12-02 用户纠正（真机 12-01 22:31 异兽迷城）：
+      「白饭团子这句就是发给大家的，只是她姐姐接了这句话而已。」
+      以前规则 4 是「上一条是某人说的 → person（他在接那个人）」——
+      这是**因果倒置**：别人接话 ≠ 这张图是发给他的。
+      结果 vision_agent 给她写「这张图是 白饭团子 发给 姐姐 的，**不是在跟你说**」，
+      段行却写「→ 大家」，两套结论打架，她连图都不敢评论。
     """
     gid = str(gid or "")
     at = [str(x) for x in (at_qqs or []) if str(x)]
@@ -1385,9 +1401,51 @@ def image_target(gid: str, sender_qq: str, at_qqs=None, bot_qq: str = "",
         if last.get("is_bot"):
             return "bot", "你", "你刚说完话，他在接你"
         who = str(last.get("name") or last.get("qq") or "")
+        _prev = str(last.get("text") or "")
+        if who and _WANT_IMAGE_RE.search(_prev):
+            return "person", who, f"上一条 {who} 在要图"
         if who:
-            return "person", who, f"他在接 {who} 的话"
+            return "group", "", f"上一条是 {who} 说的（可能在接他，也可能发给大家）"
     return "unknown", "", "看不出在跟谁说话"
+
+
+_REPEAT_PUNCT = re.compile(
+    r"[\s，。！？、,.!?~～…\"'“”‘’()（）\[\]【】<>《》]+")
+
+
+def repeat_of(gid: str, n: int = 10) -> tuple:
+    """最近 n 条里，同一句被**不同人**复读了几次 → (原句, 次数)；没有就 ("", 0)。
+
+    2026-12-02 真机：同一句「群里就有个玩gal玩傻的脑残黑武玩家」在 3 分钟内被 4 个人
+    先后复读。她如果接话，会把 4 条当成 4 个人的共同意见；而且这句带骂人词，
+    她的规则是不骂人。标签层以前完全没有「复读」这个概念。
+
+    判法（零模型调用）：
+      · 去标点后完全相同、长度 ≥4；
+      · 至少 2 个不同的人（同一个人刷屏不算复读）；
+      · 总共 ≥3 条。
+    """
+    try:
+        rows = recent_messages(gid, limit=max(6, int(n)))
+    except Exception:
+        return "", 0
+    seen: dict = {}
+    for r in rows:
+        r = r or {}
+        if r.get("is_bot"):
+            continue
+        raw = str(r.get("text") or "")
+        t = _REPEAT_PUNCT.sub("", raw)
+        if len(t) < 4:
+            continue
+        d = seen.setdefault(t, {"n": 0, "qq": set(), "raw": raw})
+        d["n"] += 1
+        d["qq"].add(str(r.get("qq") or ""))
+    best_txt, best_n = "", 0
+    for _t, d in seen.items():
+        if len(d["qq"]) >= 2 and d["n"] >= 3 and d["n"] > best_n:
+            best_txt, best_n = d["raw"], d["n"]
+    return best_txt, best_n
 
 
 def recent_messages(gid: str, limit: int = 20, window: float = 0.0) -> list:

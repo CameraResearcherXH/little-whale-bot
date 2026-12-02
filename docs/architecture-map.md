@@ -1,5 +1,7 @@
 > ⚠️ **as-built 快照（2026-11-20）**：描述当时的实现，不是目标设计。
 > 现行设计以 [DESIGN.md](DESIGN.md) 为准；差异见 [design-audit-2026-11-25.md](design-audit-2026-11-25.md)。
+> 2026-12-02 起新增：`services/capabilities.py` 能力开关 + 本地兜底（见 DESIGN §2.1）、
+> 自己的 WebUI（`webui/server.py` + `webui/ui.html`，不再依赖 NapCat WebUI）。
 > 已知：分层/拓扑/7 份副本的当时快照；目录结构可能已变。
 
 # 整体架构地图 + 问题定位（2026-11-20）

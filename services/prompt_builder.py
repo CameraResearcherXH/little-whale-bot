@@ -68,6 +68,7 @@ def build_prompt(
     focus_qqs=None,
     addressed: bool = True,
     scene_text: str = "",
+    segment_n: int = 0,
 ) -> str:
     """
     返回值直接放在用户消息前面作为上下文（或合并进用户消息）。
@@ -110,10 +111,22 @@ def build_prompt(
         except Exception:
             _nick = ""
         _who = f"{_call or '对方'}({speaker_qq})"
-        _plines = [
-            "▍这一条消息的人称（只对当前这条有效，别套到历史行上）",
-            f"· 「我」= 说话人 {_who}",
-        ]
+        # 2026-12-01 用户：⭐ 把人叫过来之后，要**基于整段上下文**一起看再回，
+        # 而不是只盯激活的那一句。以前 user_text 是整段、这里却写「这一条消息的人称」，
+        # 模型就只按最后一条理解 —— 这是「每次回复都像只看了激活那句」的直接原因。
+        _is_seg = int(segment_n or 0) > 1
+        if _is_seg:
+            _plines = [
+                f"▍这一段的人称（共 {int(segment_n)} 条，按时间顺序；"
+                "每行开头的「名字(尾号):」才是那行的说话人）",
+                f"· 最后一条是 {_who} 说的",
+                "· 段里每一行的「我」都指**那一行开头的那个人**，不是统一指某一个人",
+            ]
+        else:
+            _plines = [
+                "▍这一条消息的人称（只对当前这条有效，别套到历史行上）",
+                f"· 「我」= 说话人 {_who}",
+            ]
         if _call:
             _how = f"· 回复里称呼他时，就叫「{_call}」"
             if _nick and _nick != _call:
@@ -128,7 +141,15 @@ def build_prompt(
                 _nm = _q
             _fnames.append(f"{_nm}({_q})")
         _ftxt = "、".join(_fnames)
-        if addressed:
+        if _is_seg:
+            if addressed:
+                _plines.append(
+                    "· 段里带 ⭐ / 「→ 你」的行才是对你说的；其余是别人之间在聊 —— "
+                    "但**要先通读整段**，看清话题怎么走到这里的，再决定回哪几条")
+            else:
+                _plines.append(
+                    "· 这一段没有 ⭐ / 「→ 你」→ 没人在叫你，是群友之间在聊")
+        elif addressed:
             _plines.append("· 这条 @ 了你 / 喊了你的名字 → 里面的「你」= 你")
         elif _ftxt:
             _plines.append(
@@ -139,10 +160,33 @@ def build_prompt(
             _plines.append("· 这条没 @ 你 → 里面的「你」可能指别人，别默认是在说你")
         if _ftxt:
             _plines.append(f"· 「他/她」优先指 {_ftxt}，不是你、也不是说话人")
-        _plines.append(
-            "· 历史每行开头的「名字:」才是那行的说话人；正文里的「我」指那一行的人"
-        )
+        if not _is_seg:
+            _plines.append(
+                "· 历史每行开头的「名字:」才是那行的说话人；正文里的「我」指那一行的人"
+            )
         pieces.append("\n".join(_plines))
+
+        # 0.55 我在跟谁说话（2026-12-01 用户：档案是润滑剂，每轮都给基准，P7）
+        try:
+            _aff = float(profiles.affinity_now(speaker_qq) or 0.0)
+        except Exception:
+            _aff = 0.0
+        try:
+            _int = float(profiles.intimacy(speaker_qq) or 0.0)
+        except Exception:
+            _int = 0.0
+        _bot_call = ""
+        try:
+            from . import callname as _cn
+            _bot_call = str(_cn.bot_call_of(speaker_qq, _gid) or "").strip()
+        except Exception:
+            _bot_call = ""
+        _who = _call or speaker_name or speaker_qq
+        _who_line = f"· {_who}（{speaker_qq}）"
+        _who_line += (f"｜她叫你「{_bot_call}」" if _bot_call
+                      else "｜她叫你：（档案未定）")
+        _who_line += f"｜好感 {_aff:+.2f}｜关系温度 {_int:.2f}"
+        pieces.append("▍我在跟谁说话（基准，优先信这个）\n" + _who_line)
 
     # 0.6 这条消息 @/引用到的人：把他们的档案带上（用户：她该去查那个人的档案）
     if _focus:
@@ -186,16 +230,32 @@ def build_prompt(
     # 5. 拼装：背景 / 当前问题 明确分开
     # 为什么：所有东西糊成一大段时，模型会把注意力摊平，容易漏掉「这一句才是要回的」。
     # 用分隔线标出来，最后一条消息永远在最末尾，模型自然把权重压在那儿。
+    # 2026-12-01：整段进来时，别再说「当前这条」——否则模型把 13 条当 1 条看。
+    if int(segment_n or 0) > 1:
+        # 2026-12-02：不再写「共 N 条」——segment_n 是**整段**长度，
+        # 段行按插话窗口只渲染最后几条，两个数字对不上（真机：这里 59、下面 5）。
+        # 条数交给段行自己报（「共 5 条，更早的 54 条被略」）。
+        # 引用规则也按「有没有 ⭐」分岔：插话轮不再假装是 ⭐ 把她叫来的。
+        _head = (
+            "----------- 以下是当前这一段群聊（按时间顺序，最后一条最新）-----------\n"
+            "（先通读整段：谁在跟谁说话、话题怎么走到这里、哪几条在叫你。"
+            "可以只回其中一条，也可以把几条一起答 —— 别只盯最后一句。"
+            + ("**引用默认挂 ⭐ 那几条**，别顺手引段尾；引错号会被系统丢掉。）\n"
+               if addressed else
+               "**这一段没有 ⭐，是你在插话**：要引就引你真正在评论的那一条，"
+               "找不到就不引 —— 别为了凑规则引段尾；引错号会被系统丢掉。）\n")
+        )
+    else:
+        _head = ("----------- 以下是当前要回复的消息（重点看这条，别答非所问）"
+                 "-----------\n")
     if pieces:
         return (
             "----------- 以下是背景（供你理解情况，不必逐条回应）-----------\n"
             + "\n\n".join(pieces)
-            + "\n\n----------- 以下是当前要回复的消息（重点看这条，别答非所问）-----------\n"
+            + "\n\n" + _head
             + user_text
         )
-    return (
-        "----------- 以下是当前要回复的消息（重点看这条）-----------\n" + user_text
-    )
+    return _head + user_text
 
 
 # ================= 上下文分块 + 预算分配 =================
@@ -214,6 +274,8 @@ BLOCK_BUDGET = {
     #    也就是说「记忆目录」和「昨日总结」这两块**从来没有进过 prompt**（2026-11-17 审计）。
     "memory":       (120, 400),   # 兼容旧调用方，build_packet 不再产出
     "memory_index": (120, tuning.i("CTX_EVIDENCE")),
+    # 2026-12-01（agent 化）：风格候选（5 句原话），只作线索，让她自己决定学不学
+    "style_cand":   (0,   200),
     "yesterday":    (0,   tuning.i("CTX_SUMMARY")),
     "library":      (0,   350),
     "revisit":      (0,   180),
@@ -309,7 +371,17 @@ def _recall_query(text: str, limit: int = 180) -> str:
             s2 = m.group(1)
         picked.append(s2.strip())
     q = " ".join(picked[-3:])[:limit].strip()
-    return q or raw[:limit]
+    q = q or raw[:limit]
+    # 2026-12-02 理解层：谐音/错字只追加规范写法，**原词不动**
+    #（覆盖率仍按原词算，等价词不把无关记忆顶成强相关 —— 和 rag_labels 同一套口径）
+    try:
+        from . import gloss as _gl
+        _g = _gl.gloss_of(q)
+        if _g.get("terms"):
+            q = f"{q} {' '.join(_g['terms'])}"
+    except Exception:
+        pass
+    return q
 
 
 # 召回统计（给 `/测函数 记忆` 用）
@@ -511,6 +583,24 @@ def build_packet(
             contents["memory_index"] = ctx_budget.observe(
                 "long_doc_evidence", contents["memory_index"],
                 source=f"prompt:{session_key}")
+
+    # ③.5 他平时怎么说（2026-12-01 agent 化）：给 5 句原话当候选，
+    #      「有用就学那个句式，没用就忽略」——不强制模仿，也不进记忆块。
+    if speaker_qq and gid:
+        try:
+            from . import style_vault as _sv
+            _sl = []
+            for _i, _t in enumerate(
+                    _sv.samples(gid, speaker_qq, limit=5, diverse=True) or [], 1):
+                _t = str(_t or "").strip()
+                if _t:
+                    _sl.append(f"{_i}. 「{_t[:40]}」")
+            if _sl:
+                contents["style_cand"] = (
+                    "▍他平时怎么说（候选，只是线索；有用就学那个句式，没用就忽略）\n"
+                    + "\n".join(_sl))
+        except Exception:
+            pass
 
     # ④ 图书馆（算力机 Agent，30 天以前的往事，仅供参考）
     if library_text:

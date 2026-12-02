@@ -110,10 +110,19 @@ MOOD_MODE = (os.getenv("MOOD_MODE", "delta") or "delta").strip().lower()
 MOOD_SCOPE = (os.getenv("MOOD_SCOPE", "session") or "session").strip().lower()
 MOOD_MAX_DELTA = tuning.f("MOOD_MAX_DELTA")
 
-# ============ P2：v 步进 + 锚点（DESIGN §3.1，2026-11-25 接线） ============
-#   v2 = 判读只报 impact 档位，代码做「伪观测 z → K → 步进」；
+# ============ P2：v 步进 + 锚点（DESIGN §3.1） ============
+#   v2 = 判读只报 impact 档位，代码做「档位 → 固定位移」（2026-12-02 起去掉 K 加权）；
 #   delta = 旧口径（累加 Δ），只作回滚（MOOD_UPDATE=delta）。
 MOOD_UPDATE = (os.getenv("MOOD_UPDATE", "v2") or "v2").strip().lower()
+# 2026-12-02（用户拍板）：**去掉卡尔曼滤波**。
+#   实测（近 7 天 1219 次判读）：同一个 impact 档位，K 在 0.05~0.63 之间飘，
+#   实际位移差 23 倍（±1 从 0.004 到 0.094）；而 LLM 给的档位本身很稳
+#   （±1 占 631/803）。卡尔曼在这里不是在压噪声，是在**放大**噪声。
+#   fixed（默认）= 档位 → 查表得固定位移（按实测中位数定标，平均手感不变）；
+#   kalman = 旧行为，只作回滚。
+MOOD_FILTER = (os.getenv("MOOD_FILTER", "fixed") or "fixed").strip().lower()
+DV_FIXED = {1: tuning.f("MOOD_DV_1"), 2: tuning.f("MOOD_DV_2"),
+            3: tuning.f("MOOD_DV_3")}
 _HL_MIN = {
     "group": tuning.f("MOOD_HALF_LIFE_GROUP_MIN"),
     "private": tuning.f("MOOD_HALF_LIFE_PRIVATE_MIN"),
@@ -322,7 +331,8 @@ def ad_of(session_key: str = "") -> dict:
             "base_a": AD_BASE_A, "base_d": AD_BASE_D}
 
 
-# ============ P2 状态机：impact → z → K → 步进（DESIGN §3.1） ============
+# ============ P2 状态机：impact → 固定位移 → 饱和（DESIGN §3.1） ============
+# 2026-12-02：K/P/Q/R 只在 MOOD_FILTER=kalman 回滚时使用；默认 fixed 不读 P。
 # 为什么要有这一层：
 #   旧口径把 LLM 报的 Δ 直接累加，模型说多少就是多少（一句话能翻脸）；
 #   新口径 LLM 只报**档位** impact∈{-2..+2}，步长/饱和/置信加权都在代码里，
@@ -488,7 +498,7 @@ def observe(session_key: str, impact: int, confidence: float = 0.6, *,
             sensitivity: float = None, reactivity: float = 1.0,
             anchor_level: int = None, word: str = "", why: str = "",
             src: str = "", about_qq: str = "", mind: str = "") -> dict:
-    """**唯一的心情更新链路**（P2）：impact 档位 → 伪观测 z → K → 步进。
+    """**唯一的心情更新链路**（P2）：impact 档位 → 固定位移（默认）/ K 加权（回滚）。
 
     返回 {v, dv, z, K, P, impact, anchored}；v 是外口径（-1~1）。
     `anchor_level` 非 None 且到第 ANCHOR_EVERY 个窗口 / 静默够久时做一次锚点。
@@ -538,7 +548,14 @@ def observe(session_key: str, impact: int, confidence: float = 0.6, *,
         k = (p / (p + r)) if (p + r) > 0 else 0.0
         d = 0.0 if imp == 0 else (1.0 if imp > 0 else -1.0)
         z = max(-1.0, min(1.0, v + d * _step_of(imp) * _sens))
-        dv = k * (z - v)
+        if MOOD_FILTER == "kalman":
+            # 旧链路：K 加权（回滚用）
+            dv = k * (z - v)
+        else:
+            # 确定性位移：档位 → 固定幅度（按实测中位数定标），不再乘 K。
+            # 同一个词 + 同一个档位 → 位移稳定，只受「人设敏感度 × 饱和」影响。
+            _mag = DV_FIXED.get(min(3, abs(int(imp))), DV_FIXED[1])
+            dv = d * _mag * _sens
         dv *= (1.0 - SATURATION * abs(v))
         dv = max(-HARD_CAP, min(HARD_CAP, dv)) * scale
         rec["value"] = _clamp((v + dv) * 100.0)
@@ -1252,7 +1269,7 @@ def set_label(label: str, session_key: str = "") -> str:
 def set_judge(session_key: str, word: str, value: float, *,
               why: str = "", src: str = "", mind: str = "",
               delta: float = 0.0, target: str = "",
-              target_qq: str = "") -> dict:
+              target_qq: str = "", unreliable: str = "") -> dict:
     """
     存**判读模型**给的心情（mood_judge）。这是影子字段：
 
@@ -1283,6 +1300,9 @@ def set_judge(session_key: str, word: str, value: float, *,
            # 以前一律记说话人（design §1.1）。
            "target": str(target or ""),
            "target_qq": str(target_qq or ""),
+           # 2026-12-02 弃权门：非空 = 这次观测不可靠（只记流水，不进好感/刻痕），
+           # 值就是原因（confidence 低 / 同词方向矛盾 / relevance 低）。
+           "unreliable": str(unreliable or ""),
            "at": now}
     st = _load()
     st["global"] = _decay(st["global"], now)
@@ -1647,6 +1667,43 @@ def mood_prompt(session_key: str = "") -> str:
     return ""
 
 
+def _rel_phrase(rel_line: str) -> str:
+    """把「信任0.52｜亲近0.91」翻成人话。
+
+    2026-12-02 用户认可的方向：数值是参数，模型读到只会「知道关系好」；
+    人话是反应，模型才会「对他好」。这里只换措辞，**不动任何数值**。
+    """
+    s = str(rel_line or "").strip()
+    if not s:
+        return ""
+    d = {}
+    for part in s.split("｜"):
+        m = re.match(r"(信任|尊重|亲近)\s*([0-9.]+)", part.strip())
+        if m:
+            d[m.group(1)] = float(m.group(2))
+    if not d:
+        return s
+    bits = []
+    _int = d.get("亲近")
+    if _int is not None:
+        if _int >= 0.8:
+            bits.append("已经很熟了")
+        elif _int >= 0.5:
+            bits.append("挺近的")
+        elif _int >= 0.2:
+            bits.append("还算熟")
+    _tr = d.get("信任")
+    if _tr is not None:
+        if _tr >= 0.7:
+            bits.append("信得过")
+        elif _tr <= 0.35:
+            bits.append("还防着点")
+    _rs = d.get("尊重")
+    if _rs is not None and _rs >= 0.7:
+        bits.append("挺服你")
+    return "、".join(bits) or s
+
+
 def status_block(session_key: str = "", speaker_qq: str = "") -> str:
     """
     【你现在的状态】—— 写进上下文背景。
@@ -1673,19 +1730,22 @@ def status_block(session_key: str = "", speaker_qq: str = "") -> str:
     lines = []
     # 2026-11-20：心情**名词**由数值分档给出（每 0.2 一档），不是模型每次起名。
     #   · label  —— 她自己写过的原话（MEMO 带出来的），有就单独一行；
-    #   · word   —— 判读给的「刚才那件事的反应词」，单独一行，不混进心情名词。
+    #   · word   —— 判读给的「刚才那件事的反应词」，不混进心情名词。
     _lvl = float(m.get("value") or 0.0) / 100.0
     _state = label_for(_lvl)
-    lines.append(f"· 心情：{_state}（{_lvl:+.2f}；-1 最难受 / 0 平静 / +1 最开心）")
+    # 2026-12-02：从「状态报告」改成「还没消化的残留」。
+    #   用户原设计是对的（好感=过去、心情=现在、峰值事件+心理活动一起给），
+    #   但落地语法是**报参数**：模型读到「心情不错 + 刚有不愉快的事」只会去调和，
+    #   读到完整心理活动只会去「讲述」。同一组事实，报残留她会接着演。
+    #   数值保留（判断浓淡要用），但降级成括注，不再给「-1 最难受 / +1 最开心」这种标尺。
+    lines.append(f"· 心情是{_state}（{_lvl:+.2f}）")
     _a = float(m.get("a", AD_BASE_A))
     _d = float(m.get("d", AD_BASE_D))
     if abs(_a - AD_BASE_A) >= 0.08 or abs(_d - AD_BASE_D) >= 0.12:
-        lines.append(f"· 你现在的状态：{_ad_word(_a)}"
-                     f"｜掌控感 {_d:.2f}（0 被压着 / 1 说了算）")
+        lines.append(f"· 整个人{_ad_word(_a)}（掌控感 {_d:.2f}）")
     if label and label != _state:
-        lines.append(f"· 你自己写的感觉：{label}")
-    if word and word not in (_state, label):
-        lines.append(f"· 刚才那下：{word}")
+        lines.append(f"· 你自己说的感觉：{label}")
+
     # 2026-11-25：这里以前回显 `judge.mind`（判读模型从群聊编的），等于把猜测当成她的心理。
     # 现在只回显她自己写过的 [[THINK]]；没有就整行不写。judge.mind 只留给 /测函数 诊断。
     think = ""
@@ -1696,18 +1756,24 @@ def status_block(session_key: str = "", speaker_qq: str = "") -> str:
             think = str(_items[-1].get("text") or "").strip()
     except Exception:
         think = ""
-    if think:
-        lines.append(f"· 你心里那句话：{think}")
+    # 「刚才那下」+「心里那句话」合成一句余味，不再分两行报参数。
+    _after = word if (word and word not in (_state, label)) else ""
+    if _after and think:
+        lines.append(f"· 还没散的那点：{_after}——{think}")
+    elif _after:
+        lines.append(f"· 还没散的那点：{_after}")
+    elif think:
+        lines.append(f"· 心里还压着一句：{think}")
 
-    # 关系四量（P3）：只在偏离基线时出现一行，别每轮都占字数
+    # 关系四量（P3）：不再单开一行「你俩的关系：亲近0.43」（纯参数），
+    # 并到下面「你对 X」那一行做括注。
+    _rel_line = ""
     try:
         if speaker_qq:
             from . import relationship as _rel
-            _rl = _rel.render_line(speaker_qq)
-            if _rl:
-                lines.append(f"· 你俩的关系：{_rl}")
+            _rel_line = _rel_phrase(_rel.render_line(speaker_qq))
     except Exception:
-        pass
+        _rel_line = ""
 
     # 峰值事件：最近涨/跌幅度最大、且还没被后续反向波动抵消掉的那件事。
     # 用户 2026-11-20：心情名词要连这件事 + 当时的心理活动一起给她看；
@@ -1718,24 +1784,27 @@ def status_block(session_key: str = "", speaker_qq: str = "") -> str:
         _pk = {}
     if _pk:
         _pd = float(_pk.get("delta") or 0.0)
-        _pt = str(_pk.get("text") or "").strip()
+        # 事件本身也只留一截（记忆 summary 可能是 60 字的长句，会把心理碎片挤掉）
+        _pt = str(_pk.get("text") or "").strip()[:40]
         _pm = str(_pk.get("mind") or "").strip()
         if _pt:
             _opposite = ((_lvl > 0.05 and _pd < 0)
                          or (_lvl < -0.05 and _pd > 0))
             if _opposite and _pd < 0:
-                _line = (f"· 你现在的心情状态是：{_state}，"
-                         f"但是呢你最近经历了一件不愉快的事：{_pt}")
+                _line = f"· 那事其实还没过去：{_pt}"
             elif _opposite and _pd > 0:
-                _line = (f"· 你现在的心情状态是：{_state}，"
-                         f"不过呢你最近也遇到一件挺开心的事：{_pt}")
+                _line = f"· 心里还留着点亮（不是现在这件）：{_pt}"
             elif _pd > 0:
-                _line = f"· 最近最让你开心的一件事：{_pt}"
+                _line = f"· 心里亮过的一下：{_pt}"
             else:
-                _line = f"· 最近最让你难受的一件事：{_pt}"
+                _line = f"· 还堵着的那件事：{_pt}"
+            # 心理活动只给**碎片**：按第一个逗号/分号切开，只留最前面那一小截。
+            # 给碎片她会「感到」，给完整心理活动她会「讲述」——一讲述就成人机感。
             if _pm:
-                _line += f"（当时你心里：{_pm}）"
-            lines.append(_line[:170])
+                _frag = re.split(r"[；;，,。]", _pm.strip())[0][:18]
+                if _frag:
+                    _line += f"；一想起来，{_frag}"
+            lines.append(_line[:120])
 
     # 群聊总结（群聊才有）：直接复用审核那边打的标签总结
     key = str(session_key or "")
@@ -1757,11 +1826,12 @@ def status_block(session_key: str = "", speaker_qq: str = "") -> str:
     # 对「正在说话这个人」的好感 + 走势：她要知道「我喜不喜欢他、最近在涨还是在掉」，
     # 才谈得上「要不要对他安静 / 还要不要理他」。只给数值，不给结论。
     _qq = str(speaker_qq or "").strip()
+    _aff_shown = False
     if _qq.isdigit():
         try:
             from . import profiles as _pf
             from . import relationship as _rln
-            # 用 relationship.affinity_of：和「你俩的关系」那一行同源（含半衰期回落），
+            # 用 relationship.affinity_of：和关系行同源（含半衰期回落），
             # 以前这里读原始值、那里读衰减值，同一个人会显示两个数。
             _aff = float(_rln.affinity_of(_qq))
             _tr = _pf.affinity_trend(_qq)
@@ -1771,9 +1841,14 @@ def status_block(session_key: str = "", speaker_qq: str = "") -> str:
                 _mv = ("最近在往下掉" if float(_tr.get("drop") or 0) >= 0.03
                        else "最近在回暖" if float(_tr.get("up") or 0) >= 0.03
                        else "平稳")
-                lines.append(f"· 你对{_nm}的好感：{_aff:+.2f}（{_mv}）")
+                # 关系四量并进这一行做括注，别单开一行纯参数
+                _tail = f"；{_rel_line}" if _rel_line else ""
+                lines.append(f"· 你对{_nm}：{_aff:+.2f}（{_mv}{_tail}）")
+                _aff_shown = True
         except Exception:
             pass
+    if _rel_line and not _aff_shown:
+        lines.append(f"· 你俩：{_rel_line}")
     if not lines:
         return ""
     lines.append(

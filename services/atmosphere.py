@@ -93,7 +93,8 @@ _PROMPT_HEAD = (
     "memory=她自己的旧事；library=久远往事/书/资料；web=需要现查的事实"
     "（人名/价格/新闻/版本），不需要就留空；\n"
     "7) kind 判「这句是什么」：真的在要答案=ask；抱怨/丧/自嘲=vent；玩梗/接龙=meme；"
-    "陈述/播报=statement；在安慰人/哄人/道歉=comfort；指令/玩法=command；\n"
+    "陈述/播报=statement；在安慰人/哄人/道歉=comfort；指令/玩法=command；"
+    "**在调侃/阴阳/逗她=tease；在夸她或夸别人=praise**；\n"
     "8) 看不出来的字段就留空字符串/空数组，不要硬编。\n"
     "只输出 JSON，不要解释、不要 markdown：\n"
     '{"mood":"压抑/低落/尴尬/日常/轻松/热闹（挑一个）",'
@@ -106,7 +107,7 @@ _PROMPT_HEAD = (
     '"need_reply":"yes/no/unsure",'
     '"why":"为什么该/不该接，15 字内",'
     '"replied":"yes/no",'
-    '"kind":"ask/vent/meme/statement/comfort/command（挑一个）",'
+    '"kind":"ask/vent/meme/statement/comfort/command/tease/praise（挑一个）",'
     '"keywords":["最多 3 个短词"],'
     '"queries":{"memory":"","library":"","web":""}}'
 )
@@ -191,6 +192,9 @@ _KIND = {
     "statement": "statement", "陈述": "statement", "播报": "statement",
     "comfort": "comfort", "安慰": "comfort", "哄": "comfort",
     "command": "command", "指令": "command",
+    # 2026-12-02：调侃 / 夸 —— 以前都落到 meme/statement，她只能自己猜该不该回嘴
+    "tease": "tease", "调侃": "tease", "阴阳": "tease", "嘲": "tease", "逗": "tease",
+    "praise": "praise", "夸": "praise", "赞": "praise", "表扬": "praise", "彩虹屁": "praise",
 }
 
 # 每种类型给一句「怎么接」（≤16 字，进 prompt 用）
@@ -201,6 +205,8 @@ _KIND_TIP = {
     "statement": "可以只附和一句",
     "comfort": "接情绪，短一点",
     "command": "当指令处理",
+    "tease": "可以回嘴，但轻一点",
+    "praise": "接住夸，别自夸过头",
 }
 
 
@@ -317,11 +323,16 @@ def render(data: dict, n: int = 0) -> str:
             _r = ("，已经有人答了" if d.get("replied") == "yes"
                   else "，还没人答" if d.get("replied") == "no" else "")
             lines.append(f"· 要回的那句：{d['asks']}{_r}")
+        _nr_key = need_reply_of(d)
         _nr = {"yes": "该接", "no": "不用接",
-               "unsure": "拿不准（倾向不接）"}.get(need_reply_of(d), "")
+               "unsure": "拿不准（倾向不接）"}.get(_nr_key, "")
         if _nr:
             _why = f"，{d['why']}" if d.get("why") else ""
-            lines.append(f"· 该不该接：{_nr}{_why}（只作提示）")
+            # 2026-12-01 用户拍板：判「不用接」时要真沉默（协议 §02 同步改了）。
+            # 以前一律写「只作提示」，她看到「不用接」还是照插一句。
+            _tail = ("（默认沉默；除非你确实有一句具体的话要说）"
+                     if _nr_key in ("no", "unsure") else "（只作提示）")
+            lines.append(f"· 该不该接：{_nr}{_why}{_tail}")
         _qw = queries_of(d).get("web")
         if _qw:
             # 只提示「可能要现查什么」，不替她发请求：要不要搜、搜什么仍由她定。
@@ -354,7 +365,8 @@ def fresh(gid: str, tail=None) -> dict:
 async def classify(lines: list, text: str = "", *,
                    record_usage: bool = True,
                    purpose: str = "atmosphere",
-                   timeout: float = 0.0) -> dict:
+                   timeout: float = 0.0,
+                   session: str = "") -> dict:
     """对一组标签语跑一次「气氛 + 意图」标注（read 与离线评测共用）。
 
     失败抛异常（read 负责吞掉并降级）；返回已经过 `_parse` 清洗的 dict。
@@ -395,7 +407,7 @@ async def classify(lines: list, text: str = "", *,
             from . import llm_usage as _lu
             _lu.record_from_response(body, purpose=purpose,
                                      provider=str(p.get("provider") or "audit"),
-                                     model=model)
+                                     model=model, session=str(session or ""))
         except Exception:
             pass
     content = ((body.get("choices") or [{}])[0]
@@ -431,7 +443,7 @@ async def read(gid: str, *, exclude_mids=(), replied_mids=(),
         return dict(rec.get("data") or {})
 
     try:
-        data = await classify(lines, _cur)
+        data = await classify(lines, _cur, session=f"group_{gid}")
         if not data:
             _FAIL[gid] = {"at": now, "err": "空/无法解析"}
             return dict(rec.get("data") or {})

@@ -180,6 +180,13 @@ _NODE_ONLY_TOOLS = {
     "draw_image", "draw_from_pixiv", "pixiv_search",
     "cover", "rvc_cover", "tts_voice",
 }
+# 2026-12-02：按能力开关判断，而不是一刀切 NODE_COMPUTE。
+#   工具 → 能力名；走本地且本地实现就绪时，工具仍然注册（本地也能干）。
+_NODE_ONLY_TOOL_CAP = {
+    "sing": "cover", "cover": "cover", "rvc_cover": "cover",
+    "draw_image": "draw", "draw_from_pixiv": "draw", "pixiv_search": "draw",
+    "tts_voice": "tts", "video_understand": "video",
+}
 # 每个工具挂在哪：私聊 / 群聊。默认只挂私聊（老行为不变）。
 # NapCat 工具那两个 meta 工具要群聊也挂 —— 群里禁言、改名片、戳人这些本来就是群里的事。
 TOOL_SCOPES: dict = {}
@@ -391,10 +398,21 @@ def register_tool(spec: dict, handler, scope=("private",), hold=False) -> None:
         name = spec["function"]["name"]
     except Exception:
         return
-    # NODE_COMPUTE=0：算力机专属工具一律不注册，交给 plugins/third 的本机插件
-    if not NODE_COMPUTE and name in _NODE_ONLY_TOOLS:
-        logger.info(f"[TOOLS] NODE_COMPUTE=0 → 跳过算力机工具 {name}")
-        return
+    # 算力机专属工具：走本地时，看本地实现是否就绪（画图/翻唱要配好本地后端）
+    if name in _NODE_ONLY_TOOLS:
+        try:
+            from . import capabilities as _cap
+            _cn = _NODE_ONLY_TOOL_CAP.get(name, "")
+            if _cn and (not _cap.use_node("tool") or not _cap.use_node(_cn)):
+                _ok, _why = _cap.local_ready(_cn)
+                # tts / video 本地永远有降级路径（云端 TTS / 本地抽帧），不拦
+                if not _ok and _cn not in ("tts", "video"):
+                    logger.info(f"[TOOLS] 本地 {_cn} 未就绪（{_why}）→ 跳过 {name}")
+                    return
+        except Exception:
+            if not NODE_COMPUTE:
+                logger.info(f"[TOOLS] NODE_COMPUTE=0 → 跳过算力机工具 {name}")
+                return
     # CODE_AGENT=harness：self_tool 与它自造的 mytool_* 全部不注册，避免和 harness 抢活
     if HARNESS_ENABLED and (name.startswith("self_tool_") or name.startswith("mytool_")):
         logger.info(f"[TOOLS] CODE_AGENT=harness → 跳过 {name}")
@@ -739,7 +757,6 @@ TOOL_CATALOG = {
     "记忆与档案": (
         "【记忆与档案】\n"
         "· [[MEMO|emotion:情绪|text:内容]] —— 记一条记忆（40字内：先写谁做了什么，再写你的想法和感受，最多2条）\n"
-        "· [[MOOD|你此刻的心情]] —— 用你自己的话写心情（没有候选词，不发给对方）\n"
         "· [[CALL|bot:他叫你|user:你叫他|target:给谁]] —— 记称呼；给第三个人必须写 target；删用 del:user/bot/both\n"
         "· [[MEMORY|关键词]] —— 查近期记忆：默认返回 10 条目录（编号+时间+心情+摘要）\n"
         "  · [[MEMORY|关键词|翻页2]] —— 看第 2 页（每页 10 条）\n"
@@ -768,7 +785,12 @@ TOOL_CATALOG = {
         "  再调它打开，返回的正文里通常有分数/提交结果。\n"
         "· video_understand —— 看 B 站视频：转 B 站卡片/链接时，标题简介封面看不出内容（尤其没字幕），\n"
         "  就调它下载视频抽帧看画面，再总结视频讲了什么。\n"
-        "  可以直接 tool call 调；也可以写 [[video_understand|B站链接]] 文本标记，系统都会帮你排队看"
+        "  可以直接 tool call 调；也可以写 [[video_understand|B站链接]] 文本标记，系统都会帮你排队看\n"
+        "· look_image —— **看**一张图里是什么（不是搜出处）。别人说「你看这个」「刚发的那张」\n"
+        "  而你没看到图时用它；不填参数 = 当前说话人最近 6 小时发的图；\n"
+        "  对方引用了一张图说「这个」会自动沿引用找；也可以 qq 传名字/QQ 看谁发的\n"
+        "· see_avatar —— 看某个人的 QQ 头像长什么样（别人问「我头像好看吗」时用）；\n"
+        "  不填 qq = 当前说话人。拿到的是画面描述，好不好看你自己判断，别客套"
     ),
     "画图与搜图": (
         "【画图与搜图】\n"
@@ -1017,6 +1039,12 @@ MAX_REQ_ROUNDS = tuning.i("MAX_REQ_ROUNDS")
 THINK_BUDGET_FAST = tuning.f("THINK_BUDGET_FAST")
 THINK_BUDGET_DEEP = THINK_BUDGET_SEC
 MAX_REQ_ROUNDS_FAST = tuning.i("MAX_REQ_ROUNDS_FAST")
+# 翻历史算「看前文」，是理解动作，不该吃掉「干活」的轮数预算（2026-12-02 用户）。
+# 快速档只有 2 轮，翻一次历史就用掉一半，再想查别的就没预算了。
+try:
+    HISTORY_ROUNDS = max(1, int(os.getenv("HISTORY_ROUNDS", "2") or 2))
+except Exception:
+    HISTORY_ROUNDS = 2
 _DEEP_RE = re.compile(r"\[\[\[?\s*DEEP\s*(?:\|[^\]]{0,60})?\]\]\]?", re.I)
 
 # 往上翻历史最多多少条。用户 2026-11-11：「最高 20 条，以免把上下文拉爆」。
@@ -1434,6 +1462,19 @@ async def _history_slice(nstr: str) -> str:
         f"[REQ] 翻历史 {gid} 最近 {len(lines)} 条"
         f"（{sum(len(x) for x in lines)} 字，其中长消息 {_n_long} 条）"
     )
+    # 2026-12-02：翻历史要给「上帝视角」——不只有谁→谁，还要有**每段已经加工过的结论**。
+    # 每段 brief = 流水线总结｜她回了什么（segments.add_processed 时存的，一直没人读）。
+    # 以前这里只有裸原文，她翻上来还得自己重新总结一遍，等于白存。
+    try:
+        from . import segments as _seg_h
+        _bfs = [str(r.get("brief") or "").strip()
+                for r in _seg_h.recent_processed(f"group_{gid}", 3)]
+        _bfs = [b for b in _bfs if b]
+        if _bfs:
+            lines = (["〔前文摘要（已经加工过的结论，别复述）〕"]
+                     + [f"· {b}" for b in _bfs] + [""] + lines)
+    except Exception as e:
+        logger.debug(f"[REQ] 翻历史拼前文摘要失败: {type(e).__name__}: {e}")
     return "\n".join(lines)
 
 
@@ -1929,11 +1970,22 @@ async def _fulfill_requests(reply: str, msgs: list, client, headers: dict) -> st
 
     logger.info(f"[REQ] 模型请求 {kind}「{q}」→ 交给模型 {len(got)} 字")
 
-    msgs.append({"role": "assistant", "content": reply})
-    msgs.append({"role": "user", "content": (
-        f"{src}：\n{str(got)[:1200]}\n\n"
-        "基于上面的资料，用你自己的语气直接回答，不要照搬、不要提「资料」二字。"
-    )})
+    # ===== 「冻结 + 唤醒」（2026-12-02 用户）=====
+    # 调工具那一轮只算「我要去看」，正文作废 —— 把半成品原样塞回去，
+    # 模型会顺着它往下写（真机：翻完历史又去接翻之前那半句，等于没综合）。
+    # 查资料类冻结；唱歌/戳一戳这类「操作」保留她原来的话（那是成品的一部分）。
+    _FREEZE = {"HISTORY", "SEARCH", "MEMORY", "PROFILE", "WHO", "LIBRARY",
+               "TOOLS", "STICKER", "ARCHIVE"}
+    _echo = (f"（我调用了 [[{kind}|{q}]]，等结果）"
+             if kind in _FREEZE else reply)
+    msgs.append({"role": "assistant", "content": _echo})
+    if kind == "HISTORY":
+        _wake = ("上面是更早的群聊（带「谁→谁」；〔前文摘要〕是每段已经加工过的结论）。"
+                 "**先把前后文合起来看，再决定这一句该怎么接**："
+                 "别只接着最后一句、别复述历史，想清楚再开口。")
+    else:
+        _wake = "基于上面的资料，用你自己的语气直接回答，不要照搬、不要提「资料」二字。"
+    msgs.append({"role": "user", "content": f"{src}：\n{str(got)[:1200]}\n\n{_wake}"})
     r = await client.post(
         f"{ROLEPLAY_BASE_URL}/chat/completions", headers=headers,
         json={"model": ROLEPLAY_MODEL, "messages": msgs,
@@ -2006,15 +2058,18 @@ text 40 字内，先写谁做了什么，再写你的感受；一条回复最多
 # 用户看不到，只喂心情判读。
 THINK_PROTOCOL = """
 每一条回复最后写：[[THINK|你此刻心里那句话]]（20 字内，第一人称）。
-写了 [[MOOD]] 也不能省掉 THINK；不发出去，只给心情判读。
+不发出去，只给心情判读；心情名词由判读模型从这句话里取，你不用自己写心情标签。
 正文不要用括号写旁白/动作；正文里也不许出现「心里话/内心/心想/OS/旁白」这些字样。
 想不出说什么就只写 [[THINK|…]]，正文留空/沉默，别把心里话发出去。
 """
 
-# ================= [[MOOD]] 心情自述协议 =================
-# 用户 2026-11-19：「心情不能是我们指定的几种，不能在我们限制的几种心情范围内。
-#   她要自己有写心情的权利。」
-# 所以心情**不是**一个下拉框，而是她自己的一句话；这段只教她怎么写，不给候选词。
+# ================= [[MOOD]] 心情自述协议（已停用）=================
+# 2026-11-19 上线时是为了「心情不能被固定枚举限制」；
+# 2026-12-01 用户拍板删掉：
+#   「06c 可以删除，因为 06b 心理活动 + 心情 LLM 已经帮忙输出名词了，
+#     不需要她写心情名词。」
+# 现在心情名词的唯一来源 = 判读模型读她的 [[THINK]] 得出的 `word`。
+# 常量留着只给历史/回滚用，**不再进任何 prompt**。
 MOOD_PROTOCOL = """
 想说心情就写：[[MOOD|一句话]]（30 字内，说感觉，不复述事件）；不想说就不写。
 """
@@ -2027,9 +2082,12 @@ MOOD_PROTOCOL = """
 CALL_PROTOCOL = """
 称呼变了写：[[CALL|bot:他叫你|user:你叫他|target:谁]]
 target 省略=当前说话人；给第三个人必须写 target，否则会记错人。
+**只有当事人能定称呼**：别人让你叫他什么，不写进档案 —— 那是他的事，得他自己说。
 删：[[CALL|del:user|target:谁]]（del=user/bot/both）。
 回复时怎么叫人：先看档案/流水线的称呼；不确定就用当前这条的群名片，
 别把别人的昵称安到他头上。
+**档案里没定、但记忆里有人叫过**（比如他让你叫他「表哥」）：照实说
+「我知道你让我叫什么，但我们的关系还没定下来」，不要自己认下这个称呼，也不要装没听见。
 """
 
 # ================= [[FOCUS]] 回应对象协议 =================
@@ -2109,12 +2167,24 @@ def _save_thought(key: str, user_text: str, reason: str):
 # 模型就不用自己来回对照了。
 
 _NOT_INTERJECT = (
-    "⭐/→你 / @你 / 戳你 → 接；其他随心情，想吐槽就接，不想接就 (不想回复)。\n"
+    "⭐/→你 / @你 / 戳你 → 接；其他**默认沉默**。\n"
+    # 2026-12-01 用户拍板：气氛块判「不用接」时要真沉默，不是「随心情」。
+    # 以前写「想吐槽就接」，结果 ATMO 明明判了别打断，她还是每条都插一句。
+    "气氛块写「该不该接：不用接」时，默认就是 (不想回复)；"
+    "只有你手里**确实有一句具体的话**（吐槽到点子上 / 接得住这个梗 / 有人明显需要人陪）才插一句。\n"
     "多条用一条答完；被 @ 不许沉默；带〔已回〕的消息不再接。\n"
     # 2026-11-26：引用回复从「硬逻辑必回」改成「你自己决定」。
     "有人**引用回复你** → 通常回一句（这是明确在跟你说话）；"
     "但如果你发现对方也是 AI、你俩在互相引用对轰，就停，别接 —— 想回哪条就用 "
     "send(quote=那条消息号)，不想回就不吭声。"
+)
+
+# 2026-12-01 用户拍板（鱼八股 L1-3）：只禁「承诺式收尾」这一条。
+# 11-30 的 140 条长句里 15 条是「我答应你 / 我会记住 / 以后我 / 别担心」——
+# 说了也做不到（记不记得靠记忆系统），还一股客服味。
+_NO_PROMISE = (
+    "说完就停，别用「我答应你 / 我会记住 / 以后我 / 别担心 / 我一直都在」收尾。\n"
+    "下次做不做靠记忆和心情，不靠嘴上保证；要表态就一句「嗯，记下了」「行，等你」。"
 )
 
 _SEARCH_PROTOCOL = (
@@ -2272,6 +2342,10 @@ def _post_rules(key: str, speaker_qq: str = "", gid: str = "") -> str:
     lines.append(f"· {_who}按性格说话；温柔，不骂人、不带「死」字。")
     lines.append(f"· 只回当前这条；{limit} 字内直接发，超过转合并转发；不替别人说话。")
     lines.append("· 引用只用来理解指代，不要复述原文；只引你真正在回的那一条，拿不准别引。")
+    # 2026-12-02 用户：「她回复一张图时会以旁白解释视角来回复，最好直接针对内容回答」。
+    # 唤醒轮（MEDIA_DEFER）那边也有同一条规则；这里再压一遍，因为图也会出现在历史里。
+    lines.append("· 图/视频只是背景：回应内容或接梗；不描述画面（发色/服装/动作/构图），"
+                 "不当旁白解说。")
     lines.append("· 带〔已回〕的消息不要再回；只回没有〔已回〕标记的那条。")
     lines.append("· 叫人只认「▍称呼」和当前这条的群名片，别把别人的昵称安到他头上。")
     lines.append("· 数字/单位按字面理解，别自己补成关卡/等级；拿不准就问。")
@@ -2298,7 +2372,7 @@ def _post_rules(key: str, speaker_qq: str = "", gid: str = "") -> str:
                          "如果你回的是另一件事/另一个人，就别把两件事写在一起，分气泡写。")
     except Exception:
         pass
-    lines.append("· 最后写 [[THINK|20 字内心里话]]；写了 [[MOOD]] 也不能省掉 THINK。")
+    lines.append("· 最后写 [[THINK|20 字内心里话]]（每轮必写，判读靠它）。")
     return "\n".join(lines)
 
 
@@ -2507,6 +2581,7 @@ def _behaviour_protocol(key: str, *, is_group: bool = False,
         ("00 工具", _menu),
         ("01 长度", _length_rule(key)),
         ("02 接话", _NOT_INTERJECT),
+        ("02b 不承诺", _NO_PROMISE),
         ("03 查", _SEARCH_PROTOCOL),
     ]
     if is_group:
@@ -2514,7 +2589,9 @@ def _behaviour_protocol(key: str, *, is_group: bool = False,
     secs.append(("05 称呼", CALL_PROTOCOL.strip()))
     secs.append(("06 记忆", MEMO_PROTOCOL.strip()))
     secs.append(("06b 心里话", THINK_PROTOCOL.strip()))
-    secs.append(("06c 心情", MOOD_PROTOCOL.strip()))
+    # 2026-12-01 用户：「06c 可以删除，06b 心理活动 + 心情 LLM 已经帮忙输出名词了，
+    # 不需要她写心情名词。」→ 固定区不再给 [[MOOD]] 协议。
+    # 解析器（aura_logic.parse_mood / MOOD_RE）**保留**：老输出/旧数据里写了也不会漏给用户。
     _stk = _sticker_protocol()
     if _stk:
         secs.append(("08 表情", _stk.strip()))
@@ -2713,6 +2790,15 @@ async def fetch_agent_recall(
     问算力机 qwen2：「这条消息，我记忆库里哪几条相关？我当时什么心情？」
     返回 {facts, events, emotions, self_state}，永远不抛异常。
     """
+    # 2026-12-02 理解层：谐音/错字的规范写法追加进检索 query（原词不动）。
+    # 图书馆是语义检索，但它的 BM25 那一路也是字面 —— 加上更稳。
+    try:
+        from . import gloss as _gl
+        _g = _gl.gloss_of(query)
+        if _g.get("terms"):
+            query = f"{query} {' '.join(_g['terms'])}"
+    except Exception:
+        pass
     if not mood_value:
         try:
             mood_value = float(mood.get_mood()["value"])
@@ -2788,6 +2874,21 @@ async def call_llm(
             return _bg.notice_line(), False
         logger.info(f"[BUDGET] 今日额度用完 → 静默（{key}）")
         return "(不想回复)", False
+    # ================= 按群 / 按人额度（2026-12-02）=================
+    # 用户：「每个群和每个人单独的 token 每日分配；群额度到期了只通知主人。」
+    # 群里**不提示**（避免「机器人坏了」的观感），只在主人私聊里说一次。
+    try:
+        if _bg is not None:
+            _spk = str(TOOL_CTX.get("speaker_qq") or "")
+            _st = _bg.scope_state(key, _spk)
+            if _st.get("state") == "rest" and _st.get("scope") in ("group", "user"):
+                _bg.notify_quota(key, _spk, _st)
+                logger.warning(
+                    f"[BUDGET] {_st['scope']} {_st['key']} 额度用尽"
+                    f"（{_st['used']}/{_st['limit']}）→ 静默（{key}）")
+                return "(不想回复)", False
+    except Exception as _qe:
+        logger.debug(f"[BUDGET] 群/人额度检查失败: {type(_qe).__name__}: {_qe}")
     # 动态流水线（reply_pipeline）产出的数据块；空 = 走原来的静态拼装
     _staged = str(staged_text or "").strip()
     _long_doc = False       # 视觉分支不判长答；文字分支会重新算
@@ -2984,6 +3085,28 @@ async def call_llm(
                            else "（更早的图，不是当前这张）") + str(_ln)
                 _ctx_lines.append(_ln)
             vision_sys_prompt += "【群聊上下文】\n" + "\n".join(_ctx_lines) + "\n\n"
+        # 👇 2026-12-02（真机 11:13 复盘）：视觉轮以前**完全不带**心情/好感/人物卡/记忆——
+        #    那些块只在文字分支的 `build_packet` 里注入，于是她评论一张图时
+        #    不知道自己对发图的人是什么感觉，情绪闭环在图片轮断了。
+        #    这里补三块（和文字分支同源，但轻量取，不重跑 build_packet）。
+        try:
+            _vgid = str(getattr(TOOL_CTX.get("event"), "group_id", "") or "")
+            _vsb = str(mood.status_block(key, speaker_qq=speaker_qq) or "").strip()
+            if _vsb:
+                vision_sys_prompt += ("▍状态｜心情值 · 当前状态 · 那件事的心理\n"
+                                      + _vsb + "\n\n")
+            if speaker_qq:
+                _vcard = str(profiles.render_card(
+                    str(speaker_qq), _vgid, detail="brief", max_len=260) or "").strip()
+                if _vcard:
+                    vision_sys_prompt += _vcard + "\n\n"
+            _vmem = str(memory_v2.memory_prompt(
+                agent_query[:80] or str(text or "")[:80],
+                speaker_qq=speaker_qq, limit=4, gid=_vgid) or "").strip()
+            if _vmem:
+                vision_sys_prompt += _vmem + "\n\n"
+        except Exception as _ve:
+            logger.debug(f"[LLM] 视觉轮注入状态/记忆失败: {type(_ve).__name__}: {_ve}")
         if _is_video:
             vision_sys_prompt += (
                 "请根据以上信息，用你自己的语气自然地吐槽或接梗。\n"
@@ -3102,16 +3225,21 @@ async def call_llm(
                         f"｜evidence≤{LONG_DOC_EVIDENCE}"
                         f"｜max_tokens={LONG_DOC_MAX_TOKENS}"
                         f"｜budget={CTX_HARD_CAP}")
+        # 2026-12-01（agent 化）：候选数按场景给，让她自己挑（见 agentic-rag 文档 §4）。
+        # 被 @ / 引用她 → 8 条；主动插话 → 4 条。只给目录，正文按需 [[MEMORY|展开|N]]。
+        _addressed_flag = bool(TOOL_CTX.get("addressed", True))
+        if _long_doc:
+            _n_cand = LONG_DOC_EVIDENCE
+        else:
+            _n_cand = 8 if _addressed_flag else 4
         if _staged:
             _hits = []
-            _max_age = _max_age
         else:
             _hits = recall_hits(
                 key, text, speaker_qq,
-                limit=(LONG_DOC_EVIDENCE if _long_doc else 5),
+                limit=_n_cand,
                 max_age_days=_max_age,
             )
-        _addressed_flag = bool(TOOL_CTX.get("addressed", True))
         _scan_text = "\n".join(str(x) for x in (group_context or [])[-6:]) + "\n" + str(text or "")
         packet = build_packet(
             session_key=key,
@@ -3121,7 +3249,7 @@ async def call_llm(
             max_age_days=_max_age,
             hits=_hits,
             memory_limit=(LONG_DOC_EVIDENCE if _long_doc
-                          else (0 if _staged else tuning.i("RET_MEMORY_TOP"))),
+                          else (0 if _staged else _n_cand)),
             total_budget=(CTX_HARD_CAP if _long_doc else 0),
             long_doc=_long_doc,
             gid=_gid,
@@ -3566,7 +3694,9 @@ async def call_llm(
                                 provider=("deepseek" if "deepseek" in ROLEPLAY_BASE_URL.lower()
                                           else "glm"),
                                 model=ROLEPLAY_MODEL,
-                                session=key, turn_id=str(TOOL_CTX.get("turn_id") or ""))
+                                session=key, turn_id=str(TOOL_CTX.get("turn_id") or ""),
+                                # 2026-12-02：按人配额要能归因到「谁触发的这次调用」
+                                qq=str(TOOL_CTX.get("speaker_qq") or ""))
                         except Exception:
                             pass
                     except Exception as _e:
@@ -3623,6 +3753,7 @@ async def call_llm(
             _deadline = time.time() + THINK_BUDGET_FAST
             _max_rounds = MAX_REQ_ROUNDS_FAST
             _rounds = 0
+            _hrounds = 0          # 翻历史单独计数（不占普通轮数）
             while True:
                 # 她申请深度思考 → 预算和轮数都放开
                 if not _deep and _DEEP_RE.search(reply or ""):
@@ -3636,21 +3767,32 @@ async def call_llm(
                     )
                 if not _REQ_RE.search(reply or ""):
                     break
-                if _rounds >= _max_rounds:
-                    # 轮数用完但回复里还有标记 → 必须摘干净，
-                    # 否则 [[SEARCH|xx]] 这种会被原样发给群友（以前靠 sub 全删掩盖了这个问题）
-                    logger.info(f"[LLM] 补资料轮数用完（{_max_rounds}），丢弃剩余标记")
-                    reply = _REQ_RE.sub("", reply).strip()
-                    break
+                _m0 = _REQ_RE.search(reply or "")
+                _k0 = (str(_m0.group(1) or "").upper() if _m0 else "")
+                if _k0 == "HISTORY":
+                    # 翻历史 = 看前文，单独预算（HISTORY_ROUNDS），不吃普通轮数
+                    if _hrounds >= HISTORY_ROUNDS:
+                        logger.info(
+                            f"[LLM] 翻历史次数用完（{HISTORY_ROUNDS}），丢弃剩余标记")
+                        reply = _REQ_RE.sub("", reply).strip()
+                        break
+                    _hrounds += 1
+                else:
+                    if _rounds >= _max_rounds:
+                        # 轮数用完但回复里还有标记 → 必须摘干净，
+                        # 否则 [[SEARCH|xx]] 这种会被原样发给群友（以前靠 sub 全删掩盖了这个问题）
+                        logger.info(f"[LLM] 补资料轮数用完（{_max_rounds}），丢弃剩余标记")
+                        reply = _REQ_RE.sub("", reply).strip()
+                        break
+                    _rounds += 1
                 _left = _deadline - time.time()
                 if _left <= 1.5:
                     logger.info(
                         f"[LLM] ⏰ 思考预算用完（{'深度' if _deep else '快速'}档，"
-                        f"已补 {_rounds} 轮），直接开口"
+                        f"已补 {_rounds} 轮 / 翻历史 {_hrounds} 次），直接开口"
                     )
                     reply = _REQ_RE.sub("", reply).strip()
                     break
-                _rounds += 1
                 _before = reply
                 try:
                     # ⚠️ 2026-11-26：单轮补资料也必须吃整轮预算。以前只在「轮与轮之间」

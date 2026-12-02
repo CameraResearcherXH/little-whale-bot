@@ -344,7 +344,39 @@ def _is_plain_value(val: str) -> bool:
 _ENV_REWRITE = {
     "DASHSCOPE_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "BT_BASE_URL": "",
+    # 发行版默认「本地优先」：不搭算力机也能跑。老部署自己的 .env 不受影响。
+    "NODE_COMPUTE": "0",
+    "NODE_RAG": "0", "NODE_LIBRARY": "0", "NODE_STYLE": "0", "NODE_TOOL": "0",
+    "NODE_MEMORY": "0", "NODE_ARCHIVE": "0", "NODE_DRAW": "0", "NODE_COVER": "0",
+    "NODE_TTS": "0", "NODE_VIDEO": "0", "NODE_REFLECT": "0",
+    "LLM_QUOTA_DEFAULT": "1000000",
 }
+
+# 发行版 .env.example 顶部固定加一段「部署模式」，即使用户线上 .env 没这些键也有。
+_DEPLOY_BLOCK = """# ==================== 0. 部署模式（先看这里）====================
+#  一键脚本：bash scripts/bootstrap.sh  /  scripts\\bootstrap.bat
+#  体检：    python3 scripts/deploy_check.py
+#  完整说明：docs/deploy-local.md ｜ IDE 代配：docs/deploy-with-ide.md
+#
+#  A 全云 API + 本地检索：NODE_COMPUTE=0（默认）
+#  B 本地小模型 + 本地 RAG：NODE_COMPUTE=0 + LOCAL_LLM_URL + LOCAL_RAG_VECTOR=1
+#  C 算力机 node：NODE_COMPUTE=1 + AGENT_BASE_URL
+NODE_COMPUTE=0
+NODE_RAG=0
+NODE_LIBRARY=0
+NODE_STYLE=0
+NODE_TOOL=0
+NODE_MEMORY=0
+NODE_ARCHIVE=0
+NODE_DRAW=0
+NODE_COVER=0
+NODE_TTS=0
+NODE_VIDEO=0
+NODE_REFLECT=0
+LLM_QUOTA_DEFAULT=1000000
+# =============================================================""".splitlines()
+_DEPLOY_KEYS = {ln.split("=", 1)[0] for ln in _DEPLOY_BLOCK
+                if "=" in ln and not ln.strip().startswith("#")}
 
 
 def gen_env_example(dest: Path) -> int:
@@ -354,6 +386,8 @@ def gen_env_example(dest: Path) -> int:
         return 0
     out = ["# 自动生成：密钥已清空；白名单/账号用 123456789 占位（必须改成你自己的）。",
            "# 数字 / 布尔 / 短枚举类参数保留我们线上的值，可直接用。", ""]
+    out.extend(_DEPLOY_BLOCK)
+    out.append("")
     n = 0
     for line in src.read_text(encoding="utf-8", errors="ignore").splitlines():
         m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
@@ -362,6 +396,8 @@ def gen_env_example(dest: Path) -> int:
                 out.append(line)
             continue
         key, val = m.group(1), m.group(2)
+        if key in _DEPLOY_KEYS:
+            continue          # 顶部部署块已经写过，避免重复
         comment = ""
         if "#" in val:
             val, comment = val.split("#", 1)

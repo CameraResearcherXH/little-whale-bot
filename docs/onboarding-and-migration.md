@@ -7,6 +7,12 @@
 > 本文所有命令都在项目根目录执行。仓库里已有 [deployment.md](deployment.md)（从零跑起来），
 > 这里是它没覆盖的部分：本地零算力、三方资源、迁移、人格卡规范、模型分配、WebUI。
 
+> **2026-12-02 新增（不想搭算力机先看这个）**：
+> [deploy-local.md](deploy-local.md) 是「一条龙」版——`NODE_COMPUTE=0` 时检索/复盘/画图/
+> 翻唱/语音怎么用本地替代，附小模型与 RAG 选型、三方 cookie 表；
+> 一键脚本 `bash scripts/bootstrap.sh` / `scripts\bootstrap.bat`；
+> 想让 IDE 代配看 [deploy-with-ide.md](deploy-with-ide.md)。
+
 ---
 
 ## 0. 先记三句话

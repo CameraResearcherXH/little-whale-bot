@@ -1,0 +1,186 @@
+# ====================================================
+# RAG 知识库 Docker Compose 编排配置
+# 包含：后端 API、前端 Nginx、（可选）Ollama
+#
+# 使用方法：
+#   cp .env.example .env          # 填写 API Key
+#   docker compose up -d --build  # 启动所有服务
+#   docker compose logs -f        # 查看日志
+# ====================================================
+
+services:
+
+  # -------- 后端 API 服务 --------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:-python:3.11-slim}
+    container_name: rag-api
+    restart: always
+    env_file:
+      - .env
+    environment:
+      - ENABLE_RERANK=true                    # ← 新增
+      - RERANK_MODEL=/app/models/bge-reranker-v2-m3   # ← 容器内路径，不是 H:
+      # 强制重定向 HuggingFace 缓存到挂载目录，解决 /nonexistent 权限问题
+      - HF_HOME=/app/hf_cache
+      - TRANSFORMERS_CACHE=/app/hf_cache/transformers
+      - SENTENCE_TRANSFORMERS_HOME=/app/hf_cache/sentence_transformers
+      # 模型提供者
+      - MODEL_PROVIDER=ollama
+      # 其他环境变量保持不变
+      - EMBEDDING_PROVIDER=ollama
+      - EMBEDDING_MODEL=nomic-embed-text
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+      - OLLAMA_HOST=http://host.docker.internal:11434
+      - OLLAMA_API_BASE=http://host.docker.internal:11434
+      - OLLAMA_URL=http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8001:8000"    # 可按需关闭，通过 nginx 代理访问
+    volumes:
+      - H:/Agentic-RAG/models:/app/model
+      - ./src:/app/src
+      - ./vector_db:/app/vector_db       # 向量数据库持久化
+      - ./documents:/app/documents       # 知识库文档
+      - ./uploads:/app/uploads           # 用户上传文件
+      - ./logs:/app/logs                 # 日志文件
+      - ./conversations:/app/conversations  # 对话历史
+      - ./memory:/app/memory             # Agent 记忆
+      - E:/deepseek/hf_cache:/app/hf_cache
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
+    pids_limit: 256
+    networks:
+      - rag-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # -------- 前端 Nginx 服务 --------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.frontend
+    container_name: rag-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      # - "443:443"   # 开启 HTTPS 时取消注释
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    networks:
+      - rag-network
+    # volumes:
+    #   - ./frontend/nginx.conf:/etc/nginx/nginx.conf:ro   # 热更新 nginx 配置
+    #   - /etc/nginx/ssl:/etc/nginx/ssl:ro                 # SSL 证书（HTTPS 时使用）
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v2.54.1}
+    container_name: rag-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - rag-network
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:v0.27.0}
+    container_name: rag-alertmanager
+    restart: unless-stopped
+    ports:
+      - "9093:9093"
+    volumes:
+      - ./deploy/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - rag-network
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.1.0}
+    container_name: rag-grafana
+    restart: unless-stopped
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+      - alertmanager
+    volumes:
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - rag-network
+
+  # -------- Ollama 本地 LLM（可选）--------
+  # 如果使用云端 API（DeepSeek/OpenAI/Gemini），注释掉此服务
+  # 如果服务器有 GPU，将 deploy.resources 配置取消注释
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: rag-ollama
+  #   restart: unless-stopped
+  #   ports:
+  #     - "11434:11434"
+  #   volumes:
+  #     - ollama_data:/root/.ollama    # 模型文件持久化
+  #   networks:
+  #     - rag-network
+  #   # GPU 支持（需要 nvidia-container-toolkit）
+  #   # deploy:
+  #   #   resources:
+  #   #     reservations:
+  #   #       devices:
+  #   #         - driver: nvidia
+  #   #           count: all
+  #   #           capabilities: [gpu]
+  #   healthcheck:
+  #     test: ["CMD", "curl", "-f", "http://localhost:11434/api/tags"]
+  #     interval: 30s
+  #     timeout: 10s
+  #     retries: 3
+  #     start_period: 30s
+
+# -------- 持久化卷 --------
+volumes:
+  ollama_data:
+    driver: local
+
+# -------- 网络 --------
+networks:
+  rag-network:
+    driver: bridge
+

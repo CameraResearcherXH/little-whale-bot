@@ -11,6 +11,9 @@
 |---|---|
 | [../README.md](../README.md) | 项目简介、快速开始、常用命令 |
 | [deployment.md](deployment.md) | **部署指南**：Docker / NapCat / `.env` / 验证 / 排错 |
+| [deploy-local.md](deploy-local.md) | **本地部署一条龙**：三种形态、能力开关、小模型/RAG、本地画图翻唱语音、三方 cookie |
+| [deploy-with-ide.md](deploy-with-ide.md) | 把部署交给 IDE 助手的提示词、命令清单、验收标准 |
+| [webui.md](webui.md) | **自己的 WebUI**：概览/人格/模型开关/记忆/档案/表情/用量/插件/日志 |
 | [features.md](features.md) | **功能总览**：每个能力是干嘛的、怎么用、配置在哪 |
 | [plugin-dev.md](plugin-dev.md) | 插件开发：`plugin.toml`、工具声明、插件商城 |
 | [third-party-integration.md](third-party-integration.md) | **三方插件接入**：怎么变成 function calling 工具 + 我们对上游改了什么 |
@@ -25,6 +28,8 @@
 | 文档 | 说明 |
 |---|---|
 | **[DESIGN.md](DESIGN.md)** | **设计主文档**：一张脊柱图 + 决策记录 + 术语 + 文档索引（从这里进） |
+| [understanding-layer-design.md](understanding-layer-design.md) | 理解层 Gloss：谐音/错字怎么注解、检索扩召回、认人、旁白式回复 |
+| [token-quota-design.md](token-quota-design.md) | 全局/按群/按人的 token 日额度（默认 100w）、归因、到顶只通知主人 |
 | [addressing-design.md](addressing-design.md) | 收发件人：谁 → 谁、置信度、归因/关系/社交图 |
 | [emotion-dynamics-design.md](emotion-dynamics-design.md) | 心情步进+锚点 / 关系衰减 / 人设量化 / 安静主动 |
 | [retrieval-design.md](retrieval-design.md) | 角色脑 sqlite / 时间·情绪过滤 / 关键词工程 / RAG 分离 / 评测 |

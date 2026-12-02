@@ -330,8 +330,9 @@ def main() -> int:
     check("report 渲染出画面质量行", "图里文字" in _vr.render_line(_r),
           _vr.render_line(_r))
     _bf = _vr.brief(_r, 40)
-    check("brief 给上下文用（[图片] 开头、≤80 字）",
-          _bf.startswith("[图片]") and len(_bf) <= 80, _bf)
+    # 2026-12-02：必须带「（画面：…）」，否则画面描述会被当成发图的人说的话
+    check("brief 给上下文用（[图片]（画面：…）开头、≤80 字）",
+          _bf.startswith("[图片]（画面：") and len(_bf) <= 80, _bf)
     check("有字 + @/称呼 才送审核",
           _vr.should_audit({**_r, "text_blocks": [{"text": "@小明 你看",
                                                   "source": "vlm"}]})

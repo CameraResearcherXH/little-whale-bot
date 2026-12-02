@@ -14,6 +14,12 @@
 如果某件事必须改 `core/` `services/` `plugins/` 才能完成，那不是部署，是二次开发，
 停下来告诉用户「这一步需要维护者」。
 
+> 2026-12-02：部署脚本和提示词已经准备好，优先用它们：
+> `bash scripts/bootstrap.sh` / `scripts\bootstrap.bat` 一键装依赖+建 .env+体检；
+> `python3 scripts/deploy_check.py` 看缺什么、推荐哪些开关；
+> 完整提示词见 `docs/deploy-with-ide.md`，本地/零算力方案见 `docs/deploy-local.md`。
+> 部署阶段**不要**改 `core/services/plugins` 里的代码，只动 `.env` / `data/`。
+
 ## 2. 允许改（白名单）
 
 | 路径 | 允许做什么 |

@@ -13,6 +13,8 @@
   2. 精确命中群名片/昵称/去括号名/档案昵称/档案别名
   3. 前缀命中
   4. 子串命中
+  5. 同音兜底（2026-12-02，需 pypinyin）：「小京鱼」→「小鲸鱼」
+     只在 2~4 全空时走，且**必须唯一**（同音重名一律不认）
   只有**唯一候选**才会被 @，重名一律返回空。
 """
 from core import tuning
@@ -121,7 +123,26 @@ def find(members: list, query: str, limit: int = 5) -> list:
             prefix.append(m)
         elif any(ql in n for n in lowered):
             sub.append(m)
-    return (exact or prefix or sub)[:limit]
+    hit = exact or prefix or sub
+    if hit:
+        return hit[:limit]
+
+    # 4) 同音兜底（2026-12-02）：小京鱼 → 小鲸鱼。
+    #    只在**前三档全空**时才走，且**必须唯一** —— 同音重名一律不认，
+    #    宁可找不到，也不 @ 错人（这是本模块第一原则）。
+    #    拼音不可用（没装 pypinyin）时 same_sound 恒 False，行为退回原三级。
+    try:
+        from .gloss import same_sound
+        hom = [m for m in (members or [])
+               if any(same_sound(q, n) for n in _names(m))]
+    except Exception:
+        hom = []
+    if len(hom) == 1:
+        m = dict(hom[0])
+        m["_match"] = "homophone"      # 日志/排查用：这一条是靠同音认出来的
+        logger.info(f"[ROSTER] 同音认人：「{q}」→ {m.get('card') or m.get('nickname')}")
+        return [m]
+    return []
 
 
 def label(m: dict) -> str:

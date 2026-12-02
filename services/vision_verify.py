@@ -208,6 +208,31 @@ _BAD_NAMES = {"", "不确定", "不知道", "无法确定", "未知", "无", "no
               "认不出", "认不出来", "看不出", "没有", "无角色", "无法识别"}
 _WRAP = "《》「」『』\"'“”‘’()（）[]【】 "
 
+# 「标记词」不是画面描述。
+# 2026-12-02 真机（用户：「她好几次说正常，但我翻上下文没有这个词」）：
+#   qwen3-vl-plus 对 **GIF 网格图** 经常丢掉「标记：」「类型：」前缀，输出变成
+#       正常 / 表情包 / 蓝发少女托腮… / 无 / 不确定
+#   parse_structured 兜底把第一行「正常」当成 scene → desc="正常"
+#   → 上下文写成「[图片] 正常」→ 她以为发图的人说了「正常」→ 回复里反复提「正常」。
+#   实测 247 个动图缓存里 119 个（48%）desc 就是「正常」。
+_MARKER_WORDS = {
+    "正常", "nsfw", "sfw", "safe", "表情包", "图片", "文字图", "动图", "截图",
+    "表情", "实拍", "动漫截图", "其他", "其它", "无", "未知", "不确定",
+    "认不出", "没描述出来", "无法确定", "none", "null", "-", "—",
+}
+# 裸的「类型」词（模型丢了「类型：」前缀时还能救回来）
+_KIND_WORDS = {"表情包", "图片", "文字图", "动图", "截图", "实拍", "动漫截图"}
+
+
+def _norm_word(s: str) -> str:
+    """只留文字/字母数字：用来判断「这行是不是一个裸标记词」。"""
+    return re.sub(r"[^\u4e00-\u9fffa-zA-Z0-9]", "", str(s or "")).strip()
+
+
+def is_marker_only(s: str) -> bool:
+    """这段文本是不是只有标记/类型词（正常、NSFW、表情包…），不含任何画面信息。"""
+    return _norm_word(s).lower() in _MARKER_WORDS
+
 
 # ================== 指纹 & 缓存 ==================
 def fingerprint(image_bytes: bytes) -> str:
@@ -308,10 +333,26 @@ def parse_structured(text: str) -> dict:
         if key and not out[key]:
             out[key] = m.group(2).strip()
 
-    # 兜底：模型完全没按格式写 → 整段当画面（此时不核验，至少描述没错）
+    # 画面被写成裸标记词（「画面：正常」）→ 等于没描述
+    if is_marker_only(out["scene"]):
+        out["scene"] = ""
+
+    # 兜底：模型完全没按格式写 → 逐行找第一句「像画面」的话
+    # ⚠️ 必须跳过裸标记词/类型词：qwen3-vl-plus 丢前缀时第一行就是「正常」，
+    #    直接取第一行会把 NSFW 标记当成画面描述（2026-12-02 修）。
     if not out["scene"]:
-        first = raw.strip().splitlines()[0].strip() if raw.strip() else ""
-        out["scene"] = first[:80]
+        for line in raw.splitlines():
+            line = line.strip().lstrip("-*·• ").strip()
+            if not line:
+                continue
+            w = _norm_word(line)
+            if w.lower() in _MARKER_WORDS:
+                # 顺手把丢前缀的「表情包」救成类型
+                if not out["kind"] and w in _KIND_WORDS:
+                    out["kind"] = w
+                continue
+            out["scene"] = line[:80]
+            break
 
     # 「（猜）」标记要在清洗名字之前判，清洗会把括号剥掉
     out["guess"] = bool(_GUESS_MARK.search(raw))
@@ -341,6 +382,10 @@ def compose(scene: str, work: str, char: str, guess: bool = False,
        文字图的信息 100% 在文字里，画面描述只是补充。
     """
     scene = str(scene or "").strip()
+    # 「正常 / NSFW / 表情包」这种标记词不是画面：宁可没有描述，也不要拿它去污染上下文
+    # （上游 recognize() 见到空 desc 会退回「纯描述」再问一次）。
+    if is_marker_only(scene):
+        scene = ""
     text = str(text or "").strip()
     is_text_img = "文字" in str(kind or "")
     tag = "·".join(x for x in (work, char) if x)
@@ -1040,6 +1085,10 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
 
     # ① 缓存命中：不调视觉、不搜索
     cached = get_cached(fp)
+    # 老缓存里可能有「desc=正常」这种坏条目（2026-12-02 前写入的）→ 当没缓存，重识别
+    if cached and is_marker_only(cached.get("desc")):
+        logger.info(f"[VISION] 缓存里的描述是标记词（{cached.get('desc')!r}）→ 忽略缓存重识别")
+        cached = None
     if cached and cached.get("desc"):
         logger.info(f"[VISION] ♻️ 命中缓存（{fp}）：{cached['desc'][:40]}")
         cached["source"] = "cache"
@@ -1160,7 +1209,21 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
         # 清洗完还在逐格罗列 → 再问一次「一句话总结」（同一张网格图，很便宜）
         _cur_scene = (str((qwen or {}).get("scene") or "").strip()
                       or str((alt_parsed or {}).get("scene") or "").strip())
-        if _cur_scene and _gif_need_summary(_cur_scene):
+        # ⚠️ 2026-12-02：GIF 的「画面」经常是裸标记词「正常」（模型丢了前缀）。
+        #    这时等于**没有描述**，必须再问一次一句话总结；问不出来就清空，
+        #    让 compose 返回空 desc → 上游退回纯描述，绝不把「正常」写进上下文。
+        if _cur_scene and is_marker_only(_cur_scene):
+            logger.info(f"[VISION] GIF 画面是标记词（{_cur_scene!r}）→ 重新要一句话总结")
+            _sum = await _gif_summary(vl_call)
+            if _sum and not is_marker_only(_sum):
+                _cur_scene = _sum
+            else:
+                logger.warning("[VISION] GIF 二次总结仍无有效画面，按「没描述出来」处理")
+                _cur_scene = ""
+            for _p in (qwen, alt_parsed):
+                if isinstance(_p, dict) and _p:
+                    _p["scene"] = _cur_scene
+        elif _cur_scene and _gif_need_summary(_cur_scene):
             _sum = await _gif_summary(vl_call)
             if _sum:
                 logger.info(f"[VISION] GIF 二次总结：{_sum}")
@@ -1238,8 +1301,10 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
     lines = []
     if is_gif:
         # 动图只给一句总结 + 类型/文字，不把两个模型的逐格描述整段倒给 DeepSeek
-        lines.append("（这是一张**动图**：已抽 6 帧拼成网格给视觉模型看过，"
-                     "下面是**总结**；评论时可以提「动图里…」）")
+        # ⚠️ 2026-12-02：原来写「评论时可以提『动图里…』」——这是直接邀请她当旁白解说。
+        #    改成「只给你自己看，别转述」，和「图/视频只是背景」那条规则对齐。
+        lines.append("（这是一张**动图**：已抽 6 帧拼成网格给视觉模型看过，下面是**总结**。"
+                     "这段只给你自己看：回复时别转述画面，直接就内容接一句。）")
         _gsc = (str((qwen or {}).get("scene") or "").strip()
                 or str((alt_parsed or {}).get("scene") or "").strip())
         _alt = str((alt_parsed or {}).get("scene") or "").strip()

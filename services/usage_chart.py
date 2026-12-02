@@ -47,6 +47,7 @@ _PURPOSE_CN = {
     "audit": "审核", "tool_loop": "工具轮", "conv_state": "对话状态",
     "expression": "表达学习", "profile_miner": "档案挖掘",
     "vision": "识图", "link_preview": "链接预览", "sticker": "表情",
+    "atmosphere": "读气氛",
     "song": "唱歌", "other": "其他",
 }
 
@@ -127,11 +128,43 @@ def build_charts(items: list, title: str, *, top_n: int = TOP_N,
     return [bar, pie]
 
 
+def group_items(days: int = 1) -> list:
+    """[(label, percent)]：按群统计；私聊合并成一项（2026-12-02 用户要求）。
+
+    标签用「群 100000016」——群名要调 NapCat 才能拿，图表里用群号足够认。
+    """
+    rows = llm_usage.by_session(days)
+    if not rows:
+        return []
+    agg = {}
+    for sess, tok in rows:
+        s = str(sess or "")
+        if s.startswith("group_"):
+            key = "群 " + s[len("group_"):]
+        elif s.startswith("private_"):
+            key = "私聊"
+        else:
+            key = "其他"
+        agg[key] = agg.get(key, 0) + int(tok or 0)
+    total = sum(agg.values()) or 1
+    items = sorted(agg.items(), key=lambda kv: -kv[1])
+    return [(k, v / total * 100.0) for k, v in items if v > 0]
+
+
 def chart_urls(days: int = 1) -> list:
-    """返回 [横向排行图 URL, 扇形占比图 URL]；没数据返回 []。"""
+    """返回 [purpose 柱状, purpose 饼图, 按群饼图]；没数据返回 []。
+
+    2026-12-02：用户「最后的用量统计饼图也要显示每个群用量」。
+    群只加一张饼图（柱状图留给 purpose），避免一次发 4 张图刷屏。
+    """
     snap = llm_usage.snapshot(days)
     items = [(_cn(k), v) for k, v in _pct_items(snap, TOP_N)]
-    return build_charts(items, f"Token 用量 · 最近 {days} 天")
+    urls = build_charts(items, f"Token 用量 · 最近 {days} 天")
+    g = group_items(days)
+    if g:
+        # build_charts 返回 [bar, pie]，这里只取饼图
+        urls += build_charts(g, f"按群用量 · 最近 {days} 天", pie_top=6)[-1:]
+    return urls
 
 
 async def download_urls(urls: list, prefix: str = "chart",

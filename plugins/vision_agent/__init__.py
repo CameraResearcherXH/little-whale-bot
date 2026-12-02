@@ -2,6 +2,7 @@
 from core import tuning
 import os
 import io
+import random
 import time
 import base64
 import aiohttp
@@ -267,6 +268,37 @@ VISION_REPLY_MODE = (os.getenv("VISION_REPLY_MODE", "llm") or "llm").strip().low
 # 注意这是**频率闸门**，不是「该不该说」的判断 —— 判断在模型那边。
 VISION_LLM_MAX_PER_HOUR = tuning.i("VISION_LLM_MAX_PER_HOUR")
 _vision_llm_window: dict = defaultdict(list)
+
+# ================= 识图分级（2026-12-02）=================
+# 用户：「我觉得不必每一条图片消息都去调用看下。」
+# 实测（近 1 小时）：14 张图 + 87 条表情包 → 18 次视觉调用 → 只有 2 条回复。
+# 贵的不是「交给 LLM 决策」（那是 VISION_LLM_MAX_PER_HOUR 管的，识图之后），
+# 而是**识图本身**。所以闸门要放在识图之前。
+#
+#   VISION_STICKER：表情包要不要识图
+#       off      = 一律不看（只记 [图片] 占位）
+#       engaged  = 只在「被 @ / 引用她 / 她正在这个群对话」时看（默认）
+#       on       = 和以前一样，每张都看
+#   VISION_SAMPLE：普通图片，在「没被叫、也没在对话中」时按这个概率抽样看
+#       （插话接梗靠它；1.0 = 回到旧行为）
+#   VISION_HOUR_MAX：每会话每小时最多识几张（先到先得，超出只记占位）
+#   VISION_ENGAGED_SEC：多久之内她说过话算「正在对话中」
+VISION_STICKER = (os.getenv("VISION_STICKER", "engaged") or "engaged").strip().lower()
+try:
+    VISION_SAMPLE = float(os.getenv("VISION_SAMPLE", "0.35") or 0.35)
+except Exception:
+    VISION_SAMPLE = 0.35
+try:
+    VISION_HOUR_MAX = int(os.getenv("VISION_HOUR_MAX", "10") or 10)
+except Exception:
+    VISION_HOUR_MAX = 10
+try:
+    VISION_ENGAGED_SEC = float(os.getenv("VISION_ENGAGED_SEC", "180") or 180)
+except Exception:
+    VISION_ENGAGED_SEC = 180.0
+
+_vision_hour: dict = defaultdict(list)     # session_key -> [ts, ...]
+
 # 表情包要不要也走「她决定收不收」（用户 2026-11-19：收表情包不该在识图前就定）
 STICKER_DECIDE = (os.getenv("STICKER_DECIDE", "llm") or "llm").strip().lower()
 
@@ -311,6 +343,31 @@ def last_image(session_key: str) -> dict:
     return dict(_last_image.get(str(session_key)) or {})
 
 
+# 消息号 → 画面描述（2026-12-02）。
+# 为什么要有：群里最常见的指代就是「引用一张图」，但引用段里只有一个 [图]，
+# 她根本不知道被引的是哪张（真机：`〔引用 …：[图]〕神了`）。这里留一份
+# mid→desc 的小表，拼引用时就能把「（画面：…）」补回去。
+_DESC_BY_MID: dict = {}
+_DESC_BY_MID_MAX = 300
+
+
+def note_desc(mid: str, desc: str) -> None:
+    mid, desc = str(mid or ""), str(desc or "").strip()
+    if not mid or not desc:
+        return
+    try:
+        _DESC_BY_MID[mid] = desc[:120]
+        while len(_DESC_BY_MID) > _DESC_BY_MID_MAX:
+            _DESC_BY_MID.pop(next(iter(_DESC_BY_MID)))
+    except Exception:
+        pass
+
+
+def desc_of_mid(mid: str) -> str:
+    """这条消息（图片）当时的画面描述；没有就空串。"""
+    return str(_DESC_BY_MID.get(str(mid or "")) or "")
+
+
 def _replay_cached(event, session_key: str, files) -> bool:
     """同一张图重复发：不重新识别，把上次的描述再写进上下文，让她"再看一眼"。"""
     cache = _image_cache.get(session_key) or {}
@@ -318,11 +375,19 @@ def _replay_cached(event, session_key: str, files) -> bool:
     if not rec or not rec.get("desc"):
         return False
     try:
-        from plugins.chat import recent_group_msgs, recent_group_ts
+        from plugins.chat import recent_group_msgs, recent_group_ts, _msg_label
         nickname = event.sender.card or event.sender.nickname or str(event.user_id)
+        # 2026-12-01：和文字消息共用一套标签（称呼优先 + 尾号 + 洗掉占位符），
+        # 否则同一个人在上下文/日志里会有两个名字。
+        try:
+            nickname = _msg_label(event) or nickname
+        except Exception:
+            pass
         if isinstance(event, GroupMessageEvent):
             gid = str(event.group_id)
-            recent_group_msgs[gid].append(f"{nickname}: [图片] {str(rec['desc'])[:80]}")
+            # 2026-12-02：画面描述必须标成「画面」，否则会被当成发图的人说的话
+            recent_group_msgs[gid].append(
+                f"{nickname}: [图片]（画面：{str(rec['desc'])[:60]}）")
             recent_group_ts[gid].append(time.time())
     except Exception as e:
         logger.debug(f"[VISION] 复用描述写回上下文失败: {type(e).__name__}: {e}")
@@ -816,6 +881,11 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
         _mark_image_result(session_key, event, False)
         return
     logger.info(f"✅ [VISION] 识别成功: {desc[:60]}")
+    # 记 mid → 描述：之后有人「引用这张图」时，拼引用能把画面补回去
+    try:
+        note_desc(str(getattr(event, "message_id", "") or ""), desc)
+    except Exception:
+        pass
     _mark_image_result(session_key, event, True)
 
     # 👇 2026-11-27（P0）：合成 ImageReport —— 质量/文字/画面一份产出，
@@ -858,6 +928,14 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
 
     # 👇 重点：把群号、发信人、精炼描述打包推入 chat 队列
     nickname = event.sender.card or event.sender.nickname or str(event.user_id)
+    # 2026-12-01：图片消息以前用「群名片」，文字消息用「称呼 + 尾号」，
+    # 同一个人在 data/dialogue 里会有两个名字（11-30 一天抓到 20 个）。
+    # 落盘和上下文都改走 chat._msg_label，两边的标签才对得上。
+    try:
+        from plugins.chat import _msg_label as _ml
+        _who_label = _ml(event) or nickname
+    except Exception:
+        _who_label = nickname
     uid = str(event.user_id)
     gid = str(event.group_id) if isinstance(event, GroupMessageEvent) else "私聊"
     
@@ -899,8 +977,14 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             elif _tk == "person":
                 _tgt_line = (f"这张图是 {nickname} 发给 {_tn} 的（{_tr}），"
                              f"**不是在跟你说**。")
+            elif _tk == "group":
+                # 2026-12-02 用户：「这句就是发给大家的，只是她姐姐接了这句话而已。」
+                # 以前这里落到 else「看不出」，但更常见的是**发给大家**——
+                # 明确说清楚，她才敢按插话接，也不会误以为在跟她说。
+                _tgt_line = (f"这张图是 {nickname} 发给大家的（{_tr}），"
+                             f"**不是单独发给你的**；想接就按群聊插话接一句。")
             else:
-                _tgt_line = "看不出这张图是发给谁的。"
+                _tgt_line = "看不出这张图是发给谁的（多半也是发给大家的）。"
         else:
             _tgt_line = "这是私聊发给你的图。"
     except Exception:
@@ -926,12 +1010,14 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     
     # 👇 2026-11-27：上下文/收件人用 report 的摘要；「有没有字 + 字里有没有 @/称呼」
     #    决定这张图要不要送审核（每张都送 = 每张多一次审核调用）。
-    _brief = f"[图片] {desc[:80]}"
+    _brief = f"[图片]（画面：{desc[:60]}）"      # 进上下文/群聊现场：必须标明是「画面」
+    _plain = desc[:60]                            # 进段标签/后台任务：那边已有「图片消息·」前缀
     _need_audit = False
     try:
         from services import vision_report as _vr3
         if _rep:
             _brief = _vr3.brief(_rep, 60)
+            _plain = str(_rep.get("scene") or desc or "")[:60]
             _need_audit = bool(_vr3.should_audit(_rep))
     except Exception:
         pass
@@ -980,7 +1066,7 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
         from services import dialogue_log
         img_rel = dialogue_log.save_image(image_data)
         dialogue_log.log_msg(
-            gid, nickname, uid, "[图片]",
+            gid, _who_label, uid, "[图片]",
             kind="user", img=img_rel, vision=desc,
             extra={"anime": rec.get("work", ""), "char": rec.get("char", ""),
                    "source": rec.get("source", "")},
@@ -992,7 +1078,7 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     if isinstance(event, GroupMessageEvent):
         # ⚠️ 纯图片消息 get_plaintext() 是空的，chat._need_reply 根本不会把它塞进 recent_group_msgs。
         #    所以这里**不能无条件 pop**，否则会误删上一条正常聊天记录。
-        if recent_group_msgs[gid] and recent_group_msgs[gid][-1].startswith(f"{nickname}: "):
+        if recent_group_msgs[gid] and recent_group_msgs[gid][-1].startswith(f"{_who_label}: "):
             last = recent_group_msgs[gid][-1]
             if last.split(": ", 1)[-1].strip() == "":
                 recent_group_msgs[gid].pop()
@@ -1005,7 +1091,7 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             from services import segments as _sg1
             _sg1.set_media(session_key, _msg_mid,
                            kind=("gif" if _is_gif else "image"),
-                           state="done", brief=_brief)
+                           state="done", brief=_plain)
         except Exception:
             pass
 
@@ -1025,9 +1111,9 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             from services import media_tasks as _mt3
             # 识别为空也要 ok=True：ack 已经发过「正在看」，唤醒轮让她
             # 按 wake_text 里的兜底话术直说「这个我没弄明白」。
-            _mt3.finish(_mtask["id"], _detail or _brief, ok=True)
+            _mt3.finish(_mtask["id"], _detail or _plain, ok=True)
             logger.info(f"[MEDIA] 识图完成 #{_msg_mid} → 唤醒轮回答"
-                        f"（{len(_detail or _brief)} 字摘要）")
+                        f"（{len(_detail or _plain)} 字摘要）")
         except Exception as _fe:
             logger.debug(f"[MEDIA] finish 失败: {type(_fe).__name__}: {_fe}")
         return
@@ -1100,6 +1186,54 @@ def _vision_should_reply(event: MessageEvent) -> bool:
     return True
 
 
+# ================= 识图分级的小工具 =================
+def _engaged(session_key: str) -> bool:
+    """她最近 VISION_ENGAGED_SEC 内在这个会话说过话 → 算「正在对话中」。
+
+    用 chat 的 `bot_reply_times`（毫秒时间戳队列），不另建状态。
+    拿不到就按「没在对话」处理 —— 宁可少看一张图，也不要白烧一次视觉调用。
+    """
+    try:
+        from plugins.chat import bot_reply_times
+        gid = str(session_key).split("_", 1)[1] if "_" in str(session_key) else ""
+        dq = bot_reply_times.get(gid) if gid else None
+        if not dq:
+            return False
+        return (time.time() - float(dq[-1]) / 1000.0) < VISION_ENGAGED_SEC
+    except Exception:
+        return False
+
+
+def _hour_ok(session_key: str) -> bool:
+    """每会话每小时最多识 VISION_HOUR_MAX 张（在识图**之前**扣）。"""
+    now = time.time()
+    win = _vision_hour[session_key]
+    while win and now - win[0] > 3600:
+        win.pop(0)
+    if len(win) >= VISION_HOUR_MAX:
+        return False
+    win.append(now)
+    return True
+
+
+def _note_placeholder(event) -> None:
+    """不识别时也要留个痕迹：让她知道「刚才有人发了张图」，而不是完全没这回事。"""
+    try:
+        if not isinstance(event, GroupMessageEvent):
+            return
+        from plugins.chat import (recent_group_msgs, recent_group_ts,
+                                  _msg_label)
+        gid = str(event.group_id)
+        q = recent_group_msgs.get(gid)
+        # chat 对纯图片消息会先压一行「名字: 」（空正文），先去掉，别留空行
+        if q and str(q[-1]).endswith(": "):
+            q.pop()
+        q.append(f"{_msg_label(event)}: [图片]")
+        recent_group_ts[gid].append(time.time())
+    except Exception as e:
+        logger.debug(f"[VISION] 写占位失败: {type(e).__name__}: {e}")
+
+
 # ================= 被动识图规则 =================
 async def check_passive_image(event: MessageEvent) -> bool:
     if identity_mod.is_self(str(event.user_id), str(getattr(event, "self_id", "") or "")): return False
@@ -1161,6 +1295,26 @@ async def check_passive_image(event: MessageEvent) -> bool:
         return False
 
     if now - _last_vision_time[session_key] < VISION_COOLDOWN:
+        return False
+
+    # ---- 分级（2026-12-02）：不是每张图都值得一次视觉调用 ----
+    # 放在 cooldown 之后、扣时间戳之前：跳过的图不该占掉这 5 分钟的额度。
+    _st_only = all(_is_sticker(s) for s in _segs)
+    _tome = bool(event.is_tome())
+    _eng = _engaged(session_key)
+    if _st_only and VISION_STICKER != "on" and not (_tome or _eng):
+        logger.info(f"[VISION] 表情包且没在对话（{session_key}）→ 不识别，只记占位")
+        _note_placeholder(event)
+        return False
+    if not (_tome or _eng) and random.random() > VISION_SAMPLE:
+        logger.info(f"[VISION] 非对话中的图（{session_key}）→ 采样跳过"
+                    f"（VISION_SAMPLE={VISION_SAMPLE:.2f}）")
+        _note_placeholder(event)
+        return False
+    if not _hour_ok(session_key):
+        logger.info(f"[VISION] {session_key} 本小时识图已到上限"
+                    f" {VISION_HOUR_MAX} → 只记占位")
+        _note_placeholder(event)
         return False
 
     _last_vision_time[session_key] = now

@@ -188,16 +188,31 @@ def output_limit(role: str, default: int = 0) -> int:
     return max(64, n)
 
 
+# 推理模型（deepseek-flash / deepseek-reasoner / qwq / o1…）会先输出
+# `reasoning_content`，**先把 max_tokens 吃光**，content 还没开始写就被截断
+# （finish_reason=length）→ 调用方拿到空字符串。
+# 2026-12-01 真机：JUDGE_MODEL=deepseek-flash，summarize 要 90 token，
+# 90 全花在 reasoning 上 → 事实摘要永远空 → 记忆目录只能退回原话。
+_REASONING_HINTS = ("reason", "thinking", "flash", "qwq", "o1", "o3", "o4")
+
+
+def _is_reasoning_model(model: str) -> bool:
+    m = str(model or "").lower()
+    return any(h in m for h in _REASONING_HINTS)
+
+
 def call_tokens(role: str, wanted: int) -> dict:
     """单次辅助调用：返回 `{字段名: 实际 max_tokens}`，可直接 `**` 进 payload。
 
-    `wanted` 是模块按任务定的预算（判读 90、审核 900…）。如果这个角色被切到
-    GLM 且开了 thinking，thinking 会先吃 token → 用 `GLM_MAX_TOKENS` 兜底，
-    避免返回空 JSON。其它 provider 原样返回。
+    `wanted` 是模块按任务定的预算（判读 90、审核 900…）。
+    推理模型会先烧 reasoning token，所以这里给它垫底（小任务 1024、大任务再多 600），
+    否则「短输出」的辅助调用在推理模型上**永远返回空**。
     """
     p = resolve(role)
     field = str(p.get("max_tokens_field") or "max_tokens")
     val = int(wanted)
+    if _is_reasoning_model(p.get("model")):
+        val = max(val, 1024) + (600 if int(wanted) > 300 else 0)
     if str(p.get("provider")) == "glm" and str(
             os.getenv("GLM_THINKING", "")).lower() in ("1", "true", "yes", "on"):
         val = max(val, int(tuning.i("GLM_MAX_TOKENS")))

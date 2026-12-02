@@ -24,6 +24,51 @@ node.py（GPU 算力机：ComfyUI / RVC / IndexTTS）
 
 最低配置：只跑聊天 + 记忆，不需要算力机。
 
+---
+
+## 0.1 三条路线（2026-12-02，先选路线再往下看）
+
+| 路线 | 需要什么 | 适合谁 | 关键开关 |
+|---|---|---|---|
+| **A. 全云 API + 本地检索** | 1 个聊天模型 key；2C4G 即可 | 想 10 分钟跑起来 | `NODE_COMPUTE=0`（默认） |
+| **B. 本地小模型 + 本地 RAG** | 8GB+ 内存/显存 + Ollama | 想省 token、数据不出门 | `NODE_COMPUTE=0` + `LOCAL_LLM_URL` + `LOCAL_RAG_VECTOR=1` |
+| **C. 算力机 node** | 另起一台 GPU 机器跑 `node.py` | 要画图/翻唱/IndexTTS | `NODE_COMPUTE=1` + `AGENT_BASE_URL` |
+
+**可以混搭**：例如检索/复盘本地、画图走 node、语音走 edge-tts。
+每个能力一个开关（`NODE_RAG / NODE_LIBRARY / NODE_DRAW / NODE_COVER / NODE_TTS / NODE_REFLECT …`），
+不写就继承 `NODE_COMPUTE`；老部署 `NODE_COMPUTE=1` 行为不变。
+
+> 详细选型、本地画图/翻唱/语音、三方 cookie、排障：
+> [deploy-local.md](deploy-local.md)。
+> 想让 IDE 助手代配：[deploy-with-ide.md](deploy-with-ide.md)。
+
+### 0.2 一键脚本（推荐先跑这个）
+
+```bash
+# Linux / macOS
+bash scripts/bootstrap.sh                  # 装依赖 + 生成 .env + 建目录 + 体检
+bash scripts/bootstrap.sh --with-ollama    # 顺便拉 qwen2.5:7b + bge-m3
+bash scripts/bootstrap.sh --with-rag       # 顺便建本地向量索引
+```
+
+```bat
+REM Windows
+scripts\bootstrap.bat
+scripts\bootstrap.bat --with-ollama
+scripts\bootstrap.bat --with-rag
+```
+
+体检脚本可以随时单独跑：
+
+```bash
+python3 scripts/deploy_check.py            # 人看的表格
+python3 scripts/deploy_check.py --json     # 给 IDE / CI
+python3 scripts/deploy_check.py --write-env # 把推荐开关追加到 .env（只加缺的）
+```
+
+它会检查：Python/依赖/ffmpeg、`.env` 白名单和模型 key、Ollama/ComfyUI/算力机是否在线、
+pixiv cookie / 网易云 API / Tavily 是否配、磁盘是否够，并给出推荐配置。
+
 ## 1. 准备
 
 - Linux（Ubuntu 22.04 验证过）、Docker + Docker Compose v2；
@@ -190,29 +235,71 @@ OneBot V11 | Bot <QQ> connected
 > ⚠️ **改 `.env` 后必须 `docker compose up -d --force-recreate bot`**。
 > `docker compose restart` 不会重新读 `env_file`（踩过坑）。
 
-### 4.1 WebUI 入口（两个，别混）
+### 4.1 自己的 WebUI（`webui/server.py` + `webui/ui.html`）
+
+**日常管理用自己的 WebUI，不再依赖 NapCat 的 WebUI。** NapCat 只负责扫码登录和 OneBot 连接。
 
 | 入口 | 默认端口 | 用途 |
 |---|---|---|
-| 配置 WebUI（`webui/server.py`） | 8787 | 改人格、分配模型、开关、传三方资源 |
-| NapCat WebUI | 6099 | QQ 扫码登录、OneBot 配置 |
+| 小鲸鱼控制台（本项目） | 8787 | 概览 / 人格 / 模型与开关 / 记忆 / 档案 / 表情 / 用量 / 三方插件 / 日志 / 维护 |
+| NapCat WebUI | 6099 | 只在首次扫码登录、改 OneBot 连接时用 |
 
-两个都**不要裸奔公网**。本地通过 SSH 隧道访问：
+启动（在项目根目录）：
 
 ```bash
-# 配置 WebUI：先到服务器项目目录启动（目录是 root 所有就加 sudo -n env）
-WEBUI_TOKEN=换成至少16位的随机串 python3 webui/server.py
-# 你本地执行
-ssh -L 8787:127.0.0.1:8787 admin@你的服务器
-# 浏览器打开 http://127.0.0.1:8787，输入上面的 token
-
-# NapCat WebUI
-ssh -L 6099:127.0.0.1:6099 admin@你的服务器
-# 浏览器打开 http://127.0.0.1:6099；token 见 docker logs napcat 或 napcat/config/webui.json
+export WEBUI_TOKEN="$(head -c 24 /dev/urandom | base64 | tr -d '/+=')"
+python3 webui/server.py
+# 或指定端口/地址
+WEBUI_PORT=8787 WEBUI_HOST=127.0.0.1 python3 webui/server.py
 ```
 
-配置 WebUI 默认只监听 `127.0.0.1`，不在 `docker-compose.yml` 里，按需启动即可。
-确实要从公网直接访问时，只开放反向代理的 HTTPS 端口并加鉴权，不要把 8787/6099 直接映射到公网。
+本地访问（推荐 SSH 隧道，不要把 8787 裸奔公网）：
+
+```bash
+ssh -L 8787:127.0.0.1:8787 admin@你的服务器
+# 浏览器打开 http://127.0.0.1:8787，输入 WEBUI_TOKEN
+```
+
+控制台能力：
+
+- **概览**：磁盘、记忆条数、表情数、今日 token、能力开关矩阵（node/本地 + 本地是否就绪）、今日用量 Top。
+- **人格卡**：列表 / 新建 / 编辑 / 停用（移到 `data/webui_trash`，不真删）。
+- **模型与开关**：`NODE_*` 能力开关、`LLM_QUOTA_DEFAULT`、各角色 provider/model、本地 Ollama/ComfyUI/翻唱/TTS 地址。
+- **记忆 / 档案**：搜索、分页浏览（只读，避免误删）。
+- **表情库**：按标签统计 + 缩略图预览。
+- **用量**：按用途 / 按会话的 token、次数、延迟。
+- **三方插件**：`plugins/third/` 清单、是否带 `plugin.toml`。
+- **日志 / 维护**：最近日志、重启 bot、上传资源 zip、部署体检提示。
+
+安全默认值：
+
+- 无 `WEBUI_TOKEN`（至少 16 位）拒绝启动；
+- 登录写 `HttpOnly + SameSite=Strict` Cookie；
+- 所有写操作要求 `X-WebUI: 1`（防 CSRF）；
+- 只改 `.env` 白名单键，不读取/显示密钥值；
+- 资源上传做 zip 路径逃逸检查；媒体预览只允许 `data/` 下指定目录；
+- 默认监听 `127.0.0.1`。
+
+完整页面/API/安全说明见 [webui.md](webui.md)。
+
+> 可选：用 systemd 常驻（示例，按你的路径改）：
+>
+> ```ini
+> [Unit]
+> Description=qq-little-whale WebUI
+> After=network.target
+>
+> [Service]
+> WorkingDirectory=/opt/qq-little-whale-bot
+> Environment=WEBUI_TOKEN=换成你的长随机串
+> Environment=WEBUI_HOST=127.0.0.1
+> Environment=WEBUI_PORT=8787
+> ExecStart=/usr/bin/python3 webui/server.py
+> Restart=always
+>
+> [Install]
+> WantedBy=multi-user.target
+> ```
 
 ## 5. 验证
 
@@ -484,7 +571,83 @@ MEMORY_DUAL_WRITE=1
   直接走翻唱；酷狗免费歌免登录，QQ 拿不到直链时按歌名 + 歌手改搜网易云。
   可用 `python3 scripts/probe_music_links.py --live <卡片链接>` 验证直链。
 
-## 6. 可选：算力机（画图 / 翻唱 / 语音 / 视频）
+## 6. 可选：画图 / 翻唱 / 语音 / 视频（本地或算力机）
+
+### 6.1 先决定每一项走哪边
+
+```ini
+NODE_COMPUTE=0       # 总开关；0 = 下面全部本地（默认）
+NODE_DRAW=0          # 画图
+NODE_COVER=0         # 翻唱
+NODE_TTS=0           # 语音
+NODE_VIDEO=0         # 视频理解
+NODE_REFLECT=0       # 两天复盘
+```
+
+不想搭算力机时，按下面 6.2~6.5 配本地；想要完整功能再走 6.6 的 node。
+
+### 6.2 本地画图（ComfyUI）
+
+```bash
+# 另起一个 ComfyUI（可以在同一台机器，也可以是局域网另一台）
+python main.py --listen 127.0.0.1 --port 8188
+```
+
+```ini
+NODE_DRAW=0
+LOCAL_COMFY_URL=http://127.0.0.1:8188
+LOCAL_SD_MODEL=NoobAI-XL-v1.1.safetensors
+LOCAL_SD_WIDTH=1024
+LOCAL_SD_HEIGHT=1024
+# 可选
+#LOCAL_SD_LORAS=my_lora:0.8
+#LOCAL_SD_UPSCALER=4x-UltraSharp.pth
+#LOCAL_SD_CONTROL_MODEL=control_v11p_sd15_lineart.pth   # 线稿模式需要
+```
+
+模板在 `comfy_workflows/`；没有放大模型会自动跳过 HiRes 链，不会报错。
+
+### 6.3 本地翻唱（Demucs + RVC）
+
+```bash
+pip install demucs
+# 另装 RVC（可选）：https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI
+```
+
+```ini
+NODE_COVER=0
+LOCAL_COVER_CMD=/绝对路径/scripts/local_cover_demucs_rvc.sh
+RVC_INFER_CMD=/opt/RVC/infer_cli.py
+RVC_MODEL=/opt/RVC/assets/weights/kiki.pth
+RVC_INDEX=/opt/RVC/logs/kiki/added_IVF256_Flat_nprobe_1.index
+```
+
+Windows 用 `scripts\local_cover_demucs_rvc.bat`。
+没装 RVC 时脚本会明确报错（不会拿「只分离了人声」冒充翻唱）。
+
+### 6.4 本地语音（edge-tts）
+
+`requirements.txt` 已包含 `edge-tts`；也可以单独装：
+
+```bash
+pip install edge-tts
+```
+
+```ini
+NODE_TTS=0
+LOCAL_TTS_VOICE=zh-CN-XiaoxiaoNeural
+LOCAL_TTS_RATE=+0%
+```
+
+语音顺序：node IndexTTS → 本地 edge-tts → 云端 CosyVoice → 文字。
+想接 GPT-SoVITS/Piper：`LOCAL_TTS_CMD=/path/to/tts.sh`（`<输出文件>` 作参数、正文从 stdin 进）。
+
+### 6.5 本地视频理解
+
+无需额外配置：`services/video_understand.py` 用 ffmpeg 抽帧 + 视觉模型；
+`NODE_VIDEO` 只是统一口径，0/1 都走本地。
+
+### 6.6 算力机 node（要 GPU 全功能时）
 
 在一台有 NVIDIA GPU 的机器上：
 
@@ -492,6 +655,14 @@ MEMORY_DUAL_WRITE=1
 cp node.env.example node.env   # 填 API_SECRET / 模型路径 / 服务地址
 python3 node.py --check        # 依赖自检
 python3 node.py                # 启动，轮询服务器任务
+```
+
+服务器 `.env`：
+
+```ini
+NODE_COMPUTE=1
+AGENT_BASE_URL=http://算力机IP:8001
+# 画图/翻唱/语音/复盘保持 1（默认继承）
 ```
 
 `node.env` 里的 `API_SECRET` 必须和服务器 `.env` 一致。

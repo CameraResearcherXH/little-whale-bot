@@ -115,6 +115,49 @@ def desc_similarity(a: str, b: str) -> float:
 
 
 
+# ================= 防连发同一张 =================
+# 2026-12-02 用户：「她最近老是发疑惑表情包」。除了模板暗示，还有个观感问题：
+# 小桶（只有 1~3 张）会被反复挑中，连着好几次都是同一张图，特别扎眼。
+# 这里记住最近发过的 md5，桶里还有别的选择时优先换一张。
+_RECENT_SENT: list = []
+_RECENT_KEEP = 12
+# 同一张图多久内不再发（秒）。用户 2026-12-02：「感觉每句话都发这张」——
+# 小桶（1~3 张）会反复挑中同一张，光靠「最近 12 张」挡不住 30 分钟后又来一遍。
+try:
+    REPEAT_SEC = float(os.getenv("STICKER_REPEAT_SEC", "1800") or 1800)
+except Exception:
+    REPEAT_SEC = 1800.0
+_LAST_SENT_AT: dict = {}      # md5 -> ts
+
+
+def note_sent(md5: str) -> None:
+    """记下刚发出去的那张（只影响挑选顺序，不影响库存/统计）。"""
+    m = str(md5 or "")
+    if not m:
+        return
+    try:
+        if m in _RECENT_SENT:
+            _RECENT_SENT.remove(m)
+        _RECENT_SENT.append(m)
+        del _RECENT_SENT[:-_RECENT_KEEP]
+        _LAST_SENT_AT[m] = time.time()
+        # 顺手清掉过期的，别让 dict 无限长
+        if len(_LAST_SENT_AT) > 500:
+            _cut = time.time() - REPEAT_SEC
+            for k in [k for k, t in _LAST_SENT_AT.items() if t < _cut]:
+                _LAST_SENT_AT.pop(k, None)
+    except Exception:
+        pass
+
+
+def _too_recent(md5: str) -> bool:
+    """这张是不是 REPEAT_SEC 内刚发过。"""
+    try:
+        return (time.time() - float(_LAST_SENT_AT.get(str(md5 or "")) or 0)) < REPEAT_SEC
+    except Exception:
+        return False
+
+
 class StickerLibrary:
     def __init__(self):
         self.index = {}
@@ -273,6 +316,16 @@ class StickerLibrary:
         ]
         if not candidates:
             return None
+        # 桶里选择够多时，避开最近刚发过的（别连着发同一张）
+        if len(candidates) > 3:
+            fresh = [(m, i) for m, i in candidates if m not in _RECENT_SENT]
+            if fresh:
+                candidates = fresh
+        # REPEAT_SEC 内发过的图：桶里还有别的就换一张（2026-12-02）
+        if len(candidates) > 1:
+            fresh2 = [(m, i) for m, i in candidates if not _too_recent(m)]
+            if fresh2:
+                candidates = fresh2
         weights = []
         for _, info in candidates:
             used = float(info.get("used_count", 0) or 0)
@@ -282,6 +335,7 @@ class StickerLibrary:
         info["used_count"] = info.get("used_count", 0) + 1
         info["last_picked_at"] = time.time()
         self._save()
+        note_sent(md5)
         return {"md5": md5, **info}
 
     def pick_any(self) -> dict | None:
@@ -289,10 +343,15 @@ class StickerLibrary:
         usable = [(m, i) for m, i in self.index.items() if self.is_usable(i)]
         if not usable:
             return None
+        if len(usable) > 1:
+            fresh = [(m, i) for m, i in usable if not _too_recent(m)]
+            if fresh:
+                usable = fresh
         md5, info = random.choice(usable)
         info["used_count"] = info.get("used_count", 0) + 1
         info["last_picked_at"] = time.time()
         self._save()
+        note_sent(md5)
         return {"md5": md5, **info}
 
     def resolve_tag(self, word: str) -> str:

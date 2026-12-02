@@ -70,3 +70,13 @@ pilmoji>=2.0.5,<3.0.0
 #    实际代码用的都是 Pillow 9 就有的 API（Resampling.LANCZOS / textbbox / getlength /
 #    textbbox(stroke_width=...) —— stroke_width 需要 9.4+，pip 会装 9.5.0 满足）。
 #    所以不升 Pillow，先用 9.5 跑；如果出图报 Pillow 相关 TypeError 再回来评估。
+
+# ---- 理解层（services/gloss.py，docs/understanding-layer-design.md）----
+# 谐音/错字只做「查询侧注解」：检索扩召回 + 认人同音兜底（小京鱼 → 小鲸鱼）。
+# 纯 Python、无编译依赖；没装时 gloss 只剩词表精确匹配，认人退回原三级，不影响启动。
+pypinyin>=0.51,<1
+
+# ---- 本地语音（services/local_tts.py，NODE_TTS=0 时用）----
+# edge-tts 调微软在线朗读，免费、无需 key；纯 Python，体积很小。
+# 不装也能跑：speak_voice 会退回云端 CosyVoice / 文字。
+edge-tts>=6.1,<8

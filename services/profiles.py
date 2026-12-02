@@ -338,9 +338,20 @@ def call_of(qq: str, fallback: str = "", gid: str = "") -> str:
             pass
         try:
             g = group_of(qq, gid)
+            p = get_profile(qq)
+            # ② 档案里约定过的称呼（群级 > 全局）
             name = (str(g.get("call_name") or "").strip()
-                    or str(get_profile(qq).get("call_name") or "").strip()
-                    or str(get_profile(qq).get("nickname") or "").strip())
+                    or str(p.get("call_name") or "").strip())
+            if name:
+                return name
+            # ③ 档案没约定 → 群聊用「群里的称呼」，私聊用昵称（用户 2026-12-01）。
+            #    群聊的 fallback 就是当前消息的群名片；没有才退回档案昵称。
+            if gid:
+                name = (str(fallback or "").strip()
+                        or str(p.get("nickname") or "").strip())
+            else:
+                name = (str(p.get("nickname") or "").strip()
+                        or str(fallback or "").strip())
             if name:
                 return name
         except Exception:

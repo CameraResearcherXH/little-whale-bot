@@ -280,11 +280,35 @@ async def recall(
     mood_value: float = 0.0,
     recent_ctx: list | None = None,
     timeout: float | None = None,
+    gid: str = "",
 ) -> dict:
-    """带缓存的入口：同一条/相似问题 10 分钟内直接复用上次结果。"""
+    """带缓存的入口：同一条/相似问题 10 分钟内直接复用上次结果。
+
+    2026-12-02：`NODE_RAG=0` / `NODE_LIBRARY=0` / `NODE_COMPUTE=0` 时，
+    整条链路走本地库（services/local_rag.py），完全不发 HTTP。
+    """
     q = str(query or "").strip()
     if not q:
         return empty_recall()
+
+    # 本地模式：记忆 + 档案 + 设定（零 API 成本，毫秒级）
+    try:
+        from . import capabilities as _cap
+        if not _cap.use_node_rag():
+            from . import local_rag as _lr
+            STATS["calls"] = int(STATS.get("calls") or 0) + 1
+            out = await _lr.recall(
+                q, speaker_qq=speaker_qq, mood_value=mood_value,
+                recent_ctx=recent_ctx, gid=gid)
+            if (out or {}).get("facts"):
+                STATS["ok"] = int(STATS.get("ok") or 0) + 1
+                logger.info(f"[AGENT] 🏠 本地检索命中 {len(out['facts'])} 条")
+            else:
+                STATS["empty"] = int(STATS.get("empty") or 0) + 1
+            return out
+    except Exception as _le:
+        logger.debug(f"[AGENT] 本地检索失败，尝试算力机: {type(_le).__name__}: {_le}")
+
     ck = _cache_key(q)
     hit = _CACHE.get(ck)
     if hit and time.time() - float(hit[0]) < float(hit[2]):
@@ -296,6 +320,28 @@ async def recall(
     _ms = (time.monotonic() - _t0) * 1000.0
     if _ms > LIB_LATENCY_MS:
         logger.warning(f"[AGENT] 图书馆 {_ms:.0f}ms > 目标 {LIB_LATENCY_MS:.0f}ms")
+    # 算力机掉线 / 没命中 → 可选本地兜底（LOCAL_RAG_FALLBACK）。
+    #   · 0      = 关
+    #   · 1（默认）= 只在算力机不可用/超时时兜底（不改变「通了但没命中」的语义）
+    #   · always = 只要没事实就用本地补
+    # 只补「事实」，不会覆盖 node 已经拿到的结果。
+    if not (out or {}).get("facts"):
+        try:
+            _fb = str(os.getenv("LOCAL_RAG_FALLBACK", "1")).strip().lower()
+            _node_down = _LIBRARY_DEAD_UNTIL > time.time()
+            _use_fb = (_fb not in ("0", "false", "off", "no")
+                       and (_node_down or _fb in ("always", "all", "2")))
+            if _use_fb:
+                from . import local_rag as _lr2
+                _loc = await _lr2.recall(
+                    q, speaker_qq=speaker_qq, mood_value=mood_value,
+                    recent_ctx=recent_ctx, gid=gid)
+                if (_loc or {}).get("facts"):
+                    logger.info(f"[AGENT] 🏠 算力机没命中 → 本地兜底 "
+                                f"{len(_loc['facts'])} 条")
+                    out = _loc
+        except Exception as _fe:
+            logger.debug(f"[AGENT] 本地兜底失败: {type(_fe).__name__}: {_fe}")
     # 候选池截断：RAG 偶尔回很多条，去重/去空答案后再留 WORLD_TOP 条
     if out and out.get("facts"):
         out["facts"] = clean_facts(out["facts"], WORLD_TOP)

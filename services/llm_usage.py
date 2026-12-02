@@ -77,8 +77,24 @@ def init() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_usage_day ON usage(day, purpose);
             CREATE INDEX IF NOT EXISTS idx_usage_purpose ON usage(purpose, ts);
+            CREATE TABLE IF NOT EXISTS quota_notice (
+              day TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL,
+              at REAL NOT NULL, PRIMARY KEY(day, scope, key)
+            );
             """
         )
+        # 2026-12-02：按群/按人配额需要「这条调用是谁触发的」。
+        # 老库没有 qq 列 → 补上（sqlite 的 ALTER 只能加列，够用）。
+        try:
+            cols = {r[1] for r in c.execute("PRAGMA table_info(usage)")}
+            if "qq" not in cols:
+                c.execute("ALTER TABLE usage ADD COLUMN qq TEXT NOT NULL DEFAULT ''")
+                logger.info("[USAGE] usage 表补 qq 列（按人配额用）")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_usage_session "
+                      "ON usage(day, session)")
+            c.execute("CREATE INDEX IF NOT EXISTS idx_usage_qq ON usage(day, qq)")
+        except Exception as e:
+            logger.warning(f"[USAGE] 补 qq 列失败（按人配额不可用）: {e}")
         # 保留 KEEP_DAYS 天明细（docstring 一直这么写，但以前没实现，
         # 库会无限增长）。启动时清一次，失败不影响主流程。
         try:
@@ -134,7 +150,7 @@ def _cost_of(model: str, prompt: int, completion: int, cache_hit: int) -> float:
 def record(*, provider: str = "", model: str = "", purpose: str = "other",
            prompt: int = 0, completion: int = 0, cache_hit: int = 0,
            latency_ms: int = 0, session: str = "", turn_id: str = "",
-           ok: bool = True) -> None:
+           qq: str = "", ok: bool = True) -> None:
     try:
         init()
         p = purpose if purpose in PURPOSES else "other"
@@ -145,11 +161,11 @@ def record(*, provider: str = "", model: str = "", purpose: str = "other",
             c.execute(
                 """INSERT INTO usage
                    (ts,day,provider,model,purpose,prompt,completion,cache_hit,
-                    latency_ms,session,turn_id,ok)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    latency_ms,session,turn_id,qq,ok)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (now, day, str(provider), str(model), p, int(prompt or 0),
                  int(completion or 0), int(cache_hit or 0), int(latency_ms or 0),
-                 str(session), str(turn_id), 1 if ok else 0))
+                 str(session), str(turn_id), str(qq), 1 if ok else 0))
             c.commit()
             c.close()
     except Exception:
@@ -165,7 +181,8 @@ def record(*, provider: str = "", model: str = "", purpose: str = "other",
 
 def record_from_response(data, *, purpose: str = "other", provider: str = "",
                          model: str = "", latency_ms: int = 0,
-                         session: str = "", turn_id: str = "") -> None:
+                         session: str = "", turn_id: str = "",
+                         qq: str = "") -> None:
     """从 OpenAI 兼容响应里抽 usage（deepseek/xai/glm 都兼容）。"""
     try:
         u = (data or {}).get("usage") or {}
@@ -176,7 +193,8 @@ def record_from_response(data, *, purpose: str = "other", provider: str = "",
         if prompt or completion:
             record(provider=provider, model=model, purpose=purpose,
                    prompt=prompt, completion=completion, cache_hit=hit,
-                   latency_ms=latency_ms, session=session, turn_id=turn_id)
+                   latency_ms=latency_ms, session=session, turn_id=turn_id,
+                   qq=qq)
     except Exception:
         pass
 
@@ -281,6 +299,56 @@ def today_used() -> int:
         c = _conn()
         r = c.execute("SELECT sum(prompt+completion) FROM usage WHERE day=?",
                       (time.strftime("%Y-%m-%d"),)).fetchone()
+        c.close()
+        return int(r[0] or 0)
+    except Exception:
+        return 0
+
+
+def by_session(days: int = 1) -> list:
+    """[(session, tokens)]，按 token 降序 —— 图表「按群用量」用。
+
+    session 形如 `group_100000016` / `private_100000012`；
+    只有主对话/判读/气氛这类带 session 的调用会出现在这里（见 token-quota-design §2）。
+    """
+    try:
+        init()
+        since = time.time() - max(1, int(days)) * 86400
+        c = _conn()
+        rows = c.execute(
+            "SELECT session, sum(prompt+completion) t FROM usage "
+            "WHERE ts>=? AND session!='' GROUP BY session ORDER BY t DESC",
+            (since,)).fetchall()
+        c.close()
+        return [(str(r["session"]), int(r["t"] or 0)) for r in rows]
+    except Exception:
+        return []
+
+
+def used_today_for(*, session: str = "", qq: str = "") -> int:
+    """今天某个会话（群/私聊）或某个人用了多少 token。
+
+    2026-12-02：按群/按人配额用。
+      · session 形如 `group_100000016` / `private_100000012`；
+      · qq 是触发这次调用的人。
+    注意：目前只有**主对话**（chat / tool_loop）记了 qq，
+    判读/审核这类辅助调用记了 session 但没记 qq —— 所以「按人」只覆盖主对话，
+    「按群」能覆盖到带 session 的辅助调用。
+    """
+    if not session and not qq:
+        return 0
+    try:
+        init()
+        c = _conn()
+        day = time.strftime("%Y-%m-%d")
+        if qq:
+            r = c.execute(
+                "SELECT sum(prompt+completion) FROM usage WHERE day=? AND qq=?",
+                (day, str(qq))).fetchone()
+        else:
+            r = c.execute(
+                "SELECT sum(prompt+completion) FROM usage WHERE day=? AND session=?",
+                (day, str(session))).fetchone()
         c.close()
         return int(r[0] or 0)
     except Exception:

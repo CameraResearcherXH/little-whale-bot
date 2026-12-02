@@ -678,6 +678,41 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
 
             logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}）")
 
+            # ---------- 1.5 本地翻唱（NODE_COVER=0）：交给 LOCAL_COVER_CMD ----------
+            try:
+                from services import capabilities as _capc
+                if not _capc.use_node("cover"):
+                    from services import local_cover as _lcv
+                    if not _lcv.enabled():
+                        res["error"] = "本地翻唱未配置（LOCAL_COVER_CMD 为空）"
+                        await say("😭 这台机器没配本地翻唱（LOCAL_COVER_CMD），"
+                                  "先听听原曲吧。")
+                        return res
+                    await say("🎤 开始本地翻唱（要几分钟，好了发你）…")
+                    _lr = await asyncio.to_thread(
+                        _lcv.run, str(audio_path),
+                        title=str(song_title or ""),
+                        gender=str((gender_info or {}).get("gender") or ""),
+                        pitch=None, with_inst=bool(with_inst))
+                    if not _lr.get("ok"):
+                        res["error"] = str(_lr.get("error") or "本地翻唱失败")
+                        await say(f"😭 唱失败了：{res['error'][:120]}")
+                        return res
+                    _p = str(_lr.get("path") or "")
+                    try:
+                        _mb = round(os.path.getsize(_p) / 1024 / 1024, 2)
+                    except Exception:
+                        _mb = 0.0
+                    res.update({"ok": True, "path": _p, "title": song_title,
+                                "song_id": song_id, "size_mb": _mb,
+                                "stage": "local", "gender": str((gender_info or {}).get("gender") or "")})
+                    logger.info(f"[SONG] 本地翻唱完成：{_p}（{_mb} MB）")
+                    return res
+            except Exception as _lce:
+                logger.warning(f"[SONG] 本地翻唱异常: {type(_lce).__name__}: {_lce}")
+                res["error"] = f"本地翻唱异常：{type(_lce).__name__}: {_lce}"
+                return res
+
             # ---------- 2. 单段式：分离 + 测音高 + RVC + 混音 全在算力机 ----------
             # 为什么：两段式（split → rvc_mix）要在算力机和服务器之间**往返两次
             # 76MB 的 wav**（分离回传一次、RVC 前再下载一次）。一首 5 分钟的歌

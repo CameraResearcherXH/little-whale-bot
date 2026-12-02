@@ -137,6 +137,28 @@ def _image_of(index: int) -> Path:
     return IMG_DIR / f"{index}.png"
 
 
+async def _send_card_image(bot, ev, index: int) -> str:
+    """把牌面图交给 bot.send（hold 工具会拦成待发编号）。
+
+    2026-12-01：抽牌和「今天已经抽过」两条路径都要发图 —— 以前重复抽直接 return，
+    她嘴上说「还是那张正位恶魔」，用户屏幕上什么都没有，看着就像没抽成。
+    """
+    img = _image_of(index)
+    if not (bot and ev):
+        return "（没有会话信息，口述牌名和牌义就好）"
+    if not img.exists():
+        return "（没有这张牌的图，口述牌名和牌义就好）"
+    try:
+        from nonebot.adapters.onebot.v11 import MessageSegment
+        await bot.send(event=ev,
+                       message=MessageSegment.image(f"file://{img.resolve()}"))
+        return ("（牌面图已进待发列表。**必须**用 send(pending=编号, text=你的解读) "
+                "把图和一句解说一起发出去；只发图不配解说，对方会以为没抽成。）")
+    except Exception as e:
+        logger.warning(f"[TAROT] 牌面图发送失败: {type(e).__name__}: {e}")
+        return "（牌面图没发出去，口述牌名和牌义就好）"
+
+
 async def draw(args: dict) -> str:
     """抽一张塔罗牌；每人每天一张，重复抽返回当天同一张。"""
     from . import llm
@@ -153,7 +175,10 @@ async def draw(args: dict) -> str:
         limits = {"date": today, "users": {}}
     users = limits.setdefault("users", {})
 
+    bot = llm.TOOL_CTX.get("bot")
+
     # 每人每天一张：抽过就返回当天同一张，不再随机
+    # 2026-12-01：这条路径**也要发图**（见 _send_card_image 的注释）。
     if qq and users.get(qq):
         rec = users[qq] or {}
         idx = int(rec.get("card") or 0)
@@ -161,9 +186,10 @@ async def draw(args: dict) -> str:
         card = CARDS[idx]
         pos = "正位" if upright else "逆位"
         meaning = card["upright"] if upright else card["reversed"]
+        note = await _send_card_image(bot, ev, idx)
         return (f"{qq} 今天已经抽过了（每人每天 {PER_DAY} 张），结果没变：\n"
                 f"{pos}「{card['name']}」\n{meaning}\n"
-                "别再抽一次；把这张牌和牌义用自己的话说给对方，别照抄。")
+                "别再抽一次；把这张牌和牌义用自己的话说给对方，别照抄。" + note)
 
     card = draw_card()
     if qq:
@@ -171,20 +197,7 @@ async def draw(args: dict) -> str:
                      "ts": int(time.time())}
         _save_limits({"date": today, "users": users})
 
-    note = ""
-    img = _image_of(card["index"])
-    bot = llm.TOOL_CTX.get("bot")
-    if bot and ev and img.exists():
-        try:
-            from nonebot.adapters.onebot.v11 import MessageSegment
-            await bot.send(event=ev,
-                           message=MessageSegment.image(f"file://{img.resolve()}"))
-            note = "（牌面图进了待发列表；想发就调 send(pending=编号)）"
-        except Exception as e:
-            logger.warning(f"[TAROT] 牌面图发送失败: {type(e).__name__}: {e}")
-            note = "（牌面图没发出去，口述牌名和牌义就好）"
-    elif not img.exists():
-        note = "（没有这张牌的图，口述牌名和牌义就好）"
+    note = await _send_card_image(bot, ev, card["index"])
 
     return (f"抽到了：{card['position']}「{card['name']}」\n"
             f"牌义：{card['meaning']}\n"

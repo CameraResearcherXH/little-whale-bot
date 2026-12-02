@@ -73,9 +73,31 @@ def check() -> list:
     if backend not in ("json", "sqlite"):
         warns.append(f"MEMORY_BACKEND={backend!r} 不认识（只支持 json / sqlite）")
 
-    if _env("USE_LOCAL_TTS", "false").lower() in ("1", "true", "yes", "on") \
-            and _env("NODE_COMPUTE", "1") in ("0", "false", "off"):
-        warns.append("USE_LOCAL_TTS=1 但 NODE_COMPUTE=0 → 语音会先白等本地 TTS 再降级")
+    # 能力开关体检（2026-12-02）：选了本地但本地后端没配，会「静默没功能」。
+    try:
+        from . import capabilities as _cap
+        if _cap.use_node("rag") and not _env("AGENT_BASE_URL"):
+            warns.append("NODE_RAG=1 但 AGENT_BASE_URL 为空 → 图书馆会一直失败；"
+                         "要么填算力机地址，要么设 NODE_RAG=0 用本地检索")
+        for _capname, _label in (("draw", "画图"), ("cover", "翻唱")):
+            if not _cap.use_node(_capname):
+                _ok, _why = _cap.local_ready(_capname)
+                if not _ok:
+                    warns.append(f"NODE_{_capname.upper()}=0 但本地{_label}未就绪：{_why}")
+        if not _cap.use_node("tts"):
+            _ok, _why = _cap.local_ready("tts")
+            if not _ok:
+                warns.append(f"NODE_TTS=0 但本地语音未就绪：{_why}（会退回云端 CosyVoice，"
+                             f"需要 DASHSCOPE_API_KEY）")
+    except Exception:
+        pass
+    try:
+        from . import budget_guard as _bg
+        if _bg.DEFAULT_QUOTA > 0:
+            logger.info(f"[ENV] 群/人默认额度：{int(_bg.DEFAULT_QUOTA)} tokens/天"
+                        f"（LLM_QUOTA_DEFAULT）")
+    except Exception:
+        pass
 
     # 输出 token（2026-11-27 用户真机）：GLM 当主聊天模型时，800 会被 thinking 吃光，
     # 正文为空；改 .env 以前根本不生效（代码写死 800）。现在读配置，但要在启动时提醒。

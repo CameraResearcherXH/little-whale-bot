@@ -25,25 +25,25 @@
 
 | 分组 | 项数 |
 |---|---|
-| 回复 / 限流 / 主动插话 | 46 |
-| 心情 | 83 |
+| 回复 / 限流 / 主动插话 | 47 |
+| 心情 | 88 |
 | 档案 / 好感 | 52 |
 | 记忆 | 34 |
 | 表情 | 7 |
 | 主动私聊 | 17 |
 | 安静 / 破冰 | 6 |
 | 提示词 | 8 |
-| 模型调用 | 20 |
+| 模型调用 | 21 |
 | 用量监测 | 4 |
 | 回复审核 | 14 |
 | 表达 / 语气 | 7 |
 | 视觉 | 22 |
 | 画图 | 2 |
-| 语音 / 音乐 | 31 |
+| 语音 / 音乐 | 33 |
 | 世界书 | 4 |
-| 安全 / 工具 | 9 |
-| 其他 | 126 |
-| **合计** | **492** |
+| 安全 / 工具 | 10 |
+| 其他 | 150 |
+| **合计** | **526** |
 
 ## 回复 / 限流 / 主动插话
 
@@ -91,6 +91,7 @@
 | `SEGMENT_WAIT_FAST` | `1.2` | 群聊分段：@ 她 / 叫名字时只等多久（默认 1.2，别让她慢半拍） | `plugins/chat/__init__.py` |
 | `SLEEP_HOUR_END` | `8` | 群聊免打扰结束小时（0-23） | `plugins/chat/__init__.py` |
 | `SLEEP_HOUR_START` | `0` | 群聊免打扰开始小时（0-23） | `plugins/chat/__init__.py` |
+| `TOOL_SEND_SUPPRESS` | `1` | 本轮已用 send 工具发过 → 主流程不再发正文（1=开，0=老行为） | `plugins/chat/__init__.py` |
 | `TTS_PICKUP_TIMEOUT` | `40` | 等算力机接单的超时（秒） | `plugins/chat/__init__.py` |
 | `TTS_WAIT_TOTAL` | `240` | 等语音合成结果的总超时（秒） | `plugins/chat/__init__.py` |
 | `UPLOAD_MAX_MB` | `200` | 上传文件大小上限（MB） | `plugins/chat/__init__.py` |
@@ -129,6 +130,10 @@
 | `MOOD_ANCHOR_THINK_AGE_SEC` | `2100` | 静默锚点只认多久内的 THINK（秒；必须 ≥ 静默时长 + tick 间隔，默认 2100） | `services/mood_judge.py` |
 | `MOOD_ANCHOR_TIMER` | `1` | 静默锚点定时器（1=开，0=只在下一条消息时补锚） | `services/mood_judge.py` |
 | `MOOD_ANCHOR_WEIGHT` | `0.45` | 每窗锚点权重：v 向绝对档位拉 W×conf（anchor_level 占大头） | `services/mood.py` |
+| `MOOD_CONFLICT_HOURS` | `24` | 弃权门：同一个词多久内出现方向相反的档位算矛盾（小时） | `services/mood_judge.py` |
+| `MOOD_DV_1` | `0.025` | 确定性位移 impact=±1（MOOD_FILTER=fixed 时的心情实际步长） | `services/mood.py` |
+| `MOOD_DV_2` | `0.12` | 确定性位移 impact=±2 | `services/mood.py` |
+| `MOOD_DV_3` | `0.22` | 确定性位移 impact=±3 | `services/mood.py` |
 | `MOOD_ENV_MAX_DELTA` | `0.05` | 不是冲她来（别人之间/群气氛）时单次 Δ 上限（0.05） | `services/mood_judge.py` |
 | `MOOD_FAST_CONF` | `0.4` | 快速通道置信度 | `services/mood.py` |
 | `MOOD_FAST_FLOOR` | `-0.45` | 快速通道强负面钳位（只降不升） | `services/mood.py` |
@@ -154,8 +159,8 @@
 | `MOOD_IMPACT_MAX` | `3` | 判读档位上限（3 = 七档 -3~+3） | `services/mood.py` |
 | `MOOD_JUDGE_CTX` | `8` | 判读时带多少条上下文（8 = 5~8 条，和主模型上下文同源同条数） | `services/mood_judge.py` |
 | `MOOD_JUDGE_FRESH_SEC` | `600` | 判读结果有效期（秒），过期不当「现在」 | `services/mood.py` |
-| `MOOD_JUDGE_MAX_PER_HOUR` | `30` | 每会话每小时最多判读几次（含补判窗口）；超了只判最后一窗 | `services/mood_judge.py` |
-| `MOOD_JUDGE_MIN_INTERVAL` | `60` | 两次判读的最小间隔（秒），防刷屏时来回震荡 | `services/mood_judge.py` |
+| `MOOD_JUDGE_MAX_PER_HOUR` | `60` | 每会话每小时最多判读几次（含补判窗口）；超了只判最后一窗 | `services/mood_judge.py` |
+| `MOOD_JUDGE_MIN_INTERVAL` | `20` | 两次判读的最小间隔（秒）：只作用于「她没写 THINK」的被动窗口；写了心理活动就每句都判（2026-12-01） | `services/mood_judge.py` |
 | `MOOD_JUDGE_REFRESH` | `300` | 她没主动写心情时，多久用群聊重新判一次（秒）。0 = 只在她说的时候判 | `services/mood_judge.py` |
 | `MOOD_JUDGE_SMOOTH` | `0.35` | ⚠️ LEGACY（P2 删）：判读值平滑系数，旧公式用 | `services/mood.py` |
 | `MOOD_JUDGE_TIMEOUT` | `12` | 判读调用超时（秒） | `services/mood_judge.py` |
@@ -164,7 +169,7 @@
 | `MOOD_MAX_DELTA` | `0.5` | 名义 Δ 的夹取上限（判读护栏 / mood.apply_delta 仍在用，不是死键） | `services/mood.py` |
 | `MOOD_MAX_SESSIONS` | `50` | 最多保留多少个会话的心情（防字典无限长） | `services/mood.py` |
 | `MOOD_MAX_STEP` | `0.3` | ⚠️ LEGACY（P2 删）：单次判读最多改变多少，旧公式用 | `services/mood.py` |
-| `MOOD_NOISE_DELTA` | `0.03` | Δ 噪音门槛：|Δ| 小于它视为 0（0.03，不动数值/好感/刻痕） | `services/mood_judge.py` |
+| `MOOD_NOISE_DELTA` | `0.01` | Δ 噪音门槛：|Δ| 小于它视为 0（0.01）；她写了 THINK 时不做噪音丢弃（2026-12-01） | `services/mood_judge.py` |
 | `MOOD_P0` | `0.25` | 不确定度初值 | `services/mood.py` |
 | `MOOD_PEAK_MIN_DELTA` | `0.03` | 进入「峰值事件」候选的最小 |Δ|（0.03，防小事顶掉大事） | `services/mood.py` |
 | `MOOD_PEAK_WINDOW_SEC` | `7200` | 心情峰值事件的保质期（秒，默认 7200 = 2 小时；每件事最多挂 2 小时） | `services/mood.py` |
@@ -173,12 +178,13 @@
 | `MOOD_Q_RATE_BASE` | `0.02` | 过程噪声速率（每小时，基数） | `services/mood.py` |
 | `MOOD_Q_RATE_SLOPE` | `0.1` | 过程噪声速率（每小时，乘 reactivity） | `services/mood.py` |
 | `MOOD_RELEVANCE_GATE` | `0.25` | 窗口相关度低于此值只衰减不判读 | `services/mood.py` |
+| `MOOD_RELIABLE_CONF` | `0.5` | 弃权门：confidence 低于它 → 只记流水，不进好感/记忆刻痕 | `services/mood_judge.py` |
 | `MOOD_R_BASE` | `0.02` | 观测噪声基数 | `services/mood.py` |
 | `MOOD_R_SLOPE` | `0.6` | 观测噪声置信项系数 | `services/mood.py` |
 | `MOOD_SATURATION` | `0.6` | 饱和系数：Δ×(1−s×abs(v)) | `services/mood.py` |
 | `MOOD_SENS_MAX` | `1.4` | 人设敏感度上限 | `services/mood.py` |
 | `MOOD_SENS_MIN` | `0.6` | 人设敏感度下限 | `services/mood.py` |
-| `MOOD_STEP_1` | `0.1` | 观测步长 impact=±1（相对位移） | `services/mood.py` |
+| `MOOD_STEP_1` | `0.1` | 观测步长 impact=±1（相对位移；记忆刻痕/好感强度也读它） | `services/mood.py` |
 | `MOOD_STEP_2` | `0.22` | 观测步长 impact=±2 | `services/mood.py` |
 | `MOOD_STEP_3` | `0.4` | 观测步长 impact=±3（猛击：一见钟情/被背叛） | `services/mood.py` |
 | `MOOD_THINK_KEEP` | `30` | 判读心理活动保留多少条 | `services/mood_judge.py` |
@@ -362,6 +368,7 @@
 | `THINK_BUDGET_FAST` | `12` | 快路径思考预算（秒） | `services/llm.py` |
 | `THINK_BUDGET_SEC` | `60` | 一次回复的总思考预算（秒） | `services/llm.py` |
 | `TOOL_RESULT_MAX` | `1500` | 单个工具结果回填给模型的最大字数 | `services/llm.py` |
+| `WAKE_MAX` | `3` | 工具做完自动唤醒模型继续的轮数上限（0=关） | `services/llm.py` |
 
 ## 用量监测
 
@@ -421,11 +428,11 @@
 | `VIDEO_MAX_KEY_FRAMES` | `12` | 字幕密集处额外取的高清关键帧上限（配合均匀抽帧一起看） | `services/video_understand.py` |
 | `VISION_CACHE_MAX` | `800` | 最多存多少张图 | `services/vision_verify.py` |
 | `VISION_COOLDOWN` | `300` | 被动识图冷却（识别成本，跟"要不要开口"是两回事） | `plugins/vision_agent/__init__.py` |
-| `VISION_GLM_MODE` | `on_miss` | 第二家视觉模型策略：always（每家都问）/ on_miss（默认，只在没认出专名时问）/ off | `services/vision_verify.py` |
 | `VISION_LLM_MAX_PER_HOUR` | `12` | 注意这是**频率闸门**，不是「该不该说」的判断 —— 判断在模型那边。 | `plugins/vision_agent/__init__.py` |
 | `VISION_MAX_ATTEMPTS` | `6` | 总尝试次数上限 | `plugins/vision_agent/__init__.py` |
 | `VISION_MAX_SIDE` | `1568` | 最长边缩到多少（越大越清楚、请求越大；默认 1568） | `plugins/vision_agent/__init__.py` |
 | `VISION_REPORT` | `1` | 图片结构化报告（1=一次产出三处复用；0=退回旧识图路径） | `services/vision_report.py` |
+| `VISION_SECOND_MODE` | `on_miss` | 第二视觉源策略：always / on_miss（默认，只在没认出专名时问）/ off；要配 VISION_SECOND_PROVIDER 才会启用 | `services/vision_verify.py` |
 | `VISION_TEXT_MAX` | `60` | 图片里的文字**进 prompt**最多多少字（全文留在缓存，防 token 爆） | `services/vision_report.py` |
 | `VISION_TIMEOUT` | `40` | 视觉模型超时（秒） | `plugins/vision_agent/__init__.py` |
 | `VISION_VERIFY_MAX_PER_HOUR` | `20` | 视觉核对每小时最多几次 | `services/vision_verify.py` |
@@ -455,6 +462,8 @@
 | `COVER_VOICE_MAX_MB` | `3` | 翻唱输入音频大小上限（MB） | `plugins/song_cover/__init__.py` |
 | `COVER_VOICE_MAX_SEC` | `58` | 翻唱输入音频时长上限（秒） | `plugins/song_cover/__init__.py` |
 | `F0_PERIODICITY_MIN` | `0.45` | F0 周期度阈值：低于它的帧当噪声丢弃（0.45） | `services/song_gender.py` |
+| `LOCAL_COVER_TIMEOUT` | `1800` | 本地翻唱命令超时（秒） | `services/local_cover.py` |
+| `MEDIA_REPEAT_WAIT_SEC` | `300` | 语音复读等算力机变声的上限（秒） | `plugins/song_cover/__init__.py` |
 | `PROBE_UPLOAD_TTL` | `900` | 探测上传的有效期（秒） | `plugins/song_cover/__init__.py` |
 | `RET_LIB_LATENCY_MS` | `3000` | 图书馆延迟目标（ms） | `services/agent_client.py` |
 | `RET_WORLD_TOP` | `3` | 图书馆候选池条数 | `services/agent_client.py` |
@@ -491,6 +500,7 @@
 | `NAPCAT_APPROVE_TTL` | `600` | 待批准请求有效期（秒） | `services/napcat_tools.py` |
 | `NAPCAT_TOOL_MAX_PER_MIN` | `20` | NapCat 工具每分钟最多调用次数 | `services/napcat_tools.py` |
 | `NAPCAT_TOOL_RESULT_MAX` | `550` | 回给模型的结果上限 | `services/napcat_tools.py` |
+| `SELF_TOOL_DUP_SCORE` | `6` | 写自造工具前查重命中阈值（越高越宽松，6 起步） | `plugins/self_tools/__init__.py` |
 | `SELF_TOOL_FSIZE_MB` | `200` | 自检工具读取文件大小上限（MB） | `plugins/self_tools/__init__.py` |
 | `SELF_TOOL_MEM_MB` | `1536` | 自检工具内存上限（MB） | `plugins/self_tools/__init__.py` |
 | `SELF_TOOL_READ_MAX` | `1500` | 自检工具最多读取多少行 | `plugins/self_tools/__init__.py` |
@@ -538,12 +548,20 @@
 | `LLM_BUDGET_SOFT_RATIO` | `0.9` | 日预算的「提前说休息」比例（0.9 = 用到 90% 就先提醒） | `services/budget_guard.py` |
 | `LLM_DEFAULT_MAX_TOKENS` | `800` | 其它角色（判读/审核/表达…）默认输出 token 上限 | `services/providers.py` |
 | `LLM_MAX_TOKENS` | `0` | 全局输出 token 覆盖（>0 时压过各角色默认；0=不覆盖） | `services/providers.py` |
+| `LLM_QUOTA_DEFAULT` | `1000000` | 每个群 / 每个人每天的默认 token 额度（0=不设默认） | `services/budget_guard.py` |
+| `LOCAL_RAG_TOP` | `4` | 本地检索最多回几条事实 | `services/local_rag.py` |
+| `LOCAL_RAG_VECTOR` | `0` | 本地检索是否叠加向量索引（1=开，需先建索引） | `services/local_rag.py` |
+| `LOCAL_REFLECT_TIMEOUT` | `120` | 本地复盘模型调用超时（秒） | `services/local_reflect.py` |
+| `LOCAL_TTS_TIMEOUT` | `60` | 本地 TTS 合成超时（秒） | `services/local_tts.py` |
 | `LONG_DOC_ENABLED` | `1` | 长答模式总开关（1=用户明确要长答时放开输出/证据预算；0=回滚成普通回复） | `services/long_doc.py` |
 | `LONG_DOC_EVIDENCE` | `8` | 长答模式检索候选条数（普通模式按 RET_EVIDENCE_MAX） | `services/long_doc.py` |
 | `LONG_DOC_MAX_TOKENS` | `4000` | 长答模式单次生成的最大 token（默认 4000，含 thinking） | `services/long_doc.py` |
 | `LONG_DOC_PIECES` | `3` | 长答模式真正进 prompt 的证据篇数（DESIGN：3 篇） | `services/long_doc.py` |
 | `LONG_DOC_PIECE_CHARS` | `1900` | 长答模式每篇证据最多多少**字符**（DESIGN：1900） | `services/long_doc.py` |
 | `MAX_BUBBLES` | `2` | ⚠️ LEGACY（2026-11-26 合并进 OUT_BUBBLES_MAX）：一条回复最多拆几个气泡 | `` |
+| `MEDIA_TASK_GLOBAL_CONC` | `4` | 全局同时处理的媒体任务上限 | `services/media_tasks.py` |
+| `MEDIA_TASK_SESSION_CONC` | `2` | 单会话同时处理的媒体任务上限 | `services/media_tasks.py` |
+| `MEDIA_TASK_TTL` | `900` | 媒体任务最长寿命（秒），超时标 expired 不再唤醒 | `services/media_tasks.py` |
 | `MEM_BAD_BOOST` | `1.15` | 负性记忆存储加成（坏比好强） | `services/memdb.py` |
 | `MEM_OLD_FACTOR` | `0.5` | 超时间窗但被放行的记忆的降权系数（0.5 = 减半） | `services/memdb.py` |
 | `MEM_SAL_FLOOR` | `0.045` | 倒 U 中段起点 w（u=low 时的值） | `services/memdb.py` |
@@ -559,10 +577,19 @@
 | `MEM_TAU_IMPRESSION` | `180` | impression 提取半衰期（天，她对这个人的印象；以前漏配 → 掉到 30） | `services/memdb.py` |
 | `MEM_TAU_PREFERENCE` | `180` | preference 提取半衰期（天） | `services/memdb.py` |
 | `MEM_TAU_STYLE` | `365` | style 提取半衰期（天） | `services/memdb.py` |
-| `OCR_MAX_CROPS` | `3` | 图片文字增强：最多裁几个文字块送模型（越多越贵） | `services/ocr.py` |
-| `OCR_MAX_SIDE` | `2200` | 图片文字增强：增强后最长边上限（像素） | `services/ocr.py` |
-| `OCR_TIMEOUT` | `45` | 图片文字增强：单次视觉调用超时（秒） | `services/ocr.py` |
-| `OCR_UPSCALE_MIN_W` | `1400` | 图片文字增强：宽度不足这个值就放大（小字靠这个救） | `services/ocr.py` |
+| `MOOD_DRIVE_ENABLED` | `1` | 心情驱动接话总开关（1=开）：人驱动（引用某人）+ 事件驱动（不引用） | `services/mood_drive.py` |
+| `MOOD_DRIVE_EVENT_TH` | `5.5` | 事件驱动阈值：窗口内不归属某个人的 |Δ| 累加 > 这个值就对事件接话（内部口径；5.5 是按 11-05~12-01 真实流水校准的，8.0 永远够不到） | `services/mood_drive.py` |
+| `MOOD_DRIVE_PERSON_TH` | `6` | 人驱动阈值：窗口内这个人导致的 |Δ| 累加 × 他的好感 > 这个值就引用接话（内部口径） | `services/mood_drive.py` |
+| `MOOD_DRIVE_PERSON_TOP` | `3` | 人驱动最多取几个候选（按分数排序，默认 3） | `services/mood_drive.py` |
+| `MOOD_DRIVE_WINDOW_SEC` | `60` | 心情驱动的时间系数（秒）：只看最近这么久的波动（默认 60 = 1 分钟） | `services/mood_drive.py` |
+| `OCR_MAX_CROPS` | `3` | 图片文字增强（ocr_lite）：最多裁几个文字块送模型（越多越贵） | `services/ocr.py` |
+| `OCR_MAX_SIDE` | `2200` | 图片文字增强（ocr_lite）：增强后最长边上限（像素） | `services/ocr.py` |
+| `OCR_RAPID_MAX_SIDE` | `1024` | RapidOCR 前把图缩到最长边多少（1024 够读截图；越大越准也越慢） | `services/ocr_rapid.py` |
+| `OCR_RAPID_MIN_CONF` | `0.5` | RapidOCR 单块置信度下限（低于它当噪声丢掉） | `services/ocr_rapid.py` |
+| `OCR_RAPID_THREADS` | `2` | onnxruntime 线程数（2 vCPU 建议 2；调大会抢事件循环） | `services/ocr_rapid.py` |
+| `OCR_RAPID_TIMEOUT` | `8` | RapidOCR 单图超时秒数（超时退回视觉模型的文字） | `services/ocr_rapid.py` |
+| `OCR_TIMEOUT` | `45` | 图片文字增强（ocr_lite）：单次视觉调用超时（秒） | `services/ocr.py` |
+| `OCR_UPSCALE_MIN_W` | `1400` | 图片文字增强（ocr_lite）：宽度不足这个值就放大（小字靠这个救） | `services/ocr.py` |
 | `PERSONA_BASELINE_V` | `0` | 人设心情基线 -0.3~0.3（衰减回落点和锚点都叠在它上面） | `services/persona_traits.py` |
 | `PERSONA_EXPRESSIVENESS` | `0.5` | 人设表达欲 0~1（<0.3 视为冷/内敛，压借风格比例） | `services/white_moon.py` |
 | `PERSONA_FORGIVENESS` | `0.5` | 人设宽容 0~1：道歉回补 = 0.03×(0.5+forgiveness) | `services/persona_traits.py` |
@@ -573,7 +600,7 @@
 | `PIPELINE_BUDGET` | `16` | 回复前动态取数（心情/档案/记忆/图书馆）的总预算（秒） | `services/reply_pipeline.py` |
 | `PIPE_METRICS` | `1` | 流水线是否把每轮各步耗时落盘（周报 p95 用） | `services/reply_pipeline.py` |
 | `PIPE_STAGE_SAMPLES` | `500` | 流水线每步在内存里保留多少个耗时样本（算 p95） | `services/reply_pipeline.py` |
-| `POKE_MAX_PER_WINDOW` | `3` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
+| `POKE_MAX_PER_WINDOW` | `1` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
 | `POKE_WINDOW_HOURS` | `2` | 戳一戳屏蔽的统计窗口（小时） | `services/poke_guard.py` |
 | `REL_AFFINITY_BASE` | `0` | 好感基线 | `services/relationship.py` |
 | `REL_AFFINITY_HALF_LIFE_DAYS` | `7` | 好感半衰期（天，再乘深度系数） | `services/relationship.py` |
@@ -594,6 +621,7 @@
 | `REL_TRUST_DOWN` | `0.25` | 信任失信步长 | `services/relationship.py` |
 | `REL_TRUST_HALF_LIFE_DAYS` | `45` | 信任半衰期（天） | `services/relationship.py` |
 | `REL_TRUST_UP` | `0.08` | 信任正向步长 | `services/relationship.py` |
+| `REPLY_SELFCHECK` | `1` | L0 规则自检（1=发送前跑复读/长度/未答/vent 禁方案词；0=关） | `services/selfcheck.py` |
 | `RET_FUSION_RRF` | `0` | 检索融合：0=加权求和，1=多路 RRF | `services/memdb.py` |
 | `RET_PLAN_CAND` | `400` | 规划器一次最多取多少候选 | `services/memdb.py` |
 | `RET_RECENCY_TAU_DAYS` | `30` | 新鲜度衰减时间常数（天） | `services/memdb.py` |
@@ -613,12 +641,18 @@
 | `SEGMENT_MAX_SEC` | `30` | 群聊分段：最长攒多久必须处理（默认 30 秒） | `services/segments.py` |
 | `SEGMENT_WAIT_SEC` | `3.5` | 群聊分段：安静多少秒算「这一段说完了」（默认 3.5） | `services/segments.py` |
 | `SEG_INSERT_WINDOW` | `5` | 主动插话时只给最后几条（没有 ⭐ 的段；防止接旧话题） | `services/segments.py` |
+| `SELFCHECK_LONG_HANZI` | `40` | 群聊文字泡超过多少汉字只标记（不截断） | `services/selfcheck.py` |
+| `SELFCHECK_RECENT_N` | `3` | 复读对比最近几条自己消息 | `services/selfcheck.py` |
+| `SELFCHECK_SIM` | `0.8` | 3-gram Jaccard ≥ 这个值判复读 | `services/selfcheck.py` |
+| `SELFCHECK_WINDOW_SEC` | `600` | 复读只看这个窗口内的自己消息（秒） | `services/selfcheck.py` |
 | `STYLE_MMR_ENABLED` | `1` | 风格样本选择是否启用 MMR | `services/style_vault.py` |
 | `STYLE_MMR_LAMBDA` | `0.7` | 风格 MMR 相关性权重（λ=0.7） | `services/style_vault.py` |
 | `STYLE_VAULT_ENABLED` | `1` | 说话样本库：1=自动记每个人的原话（省流模式也记） | `services/style_vault.py` |
 | `STYLE_VAULT_MAX_SAMPLES` | `200` | 说话样本库：每个人保留最近多少条原话 | `services/style_vault.py` |
 | `STYLE_VAULT_MAX_UPLOAD_CHARS` | `4000` | 自定义风格：用户一次最多上传多少字 | `services/style_vault.py` |
 | `STYLE_VAULT_SAMPLE_CHARS` | `60` | 说话样本库：单条原话最多存多少字 | `services/style_vault.py` |
+| `VISION_GLM_MODE` | `on_miss` | ⚠️ LEGACY：旧名，新代码只读 VISION_SECOND_MODE | `` |
+| `VISION_OCR` | `1` | 图里的字是否优先用 RapidOCR（1=原文照抄；0=退回视觉模型识字） | `services/ocr_rapid.py` |
 | `WHITE_MOON_BORROW` | `0` | 白月光借风格总开关（0=只给 1 行事实，1=允许借句式） | `services/white_moon.py` |
 | `WHITE_MOON_BORROW_CHARS` | `120` | 白月光借风格块的字数上限 | `services/white_moon.py` |
 | `WHITE_MOON_BORROW_COLD_MAX` | `0.2` | 冷漠人设（expressiveness<0.3）的借风格上限 | `services/white_moon.py` |

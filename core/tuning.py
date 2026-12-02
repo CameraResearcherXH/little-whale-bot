@@ -95,6 +95,16 @@ DEFAULTS = {
     'LLM_MAX_TOKENS': 0,
     'AGENT_REFLECT_QUEUE_TIMEOUT': 600.0,
     'AGENT_REFLECT_TIMEOUT': 180.0,
+    # ---------- 部署模式 / 本地兜底（2026-12-02）----------
+    # 群 / 人每日默认额度（token）。0 = 不设默认额度。
+    'LLM_QUOTA_DEFAULT': 1000000,
+    # 本地检索：最多回几条事实 / 是否叠加向量索引
+    'LOCAL_RAG_TOP': 4,
+    'LOCAL_RAG_VECTOR': 0,
+    # 本地复盘 / 本地翻唱 / 本地 TTS 的超时（秒）
+    'LOCAL_REFLECT_TIMEOUT': 120.0,
+    'LOCAL_COVER_TIMEOUT': 1800.0,
+    'LOCAL_TTS_TIMEOUT': 60.0,
 
     # ---------- 用量监测 ----------
     'API_USAGE_KEEP_DAYS': 60,
@@ -343,8 +353,14 @@ DEFAULTS = {
     'MOOD_PEAK_MIN_DELTA': 0.03,
     'MOOD_JUDGE_CTX': 8,
     'MOOD_JUDGE_FRESH_SEC': 600.0,
-    'MOOD_JUDGE_MIN_INTERVAL': 60.0,
-    'MOOD_JUDGE_MAX_PER_HOUR': 30,
+    'MOOD_JUDGE_MIN_INTERVAL': 20.0,
+    'MOOD_JUDGE_MAX_PER_HOUR': 60,
+    # ---------- 心情驱动接话（2026-12-01）：取代「冷却 + 概率 × 亲密度」 ----------
+    'MOOD_DRIVE_ENABLED': 1,
+    'MOOD_DRIVE_WINDOW_SEC': 60.0,
+    'MOOD_DRIVE_PERSON_TH': 6.0,
+    'MOOD_DRIVE_EVENT_TH': 5.5,
+    'MOOD_DRIVE_PERSON_TOP': 3,
     'MOOD_JUDGE_REFRESH': 300.0,
     'MOOD_JUDGE_SMOOTH': 0.35,
     # ---------- 接话前「读气氛」（services/atmosphere.py）----------
@@ -389,7 +405,7 @@ DEFAULTS = {
     'MOOD_HALF_LIFE_HOURS': 12.0,
     # ---- Δ 入口护栏（2026-11-22：这才是「防一边倒」的正确位置）----
     # 噪音丢弃：|Δ| 小于这个值 → 当成 0，不动数值/好感/刻痕/群心情
-    'MOOD_NOISE_DELTA': 0.03,
+    'MOOD_NOISE_DELTA': 0.01,
     # 2026-11-25 删除 MOOD_PASSIVE_MAX_DELTA：ADR-038 之后「没 THINK 不改心情」，
     # 被动通道整个没了，这个上限不再有意义。
     # 不是冲她来（别人之间 / 群气氛）且没被叫 → 最多 ±0.05
@@ -634,6 +650,12 @@ DOCS = {
     'BOND_EVENT_MIN_DELTA': '「印象最深的一件事」的门槛：记忆 |Δ| 达到多少才算（0.15）',
     'AFFINITY_TREND_WINDOW_SEC': '好感走势的统计窗口（秒）',
     'AGENT_RECALL_TIMEOUT': '算力机回忆接口超时（秒，默认 3；它在回复关键路径上）',
+    'LLM_QUOTA_DEFAULT': '每个群 / 每个人每天的默认 token 额度（0=不设默认）',
+    'LOCAL_RAG_TOP': '本地检索最多回几条事实',
+    'LOCAL_RAG_VECTOR': '本地检索是否叠加向量索引（1=开，需先建索引）',
+    'LOCAL_REFLECT_TIMEOUT': '本地复盘模型调用超时（秒）',
+    'LOCAL_COVER_TIMEOUT': '本地翻唱命令超时（秒）',
+    'LOCAL_TTS_TIMEOUT': '本地 TTS 合成超时（秒）',
     'AGENT_LIBRARY_TIMEOUT': '图书馆 RAG 单次检索上限（秒，默认 14；实测 5~14s）',
     'AGENT_RAG_TOOL_TIMEOUT': '直接调 rag_search 工具的超时（秒，默认 12；smart-query 卡住时用它兜底）',
     'ROLEPLAY_MAX_TOKENS': '主聊天单次输出 token 上限（默认 4000，含 thinking；推理模型别低于 4000）',
@@ -778,8 +800,13 @@ DOCS = {
     'MOOD_PEAK_MIN_DELTA': '进入「峰值事件」候选的最小 |Δ|（0.03，防小事顶掉大事）',
     'MOOD_JUDGE_CTX': '判读时带多少条上下文（8 = 5~8 条，和主模型上下文同源同条数）',
     'MOOD_JUDGE_FRESH_SEC': '判读结果有效期（秒），过期不当「现在」',
-    'MOOD_JUDGE_MIN_INTERVAL': '两次判读的最小间隔（秒），防刷屏时来回震荡',
+    'MOOD_JUDGE_MIN_INTERVAL': '两次判读的最小间隔（秒）：只作用于「她没写 THINK」的被动窗口；写了心理活动就每句都判（2026-12-01）',
     'MOOD_JUDGE_MAX_PER_HOUR': '每会话每小时最多判读几次（含补判窗口）；超了只判最后一窗',
+    'MOOD_DRIVE_ENABLED': '心情驱动接话总开关（1=开）：人驱动（引用某人）+ 事件驱动（不引用）',
+    'MOOD_DRIVE_WINDOW_SEC': '心情驱动的时间系数（秒）：只看最近这么久的波动（默认 60 = 1 分钟）',
+    'MOOD_DRIVE_PERSON_TH': '人驱动阈值：窗口内这个人导致的 |Δ| 累加 × 他的好感 > 这个值就引用接话（内部口径）',
+    'MOOD_DRIVE_EVENT_TH': '事件驱动阈值：窗口内不归属某个人的 |Δ| 累加 > 这个值就对事件接话（内部口径；5.5 是按 11-05~12-01 真实流水校准的，8.0 永远够不到）',
+    'MOOD_DRIVE_PERSON_TOP': '人驱动最多取几个候选（按分数排序，默认 3）',
     'MOOD_JUDGE_REFRESH': '她没主动写心情时，多久用群聊重新判一次（秒）。0 = 只在她说的时候判',
     'MOOD_JUDGE_SMOOTH': '⚠️ LEGACY（P2 删）：判读值平滑系数，旧公式用',
     'ATMO_ENABLED': '接话前是否读群气氛（1=开；只作提示，不改心情/好感）',
@@ -803,7 +830,7 @@ DOCS = {
     'MOOD_THINK_KEEP': '判读心理活动保留多少条',
     'MOOD_FOLLOW_MIN': '心情低于这个值就不再追着接话（只回明确叫她）',
     'MOOD_HALF_LIFE_HOURS': '⚠️ LEGACY（P2 删）：旧单一半衰期 12h；新口径按场景 30min/2h/6h',
-    'MOOD_NOISE_DELTA': 'Δ 噪音门槛：|Δ| 小于它视为 0（0.03，不动数值/好感/刻痕）',
+    'MOOD_NOISE_DELTA': 'Δ 噪音门槛：|Δ| 小于它视为 0（0.01）；她写了 THINK 时不做噪音丢弃（2026-12-01）',
     'MOOD_ENV_MAX_DELTA': '不是冲她来（别人之间/群气氛）时单次 Δ 上限（0.05）',
     'MEMORY_EMOTION_MIN_DELTA': '记忆刻痕门槛：|Δ| 达到多少才算（0.10 = 设计里的 💥 档）',
     'PROFILE_NOTE_MIN_DELTA': '档案事情门槛：|Δ| 达到多少才写进档案（0.15 ≈ 只有 impact±2 的大事）',
@@ -954,6 +981,12 @@ FILES = {
     'BOND_EVENT_MIN_DELTA': 'services/profiles.py',
     'AFFINITY_TREND_WINDOW_SEC': 'services/profiles.py',
     'AGENT_RECALL_TIMEOUT': 'services/agent_client.py',
+    'LLM_QUOTA_DEFAULT': 'services/budget_guard.py',
+    'LOCAL_RAG_TOP': 'services/local_rag.py',
+    'LOCAL_RAG_VECTOR': 'services/local_rag.py',
+    'LOCAL_REFLECT_TIMEOUT': 'services/local_reflect.py',
+    'LOCAL_COVER_TIMEOUT': 'services/local_cover.py',
+    'LOCAL_TTS_TIMEOUT': 'services/local_tts.py',
     'AGENT_LIBRARY_TIMEOUT': 'services/agent_client.py',
     'AGENT_RAG_TOOL_TIMEOUT': 'services/agent_client.py',
     'ROLEPLAY_MAX_TOKENS': 'services/providers.py',
@@ -1096,6 +1129,11 @@ FILES = {
     'MOOD_JUDGE_FRESH_SEC': 'services/mood.py',
     'MOOD_JUDGE_MIN_INTERVAL': 'services/mood_judge.py',
     'MOOD_JUDGE_MAX_PER_HOUR': 'services/mood_judge.py',
+    'MOOD_DRIVE_ENABLED': 'services/mood_drive.py',
+    'MOOD_DRIVE_WINDOW_SEC': 'services/mood_drive.py',
+    'MOOD_DRIVE_PERSON_TH': 'services/mood_drive.py',
+    'MOOD_DRIVE_EVENT_TH': 'services/mood_drive.py',
+    'MOOD_DRIVE_PERSON_TOP': 'services/mood_drive.py',
     'MOOD_JUDGE_REFRESH': 'services/mood_judge.py',
     'MOOD_JUDGE_SMOOTH': 'services/mood.py',
     'ATMO_ENABLED': 'services/atmosphere.py',
@@ -1278,6 +1316,18 @@ DEFAULTS.update({
     'MOOD_STEP_1': 0.1,
     'MOOD_STEP_2': 0.22,
     'MOOD_STEP_3': 0.40,
+    # 2026-12-02（用户拍板去掉卡尔曼）：事件位移改成**确定性**查表。
+    # 这三个值是按线上 7 天实测 dv 的中位数定的（±1≈0.025 / ±2≈0.12 / ±3≈0.22），
+    # 所以切换后「平均手感」不变，只是不再随机。
+    # 只在 MOOD_FILTER=fixed（默认）时生效；回滚用 MOOD_FILTER=kalman。
+    'MOOD_DV_1': 0.025,
+    'MOOD_DV_2': 0.12,
+    'MOOD_DV_3': 0.22,
+    # 2026-12-02 P0「弃权门」：观测不可靠时只记流水，不进好感/记忆刻痕。
+    #   confidence < 这个值 → 判读自己都没把握；
+    #   同一个词在窗口内出现**方向相反**的档位 → 这次也算不可靠。
+    'MOOD_RELIABLE_CONF': 0.5,
+    'MOOD_CONFLICT_HOURS': 24,
     'MOOD_IMPACT_MAX': 3,
     # 2026-11-27（外部审计）：prompt 写了「±3 一天最多一次」，但代码没有计数。
     # 现在按**会话**按自然日计数；超了把 ±3 降到 ±2（保留事件强度，只是不再顶格）。
@@ -1498,9 +1548,14 @@ DOCS.update({
     'MOOD_HALF_LIFE_GROUP_MIN': '群聊心情半衰期（分钟）',
     'MOOD_HALF_LIFE_PRIVATE_MIN': '私聊心情半衰期（分钟）',
     'MOOD_HALF_LIFE_GLOBAL_MIN': '全局心情半衰期（分钟）',
-    'MOOD_STEP_1': '观测步长 impact=±1（相对位移）',
+    'MOOD_STEP_1': '观测步长 impact=±1（相对位移；记忆刻痕/好感强度也读它）',
     'MOOD_STEP_2': '观测步长 impact=±2',
     'MOOD_STEP_3': '观测步长 impact=±3（猛击：一见钟情/被背叛）',
+    'MOOD_DV_1': '确定性位移 impact=±1（MOOD_FILTER=fixed 时的心情实际步长）',
+    'MOOD_DV_2': '确定性位移 impact=±2',
+    'MOOD_DV_3': '确定性位移 impact=±3',
+    'MOOD_RELIABLE_CONF': '弃权门：confidence 低于它 → 只记流水，不进好感/记忆刻痕',
+    'MOOD_CONFLICT_HOURS': '弃权门：同一个词多久内出现方向相反的档位算矛盾（小时）',
     'MOOD_IMPACT_MAX': '判读档位上限（3 = 七档 -3~+3）',
     'MOOD_IMPACT3_DAILY_MAX': '±3 档每会话每天最多几次（超了降到 OVER_TO；0=不限）',
     'MOOD_IMPACT3_OVER_TO': '±3 超限后降到的档位（2 = 保留「大事」，但不再顶格）',
@@ -1687,6 +1742,11 @@ FILES.update({
     'MOOD_STEP_1': 'services/mood.py',
     'MOOD_STEP_2': 'services/mood.py',
     'MOOD_STEP_3': 'services/mood.py',
+    'MOOD_DV_1': 'services/mood.py',
+    'MOOD_DV_2': 'services/mood.py',
+    'MOOD_DV_3': 'services/mood.py',
+    'MOOD_RELIABLE_CONF': 'services/mood_judge.py',
+    'MOOD_CONFLICT_HOURS': 'services/mood_judge.py',
     'MOOD_IMPACT_MAX': 'services/mood.py',
     'MOOD_IMPACT3_DAILY_MAX': 'services/mood.py',
     'MOOD_IMPACT3_OVER_TO': 'services/mood.py',

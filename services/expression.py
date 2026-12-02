@@ -201,6 +201,14 @@ async def mine(gid: str, rows, force: bool = False) -> int:
     gid = str(gid or "").strip()
     if not gid or not enabled() or not rows:
         return 0
+    # 2026-12-02：NODE_STYLE=0 → 不跑云端「风格蒸馏」，直接用本地样本
+    # （style_vault / 白月光）。想恢复云端归纳就把 NODE_STYLE 改回 1。
+    try:
+        from . import capabilities as _cap
+        if not _cap.use_node("style"):
+            return 0
+    except Exception:
+        pass
     now = time.time()
     if not force and now - float(_LAST_MINE.get(gid) or 0) < MIN_INTERVAL:
         return 0

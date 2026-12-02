@@ -29,10 +29,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
+import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 import zipfile
@@ -50,7 +53,29 @@ COOKIE = "whale_webui"
 # 可编辑的 .env 项（只放非敏感、部署时常改的）
 ENV_FIELDS = {
     "DEFAULT_PERSONA": ("默认人格名", "text"),
-    "NODE_COMPUTE": ("算力机开关（0=纯本地）", "bool"),
+    # ---- 部署模式 / 能力开关（2026-12-02）----
+    "NODE_COMPUTE": ("算力机总开关（0=纯本地）", "bool"),
+    "NODE_RAG": ("检索走哪边（1=node / 0=本地）", "bool"),
+    "NODE_LIBRARY": ("图书馆（1=node / 0=本地）", "bool"),
+    "NODE_STYLE": ("风格蒸馏（1=云端 / 0=本地样本）", "bool"),
+    "NODE_TOOL": ("工具总开关（0=工具也走本地）", "bool"),
+    "NODE_MEMORY": ("记忆（保留项，本地）", "bool"),
+    "NODE_ARCHIVE": ("档案（保留项，本地）", "bool"),
+    "NODE_DRAW": ("画图（1=node / 0=本地 ComfyUI）", "bool"),
+    "NODE_COVER": ("翻唱（1=node / 0=本地命令）", "bool"),
+    "NODE_TTS": ("语音（1=node / 0=edge-tts）", "bool"),
+    "NODE_VIDEO": ("视频理解（保留项）", "bool"),
+    "NODE_REFLECT": ("两天复盘（1=node / 0=本地模型）", "bool"),
+    "LLM_QUOTA_DEFAULT": ("群/人默认每日 token", "text"),
+    "LLM_DAILY_BUDGET": ("全局日预算（0=不刹车）", "text"),
+    "AGENT_BASE_URL": ("算力机 Agent 地址", "text"),
+    "LOCAL_LLM_URL": ("本地 Ollama 地址", "text"),
+    "LOCAL_LLM_MODEL": ("本地小模型", "text"),
+    "LOCAL_RAG_VECTOR": ("本地向量检索（1=开）", "bool"),
+    "LOCAL_EMBED_MODEL": ("本地 embedding 模型", "text"),
+    "LOCAL_COMFY_URL": ("本地 ComfyUI 地址", "text"),
+    "LOCAL_COVER_CMD": ("本地翻唱命令", "text"),
+    "LOCAL_TTS_VOICE": ("本地 TTS 音色", "text"),
     "POWER_MODE": ("成本档位（full/eco）", "enum:full,eco"),
     "GROUP_WATCH_MODE": ("群聊观察（full=全看/lite=只看硬信号）", "enum:full,lite"),
     "PROACTIVE_DRY_RUN": ("主动消息演练（true=只打日志）", "enum:true,false"),
@@ -93,6 +118,15 @@ MAX_PERSONA_CHARS = 30000
 MAX_UPLOAD = 512 * 1024 * 1024
 TOKEN = ""
 TOKEN_HEX = ""
+UI_PATH = Path(__file__).resolve().parent / "ui.html"
+
+
+def _page() -> str:
+    """每次读盘，改 ui.html 刷新即生效（不用重启 WebUI）。"""
+    try:
+        return UI_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return "<h1>WebUI 缺少 ui.html</h1><p>请确认 webui/ui.html 与 server.py 在同一目录。</p>"
 
 
 def _now() -> str:
@@ -199,6 +233,296 @@ def _personas() -> list:
     return out
 
 
+# ============================================================
+# 数据只读视图（记忆 / 档案 / 用量 / 表情 / 能力）
+# ============================================================
+CAPS = [
+    ("rag", "检索", "NODE_RAG"), ("library", "图书馆", "NODE_LIBRARY"),
+    ("style", "风格", "NODE_STYLE"), ("tool", "工具", "NODE_TOOL"),
+    ("memory", "记忆", "NODE_MEMORY"), ("archive", "档案", "NODE_ARCHIVE"),
+    ("draw", "画图", "NODE_DRAW"), ("cover", "翻唱", "NODE_COVER"),
+    ("tts", "语音", "NODE_TTS"), ("video", "视频", "NODE_VIDEO"),
+    ("reflect", "复盘", "NODE_REFLECT"),
+]
+
+
+def _truthy(v: str) -> bool:
+    return str(v or "").strip().lower() in ("1", "true", "yes", "on", "node")
+
+
+def _capabilities() -> list:
+    env = _read_env()
+    master = env.get("NODE_COMPUTE", "1")
+    master_on = _truthy(master)
+    has_edge = importlib.util.find_spec("edge_tts") is not None
+    local_ok = {
+        "draw": bool(env.get("LOCAL_COMFY_URL")),
+        "cover": bool(env.get("LOCAL_COVER_CMD")),
+        "tts": has_edge or bool(env.get("LOCAL_TTS_CMD")),
+        "reflect": bool(env.get("ROLEPLAY_API_KEY") or env.get("DEEPSEEK_API_KEY")
+                        or env.get("XAI_API_KEY") or env.get("PROVIDER_MYPROXY_API_KEY")),
+    }
+    out = []
+    for cap, name, key in CAPS:
+        raw = str(env.get(key, "") or "").strip()
+        node = master_on and (_truthy(raw) if raw else True)
+        if cap in ("draw", "cover", "tts", "video"):
+            tool_raw = str(env.get("NODE_TOOL", "") or "").strip()
+            if master_on and tool_raw and not _truthy(tool_raw):
+                node = False
+        ok = local_ok.get(cap, True)
+        out.append({"cap": cap, "name": name, "env": key, "node": node,
+                    "backend": "node" if node else "local",
+                    "local_ready": ok,
+                    "why": "" if ok else "本地后端未配置"})
+    return out
+
+
+def _quota() -> dict:
+    env = _read_env()
+    try:
+        default = int(float(env.get("LLM_QUOTA_DEFAULT", "1000000") or 0))
+    except Exception:
+        default = 1000000
+    q = {"default": default, "global_limit": 0, "groups": {}, "users": {},
+         "used_today": 0, "top": []}
+    try:
+        q["global_limit"] = int(float(env.get("LLM_DAILY_BUDGET", "0") or 0))
+    except Exception:
+        pass
+    try:
+        p = DATA_DIR / "budget_quota.json"
+        if p.exists():
+            d = json.loads(p.read_text(encoding="utf-8") or "{}")
+            q["groups"] = dict(d.get("groups") or {})
+            q["users"] = dict(d.get("users") or {})
+    except Exception:
+        pass
+    try:
+        rows = _sqlite_rows(
+            DATA_DIR / "llm_usage.db",
+            "SELECT session, sum(prompt+completion) t FROM usage "
+            "WHERE day=? GROUP BY session ORDER BY t DESC LIMIT 8",
+            (time.strftime("%Y-%m-%d"),))
+        q["top"] = [{"session": str(r["session"] or ""), "tokens": int(r["t"] or 0)}
+                    for r in rows]
+        tot = _sqlite_rows(
+            DATA_DIR / "llm_usage.db",
+            "SELECT sum(prompt+completion) t FROM usage WHERE day=?",
+            (time.strftime("%Y-%m-%d"),))
+        q["used_today"] = int((tot[0]["t"] if tot else 0) or 0)
+    except Exception:
+        pass
+    return q
+
+
+def _sqlite_rows(path: Path, sql: str, args=()) -> list:
+    if not path.exists():
+        return []
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+        c.row_factory = sqlite3.Row
+        rows = c.execute(sql, args).fetchall()
+        c.close()
+        return rows
+    except Exception:
+        return []
+
+
+def _memory_stats() -> dict:
+    idx = DATA_DIR / "memory" / "index.json"
+    if idx.exists():
+        try:
+            d = json.loads(idx.read_text(encoding="utf-8") or "{}")
+            items = [x for x in (d.get("items") or [])
+                     if x.get("status", "active") == "active"]
+            kinds = {}
+            for x in items:
+                kinds[x.get("kind", "?")] = kinds.get(x.get("kind", "?"), 0) + 1
+            last = max([float(x.get("created_at") or 0) for x in items] or [0])
+            return {"backend": "json", "count": len(items), "kinds": kinds,
+                    "last": time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else ""}
+        except Exception:
+            pass
+    rows = _sqlite_rows(DATA_DIR / "memory.db",
+                        "SELECT kind, count(*) n, max(ts) last FROM memories "
+                        "WHERE status='active' GROUP BY kind")
+    kinds = {str(r["kind"] or "?"): int(r["n"] or 0) for r in rows}
+    last = max([float(r["last"] or 0) for r in rows] or [0])
+    return {"backend": "sqlite", "count": sum(kinds.values()), "kinds": kinds,
+            "last": time.strftime("%Y-%m-%d %H:%M", time.localtime(last)) if last else ""}
+
+
+def _memory_items(q: str = "", limit: int = 50, offset: int = 0) -> dict:
+    q = str(q or "").strip()
+    limit = max(1, min(200, int(limit or 50)))
+    offset = max(0, int(offset or 0))
+    idx = DATA_DIR / "memory" / "index.json"
+    items = []
+    if idx.exists():
+        try:
+            d = json.loads(idx.read_text(encoding="utf-8") or "{}")
+            for x in (d.get("items") or []):
+                if x.get("status", "active") != "active":
+                    continue
+                text = " ".join(str(x.get(k) or "") for k in ("title", "summary", "tags"))
+                if q and q.lower() not in text.lower():
+                    continue
+                items.append({
+                    "id": str(x.get("id") or ""),
+                    "title": str(x.get("title") or ""),
+                    "summary": str(x.get("summary") or ""),
+                    "kind": str(x.get("kind") or ""),
+                    "about_qq": str(x.get("about_qq") or ""),
+                    "importance": x.get("importance"),
+                    "emotion_hit": bool(x.get("emotion_hit")),
+                    "at": time.strftime("%m-%d %H:%M",
+                                        time.localtime(float(x.get("created_at") or 0))),
+                })
+        except Exception:
+            items = []
+        items.sort(key=lambda x: x["at"], reverse=True)
+        return {"backend": "json", "total": len(items),
+                "items": items[offset:offset + limit]}
+    sql = ("SELECT id,title,detail,kind,about_qq,importance,emotion_hit,ts "
+           "FROM memories WHERE status='active'")
+    args = []
+    if q:
+        sql += " AND (title LIKE ? OR detail LIKE ?)"
+        args += [f"%{q}%", f"%{q}%"]
+    sql += " ORDER BY ts DESC LIMIT ? OFFSET ?"
+    args += [limit, offset]
+    rows = _sqlite_rows(DATA_DIR / "memory.db", sql, tuple(args))
+    total = _sqlite_rows(DATA_DIR / "memory.db",
+                         "SELECT count(*) n FROM memories WHERE status='active'")
+    return {"backend": "sqlite",
+            "total": int(total[0]["n"] or 0) if total else len(rows),
+            "items": [{
+                "id": str(r["id"] or ""), "title": str(r["title"] or ""),
+                "summary": str(r["detail"] or "")[:160],
+                "kind": str(r["kind"] or ""), "about_qq": str(r["about_qq"] or ""),
+                "importance": r["importance"], "emotion_hit": bool(r["emotion_hit"]),
+                "at": time.strftime("%m-%d %H:%M", time.localtime(float(r["ts"] or 0))),
+            } for r in rows]}
+
+
+def _archive_items(q: str = "", limit: int = 50) -> dict:
+    q = str(q or "").strip()
+    limit = max(1, min(200, int(limit or 50)))
+    sql = "SELECT ts,gid,qq,who,kind,text FROM archive"
+    args = []
+    if q:
+        sql += " WHERE text LIKE ? OR who LIKE ?"
+        args += [f"%{q}%", f"%{q}%"]
+    sql += " ORDER BY ts DESC LIMIT ?"
+    args.append(limit)
+    rows = _sqlite_rows(DATA_DIR / "archive.db", sql, tuple(args))
+    return {"total": len(rows), "items": [{
+        "at": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(r["ts"] or 0))),
+        "gid": str(r["gid"] or ""), "qq": str(r["qq"] or ""),
+        "who": str(r["who"] or ""), "kind": str(r["kind"] or ""),
+        "text": str(r["text"] or "")[:300],
+    } for r in rows]}
+
+
+def _usage(days: int = 1) -> dict:
+    days = max(1, min(30, int(days or 1)))
+    since = time.time() - days * 86400
+    rows = _sqlite_rows(
+        DATA_DIR / "llm_usage.db",
+        "SELECT purpose, sum(prompt) p, sum(completion) c, count(*) n, "
+        "avg(latency_ms) ms FROM usage WHERE ts>=? GROUP BY purpose ORDER BY (p+c) DESC",
+        (since,))
+    by_purpose = [{"purpose": str(r["purpose"] or ""),
+                   "prompt": int(r["p"] or 0), "completion": int(r["c"] or 0),
+                   "calls": int(r["n"] or 0), "ms": round(float(r["ms"] or 0))}
+                  for r in rows]
+    sess = _sqlite_rows(
+        DATA_DIR / "llm_usage.db",
+        "SELECT session, sum(prompt+completion) t FROM usage WHERE ts>=? "
+        "GROUP BY session ORDER BY t DESC LIMIT 10", (since,))
+    by_session = [{"session": str(r["session"] or ""), "tokens": int(r["t"] or 0)}
+                  for r in sess]
+    total = sum(x["prompt"] + x["completion"] for x in by_purpose)
+    return {"days": days, "total": total, "by_purpose": by_purpose,
+            "by_session": by_session}
+
+
+def _stickers() -> dict:
+    idx = DATA_DIR / "stickers" / "index.json"
+    tags: dict = {}
+    try:
+        d = json.loads(idx.read_text(encoding="utf-8") or "{}")
+        for sid, info in d.items():
+            if not isinstance(info, dict):
+                continue
+            tag = str(info.get("tag") or "未分类")
+            path = str(info.get("path") or "")
+            item = tags.setdefault(tag, {"tag": tag, "count": 0, "samples": []})
+            item["count"] += 1
+            if path and len(item["samples"]) < 12:
+                try:
+                    rel = str(Path(path).resolve().relative_to(ROOT.resolve()))
+                except Exception:
+                    rel = path
+                if (ROOT / rel).is_file():
+                    item["samples"].append(rel)
+    except Exception:
+        pass
+    out = sorted(tags.values(), key=lambda x: -x["count"])
+    return {"total": sum(x["count"] for x in out), "tags": out}
+
+
+def _plugins() -> list:
+    out = []
+    base = ROOT / "plugins" / "third"
+    if not base.is_dir():
+        return out
+    for p in sorted(base.iterdir()):
+        if not p.is_dir() or p.name.startswith((".", "_")):
+            continue
+        meta = {}
+        t = p / "plugin.toml"
+        if t.exists():
+            try:
+                txt = t.read_text(encoding="utf-8", errors="ignore")
+                for line in txt.splitlines():
+                    if "=" in line and not line.strip().startswith("#"):
+                        k, v = line.split("=", 1)
+                        if k.strip() in ("name", "desc", "description", "version"):
+                            meta[k.strip()] = v.strip().strip('"').strip("'")
+            except Exception:
+                pass
+        out.append({
+            "name": p.name,
+            "has_toml": t.exists(),
+            "title": meta.get("name") or p.name,
+            "desc": meta.get("desc") or meta.get("description") or "",
+            "version": meta.get("version") or "",
+        })
+    return out
+
+
+def _media_path(rel: str) -> Path | None:
+    """只允许 data/ 下指定目录的图片，防目录穿越。"""
+    roots = [DATA_DIR / x for x in
+             ("stickers", "profile_cards", "avatars", "uploads", "memes", "images")]
+    try:
+        p = (ROOT / str(rel or "")).resolve()
+    except Exception:
+        return None
+    if not p.is_file() or p.suffix.lower() not in (
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+        return None
+    for r in roots:
+        try:
+            p.relative_to(r.resolve())
+            return p
+        except Exception:
+            continue
+    return None
+
+
 def _state() -> dict:
     env = _read_env()
     env_rows = []
@@ -209,6 +533,7 @@ def _state() -> dict:
         p = DATA_DIR / name
         if p.exists():
             data_rows.append({"name": name, "mb": round(_dir_size(p) / 1048576, 1)})
+    _st = _stickers()
     return {
         "root": str(ROOT),
         "personas": _personas(),
@@ -218,6 +543,12 @@ def _state() -> dict:
         "disk": _disk_free(),
         "asset_targets": sorted(ASSET_TARGETS),
         "max_persona_chars": MAX_PERSONA_CHARS,
+        "capabilities": _capabilities(),
+        "quota": _quota(),
+        "memory": _memory_stats(),
+        "stickers": {"total": _st["total"], "tags": len(_st["tags"])},
+        "usage": _usage(1),
+        "plugins": _plugins(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -253,209 +584,7 @@ def _safe_extract(zip_path: Path, target: Path) -> int:
     return n
 
 
-PAGE = r"""<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>小鲸鱼控制台</title>
-<style>
-:root{--bg:#0f1115;--card:#171a21;--line:#2a2f3a;--txt:#e6e8ee;--dim:#9aa3b2;--acc:#5b8cff;--warn:#e0a33a;--bad:#e05a5a}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.6 system-ui,"Segoe UI","Microsoft YaHei",sans-serif}
-header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:12px}
-h1{font-size:18px;margin:0}small{color:var(--dim)}
-main{max-width:1080px;margin:0 auto;padding:20px}
-nav{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
-nav button{background:var(--card);color:var(--dim);border:1px solid var(--line);padding:7px 14px;border-radius:8px;cursor:pointer}
-nav button.on{color:var(--txt);border-color:var(--acc)}
-section{display:none}section.on{display:block}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:14px}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-.row>*{flex:0 0 auto}.grow{flex:1 1 220px}
-label{color:var(--dim);font-size:12px;display:block;margin-bottom:4px}
-input,select,textarea{background:#0b0d11;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;width:100%}
-textarea{min-height:260px;font-family:ui-monospace,Consolas,monospace;font-size:13px}
-button.act{background:var(--acc);color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}
-button.ghost{background:transparent;color:var(--dim);border:1px solid var(--line)}
-table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}
-th{color:var(--dim);font-weight:500}.pill{display:inline-block;padding:2px 8px;border-radius:99px;background:#222838;color:var(--dim);font-size:12px}
-.ok{color:#5fbf7a}.warn{color:var(--warn)}.bad{color:var(--bad)}
-#login{position:fixed;inset:0;background:var(--bg);display:flex;align-items:center;justify-content:center;z-index:9}
-#login .card{width:340px}.msg{margin-top:8px;font-size:12px;color:var(--dim)}
-</style></head><body>
-<div id="login"><div class="card"><h1>小鲸鱼控制台</h1>
-<p><small>输入 WEBUI_TOKEN（启动服务时设置的那个）</small></p>
-<input id="tok" type="password" placeholder="token">
-<div class="row" style="margin-top:10px"><button class="act" onclick="login()">进入</button></div>
-<div class="msg" id="loginmsg"></div></div></div>
-<header><h1>小鲸鱼控制台</h1><small id="sub"></small>
-<div style="margin-left:auto"><button class="ghost" onclick="logout()">退出</button></div></header>
-<main>
-<nav>
-<button data-tab="status" class="on">状态</button>
-<button data-tab="persona">人格卡</button>
-<button data-tab="models">模型分配</button>
-<button data-tab="switches">运行开关</button>
-<button data-tab="assets">资源包</button>
-</nav>
-
-<section id="status" class="on">
-<div class="card"><div class="row"><div class="grow"><label>项目目录</label><div id="root"></div></div>
-<div class="grow"><label>磁盘</label><div id="disk"></div></div><div class="grow"><label>当前时间</label><div id="now"></div></div></div></div>
-<div class="card"><h3 style="margin-top:0">data 目录</h3><table id="datatable"></table></div>
-<div class="card"><h3 style="margin-top:0">自检清单</h3><div id="checks"></div></div>
-</section>
-
-<section id="persona">
-<div class="card"><div class="row">
-<div class="grow"><label>人格卡（services/Personality/*.txt）</label><select id="plist"></select></div>
-<div><label>&nbsp;</label><button class="act" onclick="loadPersona()">载入</button></div>
-<div><label>&nbsp;</label><button class="ghost" onclick="newPersona()">新建</button></div>
-<div><label>&nbsp;</label><button class="ghost" onclick="trashPersona()">停用</button></div>
-</div>
-<p><small>规则、口癖、工具、引用协议已经在系统提示里，人格卡只写「她是谁」：自我认知、外貌、问答样例。建议 800–4000 字，上限 30000。</small></p>
-<input id="pname" placeholder="人格名（文件名，不要带 .txt）">
-<textarea id="ptext" spellcheck="false"></textarea>
-<div class="row" style="margin-top:10px"><span id="pcount" class="pill">0 字</span>
-<button class="act" onclick="savePersona()">保存</button><span class="msg" id="pmsg"></span></div></div>
-</section>
-
-<section id="models">
-<div class="card"><h3 style="margin-top:0">每个角色单独选模型</h3>
-<p><small>主对话要稳、能调工具、能守 &lt;reply:&gt; 协议；判读/审核这类短 JSON 任务用便宜快的模型即可。
-识别模型必须真的能收图。改完要重建容器：<code>docker compose up -d --force-recreate bot</code>。</small></p>
-<div id="modelrows"></div>
-<div class="row" style="margin-top:12px"><button class="act" onclick="saveModels()">保存模型分配</button><span class="msg" id="mmsg"></span></div></div>
-</section>
-
-<section id="switches">
-<div class="card"><h3 style="margin-top:0">运行开关</h3><div id="switchrows"></div>
-<div class="row" style="margin-top:12px"><button class="act" onclick="saveSwitches()">保存开关</button><span class="msg" id="smsg"></span></div>
-<p><small>普通用户：<code>CODE_AGENT=off</code>。只想聊天不想花钱的判定：<code>POWER_MODE=eco</code>。
-不想进群接话：<code>GROUP_WATCH_MODE=lite</code>。没有 GPU 算力机：<code>NODE_COMPUTE=0</code>。</small></p></div>
-</section>
-
-<section id="assets">
-<div class="card"><h3 style="margin-top:0">上传三方资源包（zip）</h3>
-<p><small>解包到 <code>data/&lt;目标&gt;</code>，不会碰代码。常用：petpet（摸头模板）、ocr（OCR 模型）、stickers（表情包）。</small></p>
-<div class="row"><div class="grow"><label>解到</label><select id="atarget"></select></div>
-<div class="grow"><label>zip 文件</label><input id="afile" type="file" accept=".zip"></div>
-<div><label>&nbsp;</label><button class="act" onclick="uploadZip()">上传并解包</button></div></div>
-<div class="msg" id="amsg"></div></div>
-<div class="card"><h3 style="margin-top:0">命令行等价物（资源包带 sha256 时推荐）</h3>
-<pre style="white-space:pre-wrap;color:#9aa3b2">python scripts/fetch_assets.py --zip-dir ./assets --write</pre></div>
-</section>
-</main>
-<script>
-let S=null, personaCache={};
-const $=id=>document.getElementById(id);
-function h(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-async function api(path,opt={}){
-  opt.headers=Object.assign({'X-WebUI':'1'},opt.headers||{});
-  const r=await fetch(path,Object.assign({credentials:'same-origin'},opt));
-  if(r.status===401){$('login').style.display='flex';throw new Error('unauthorized')}
-  const j=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(j.error||('HTTP '+r.status));
-  return j;
-}
-async function login(){
-  try{await api('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({token:$('tok').value})});
-    $('login').style.display='none';await refresh();
-  }catch(e){$('loginmsg').textContent='登录失败：'+e.message}
-}
-async function logout(){await fetch('/api/logout',{method:'POST',headers:{'X-WebUI':'1'}});location.reload()}
-document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
-  document.querySelectorAll('section').forEach(s=>s.classList.toggle('on',s.id===b.dataset.tab));
-});
-async function refresh(){
-  S=await api('/api/state');
-  $('sub').textContent=S.root; $('root').textContent=S.root; $('disk').textContent=S.disk;
-  $('now').textContent=S.time;
-  $('datatable').innerHTML='<tr><th>目录</th><th>大小</th></tr>'+S.data.map(d=>
-    `<tr><td>${h(d.name)}</td><td>${d.mb} MB</td></tr>`).join('');
-  const checks=[
-    ['人格目录存在',S.personas.length>0,S.personas.length? '':'services/Personality 是空的'],
-    ['默认人格已设置',!!(S.env.find(e=>e.key==='DEFAULT_PERSONA')||{}).value,'env_readable' in S && !S.env_readable?'读不到 .env：用 sudo 启动 WebUI':''],
-    ['默认人格在列表里',S.personas.some(p=>p.is_default),'名字要和文件名一致'],
-    ['data 目录可写',true,'']
-  ];
-  $('checks').innerHTML=checks.map(([n,ok,why])=>`<div class="${ok?'ok':'warn'}">${ok?'✔':'!'} ${h(n)} ${why?'<small>'+h(why)+'</small>':''}</div>`).join('');
-  const pl=$('plist'); pl.innerHTML=S.personas.map(p=>`<option value="${h(p.name)}">${h(p.name)}（${p.chars} 字${p.is_default?' · 默认':''}）</option>`).join('');
-  const at=$('atarget'); at.innerHTML=S.asset_targets.map(t=>`<option>${h(t)}</option>`).join('');
-  renderModels(); renderSwitches();
-}
-function renderModels(){
-  const roles=['ROLEPLAY','JUDGE','AUDIT','VISION','EXPRESSION','CONV_STATE','PROFILE','REFEREE'];
-  const get=k=>(S.env.find(e=>e.key===k)||{}).value||'';
-  $('modelrows').innerHTML='<table><tr><th>角色</th><th>provider</th><th>model</th></tr>'+roles.map(r=>
-    `<tr><td>${r}<br><small>${h((S.env.find(e=>e.key===r+'_MODEL')||{}).label||'')}</small></td>
-     <td><input data-k="${r}_PROVIDER" value="${h(get(r+'_PROVIDER'))}" placeholder="deepseek/glm/qwen/xai…"></td>
-     <td><input data-k="${r}_MODEL" value="${h(get(r+'_MODEL'))}" placeholder="模型名"></td></tr>`).join('')+'</table>';
-}
-function renderSwitches(){
-  const keys=['DEFAULT_PERSONA','NODE_COMPUTE','POWER_MODE','GROUP_WATCH_MODE','PROACTIVE_DRY_RUN','REASONING_EFFORT','CODE_AGENT'];
-  $('switchrows').innerHTML='<table>'+keys.map(k=>{
-    const f=S.env.find(e=>e.key===k)||{label:k,kind:'text',value:''};
-    let input;
-    if(f.kind.startsWith('enum:')){
-      const opts=f.kind.slice(5).split(',');
-      input=`<select data-k="${k}">`+(f.value===''?'<option value=""></option>':'')+
-        opts.map(o=>`<option ${o===f.value?'selected':''}>${o}</option>`).join('')+'</select>';
-    }else if(f.kind==='bool'){
-      input=`<select data-k="${k}"><option value="1" ${f.value==='1'?'selected':''}>1（开）</option><option value="0" ${f.value==='0'?'selected':''}>0（关）</option></select>`;
-    }else{
-      input=`<input data-k="${k}" value="${h(f.value)}">`;
-    }
-    return `<tr><td>${h(f.label)}<br><small>${k}</small></td><td>${input}</td></tr>`;
-  }).join('')+'</table>';
-}
-async function loadPersona(){
-  const name=$('plist').value; $('pname').value=name;
-  const r=await api('/api/persona?name='+encodeURIComponent(name));
-  $('ptext').value=r.text; $('pcount').textContent=r.chars+' 字';
-}
-function newPersona(){$('pname').value='';$('ptext').value='';$('pcount').textContent='0 字';}
-document.addEventListener('input',e=>{if(e.target.id==='ptext')$('pcount').textContent=$('ptext').value.length+' 字'});
-async function savePersona(){
-  const name=$('pname').value.trim(), text=$('ptext').value;
-  try{const r=await api('/api/persona',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({name,text})});
-    $('pmsg').textContent='已保存（'+r.chars+' 字）。新文件最迟 10 分钟生效，或重启容器。';
-    await refresh();
-  }catch(e){$('pmsg').textContent='保存失败：'+e.message}
-}
-async function trashPersona(){
-  const name=$('plist').value; if(!name)return;
-  if(!confirm('把「'+name+'」移到 data/webui_trash（不真删）？'))return;
-  try{await api('/api/persona?name='+encodeURIComponent(name),{method:'DELETE'});
-    $('pmsg').textContent='已停用（可在 data/webui_trash 找回）'; await refresh();
-  }catch(e){$('pmsg').textContent='失败：'+e.message}
-}
-async function saveModels(){
-  const updates={}; document.querySelectorAll('#modelrows input').forEach(i=>{updates[i.dataset.k]=i.value.trim()});
-  try{await api('/api/env',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(updates)});
-    $('mmsg').textContent='已写入 .env。重建容器后生效：docker compose up -d --force-recreate bot';
-    await refresh();
-  }catch(e){$('mmsg').textContent='失败：'+e.message}
-}
-async function saveSwitches(){
-  const updates={}; document.querySelectorAll('#switchrows select,#switchrows input').forEach(i=>{updates[i.dataset.k]=i.value});
-  try{await api('/api/env',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(updates)});
-    $('smsg').textContent='已写入 .env。重建容器后生效。'; await refresh();
-  }catch(e){$('smsg').textContent='失败：'+e.message}
-}
-async function uploadZip(){
-  const f=$('afile').files[0]; if(!f){$('amsg').textContent='先选一个 zip';return}
-  if(!confirm('解包到 data/'+$('atarget').value+' ？同名文件会被覆盖。'))return;
-  $('amsg').textContent='上传中…';
-  try{const r=await api('/api/upload?target='+encodeURIComponent($('atarget').value),
-    {method:'POST',headers:{'Content-Type':'application/zip'},body:f});
-    $('amsg').textContent='完成：解包 '+r.files+' 个文件。'; await refresh();
-  }catch(e){$('amsg').textContent='失败：'+e.message}
-}
-(async()=>{try{await refresh()}catch(e){$('login').style.display='flex'}})();
-</script></body></html>
-"""
+# 旧的内嵌页面已拆到 webui/ui.html（2026-12-02）
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -505,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path in ("/", "/index.html"):
-            body = PAGE.encode("utf-8")
+            body = _page().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -515,8 +644,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self._authed():
             return self._json({"error": "未登录"}, 401)
+        if u.path == "/media":
+            rel = (parse_qs(u.query).get("path") or [""])[0]
+            p = _media_path(rel)
+            if not p:
+                return self._json({"error": "not found"}, 404)
+            try:
+                body = p.read_bytes()
+            except OSError:
+                return self._json({"error": "read failed"}, 500)
+            ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if u.path == "/api/state":
             return self._json(_state())
+        if u.path == "/api/memory":
+            qs = parse_qs(u.query)
+            return self._json(_memory_items(
+                (qs.get("q") or [""])[0],
+                int((qs.get("limit") or ["50"])[0] or 50),
+                int((qs.get("offset") or ["0"])[0] or 0)))
+        if u.path == "/api/archive":
+            qs = parse_qs(u.query)
+            return self._json(_archive_items(
+                (qs.get("q") or [""])[0],
+                int((qs.get("limit") or ["50"])[0] or 50)))
+        if u.path == "/api/usage":
+            qs = parse_qs(u.query)
+            return self._json(_usage(int((qs.get("days") or ["1"])[0] or 1)))
+        if u.path == "/api/stickers":
+            return self._json(_stickers())
+        if u.path == "/api/plugins":
+            return self._json({"plugins": _plugins()})
         if u.path == "/api/persona":
             name = (parse_qs(u.query).get("name") or [""])[0]
             if not NAME_RE.match(name):

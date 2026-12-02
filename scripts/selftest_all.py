@@ -616,8 +616,10 @@ async def t_mood():
           "THINK_PROTOCOL 要求每轮都写")
     check(S, '("06b 心里话", THINK_PROTOCOL.strip())' in _llm_src,
           "系统提示里有「06b 心里话」这一节")
-    check(S, "写了 [[MOOD]] 也不能省掉 THINK" in _llm_src,
+    check(S, "每轮必写" in _llm_src,
           "post-history 最后再压一遍「THINK 每条必写」（真机命中率 2/7 的修法）")
+    # 2026-12-01 用户：06c 心情删除（心情名词由判读模型从 THINK 里取）
+    check(S, '"06c 心情"' not in _llm_src, "固定区不再出现 06c 心情")
     # 命中统计（能量化「是不是每句都带了」）
     from services import mood_judge as _mjt
     _mjt.note_think_stat(True)
@@ -1322,13 +1324,13 @@ async def t_vision():
                     "第4格：猫跑掉；第5格：空的；第6格：猫回来了\n"
                     "文字：无\n角色：不确定")
 
-        _oT, _oG = VV.TRACE_MOE, VV.GLM_VISION
+        _oT, _oG = VV.TRACE_MOE, VV._SECOND_MODE
         VV.TRACE_MOE = False
-        VV.GLM_VISION = False
+        VV._SECOND_MODE = "off"
         try:
             _rec2 = await VV.recognize(_gif2, _vl_stub, is_gif=True)
         finally:
-            VV.TRACE_MOE, VV.GLM_VISION = _oT, _oG
+            VV.TRACE_MOE, VV._SECOND_MODE = _oT, _oG
         _rp2 = str(_rec2.get("report") or "")
         check(S, "动图内容：" in _rp2, "动图报告给的是「动图内容：一句话」")
         check(S, "第1格" not in _rp2 and "qwen识图：" not in _rp2,
@@ -1538,7 +1540,10 @@ async def t_vision():
     check(S, line.startswith("qwen识图：") and "偶像大师·星井美希" in line, f"报告行格式 {line[:40]}")
     check(S, "没有结果" in VV._fmt_one("GLM识图", {}), "缺失来源标注「没有结果」")
 
-    check(S, VV.GLM_VISION is True, "GLM 视觉默认开启（作为第二证据源，不是否决器）")
+    # 2026-12-02：GLM_VISION 已在 11-27 改成「可配 provider」的第二视觉源
+    # （GLM 欠费后一直 429，写死 GLM 每张图白等一次）。旧断言跟着代码一起更新。
+    check(S, hasattr(VV, "_second_target") and hasattr(VV, "_SECOND_MODE"),
+          "第二视觉源可配 provider（不再写死 GLM）")
     check(S, not hasattr(VV, "GLM_SECOND_VOTE"), "旧的「两票制否决」已移除")
 
     # 纯色图不该进 trace.moe
@@ -1585,12 +1590,12 @@ async def t_vision():
 
     # ---- trace.moe 角色名不确定时，她可以不提名字、正常回复（2026-11-19）----
     _old = (VV.get_cached, VV.put_cache, VV.trace_moe, VV.TRACE_MOE,
-            VV.GLM_VISION, VV.TARGETED_ASK)
+            VV._SECOND_MODE, VV.TARGETED_ASK)
     try:
         VV.get_cached = lambda fp: None
         VV.put_cache = lambda fp, rec: None
         VV.TRACE_MOE = True
-        VV.GLM_VISION = False
+        VV._SECOND_MODE = "off"
         VV.TARGETED_ASK = False
 
         async def _vl(prompt, n):
@@ -1620,7 +1625,7 @@ async def t_vision():
         check(S, "不用硬猜" not in _r2.get("report", ""), "高置信不啰嗦这句")
     finally:
         (VV.get_cached, VV.put_cache, VV.trace_moe, VV.TRACE_MOE,
-         VV.GLM_VISION, VV.TARGETED_ASK) = _old
+         VV._SECOND_MODE, VV.TARGETED_ASK) = _old
 
 
 # ============================================================
@@ -2574,7 +2579,7 @@ async def t_menu():
         "识图": ["model_not_found", "1024", "冷却"],
         "频率": ["兴趣词", "每小时最多 6 次", "汉字"],
         "表情": ["<sticker:", "上限", "DeepSeek"],
-        "记忆": ["[[MEMO", "复盘", "[[MOOD"],
+        "记忆": ["[[MEMO", "复盘", "[[THINK"],
         "部署": ["md5sum", "selftest_all", "restart"],
     }
     for key, words in must.items():
@@ -3324,6 +3329,15 @@ async def t_timing():
               "描述里标「仅猜测」")
         check(S, V.compose("画面", "", "五条悟", nsfw="NSFW").startswith("[NSFW]"),
               "NSFW 图描述前加标记")
+        # 2026-12-02：qwen3-vl-plus 对 GIF 丢前缀 → 第一行是裸「正常」，
+        # 兜底不能把它当画面（真机 48% 动图描述变成了「正常」）
+        _p2 = V.parse_structured("正常\n表情包\n蓝发少女托腮，头顶问号\n无\n不确定")
+        check(S, _p2["scene"].startswith("蓝发少女托腮"),
+              f"裸标记词不当画面（{_p2['scene']}）")
+        check(S, _p2["kind"] == "表情包", f"裸「表情包」救回类型（{_p2['kind']}）")
+        check(S, V.compose("正常", "", "") == "", "只有标记词 → 不生成描述")
+        check(S, V.is_marker_only("NSFW。") and not V.is_marker_only("少女在喝茶"),
+              "标记词判定")
     except Exception as e:
         skip(S, f"vision_verify 离线导入失败（{type(e).__name__}）")
 
@@ -4358,7 +4372,10 @@ async def t_static():
     check(S, "persona_for" in llm, "llm 用 persona_for 取代硬编码角色卡")
     check(S, "XIAOJINGYU_PROMPT" not in llm, "llm 里没有 XIAOJINGYU_PROMPT")
     check(S, "memory_v2" in llm and "get_memory" not in llm, "llm 用 memory_v2，不再调 get_memory")
-    check(S, "host.docker.internal" in llm and "127.0.0.1:8001" not in llm, "Agent 地址已改 host.docker.internal")
+    # 2026-12-02：compose 是 host 网络，正确地址是 127.0.0.1:8001；
+    # host.docker.internal 只在 bridge 模式有 DNS，之前那版断言是反的。
+    check(S, "agent_client.AGENT_BASE_URL" in llm and "host.docker.internal" not in llm,
+          "Agent 地址统一从 agent_client 取（host 模式 127.0.0.1）")
     check(S, "media_kind_of" in llm and "VISION_TAG in t" in llm,
           "视觉判定用 in（不是 startswith），且区分图片/视频")
     check(S, "summarize_by_local_qwen(raw_desc)" in llm, "图片描述会先压缩")
@@ -4728,7 +4745,10 @@ async def t_static():
     check(S, "on_message(rule=Rule(_is_full_reply)" in sc,
           "用 on_message 拦「要/不要」（不依赖命令前缀）")
     check(S, "priority=1" in sc, "整首回复用最高优先级（避免被对话插件吃掉）")
-    check(S, "要听整首吗" in sc, "发完截断版会问要不要整首")
+    # 2026-12-01 起「要不要整首」不再固定话术，交给模型按上下文说；
+    # 这里改成检查「完成话术交给模型」的接线还在。
+    check(S, "full_ready" in sc and "song_done" in sc,
+          "发完截断版由模型决定要不要问整首（full_ready 交给 song_done）")
     check(S, "好吧。" in sc, "回「不要」时回一句「好吧。」")
 
     # ---- 核心流程与 QQ 解耦（外部 API 复用同一套）----

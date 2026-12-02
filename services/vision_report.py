@@ -201,14 +201,22 @@ def render_line(rep: dict) -> str:
 
 
 def brief(rep: dict, width: int = 40) -> str:
-    """给 group_scene / 群聊上下文的一行摘要。"""
+    """给 group_scene / 群聊上下文的一行摘要。
+
+    ⚠️ 2026-12-02：格式从 `[图片] 蓝发少女` 改成 `[图片]（画面：蓝发少女）`。
+    旧格式和「他说的话」长得一样，判读模型会把画面描述读成原话
+    （真机：「施发了一张图并说『正常』」），她也会跟着复述「正常」。
+    现在明确标成「画面」，谁都不会再把它当成人说的。
+    """
     rep = rep or {}
     scene = str(rep.get("scene") or "").strip()
     txt = text_of(rep, 20).replace("\n", " ")
     s = scene[:width] or "（没描述出来）"
     if txt:
         s += f"｜字:{txt}"
-    return f"[图片] {s}"
+    # 控制在 80 字以内（调用方约定），留给「[图片]（画面：）」的前后缀
+    _wrap = "[图片]（画面：）"
+    return f"[图片]（画面：{s[:max(10, 80 - len(_wrap))]}）"
 
 
 def should_audit(rep: dict) -> bool:

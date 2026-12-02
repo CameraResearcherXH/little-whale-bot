@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>小鲸鱼控制台</title>
+<style>
+:root{
+  --bg:#0b0e14; --bg2:#11151f; --card:#151a26; --line:#242b3a;
+  --txt:#e8ebf2; --dim:#8f99ad; --acc:#5b8cff; --acc2:#7c5cff;
+  --ok:#4cc38a; --warn:#e0a33a; --bad:#e05a5a; --radius:14px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#1a2340 0%,transparent 60%),var(--bg);
+  color:var(--txt);font:14px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+a{color:var(--acc);text-decoration:none}
+button{font:inherit;cursor:pointer}
+input,select,textarea{font:inherit;color:var(--txt);background:#0a0d14;border:1px solid var(--line);
+  border-radius:10px;padding:9px 11px;width:100%;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--acc);box-shadow:0 0 0 3px rgba(91,140,255,.12)}
+textarea{min-height:320px;font-family:ui-monospace,Consolas,monospace;font-size:13px;line-height:1.7}
+#login{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;z-index:20;
+  background:radial-gradient(900px 500px at 50% 0%,#1a2340 0%,var(--bg) 70%)}
+#login .box{width:min(92vw,380px);background:var(--card);border:1px solid var(--line);
+  border-radius:20px;padding:28px;box-shadow:0 24px 80px rgba(0,0,0,.45)}
+#login h1{margin:0 0 6px;font-size:20px}
+#login p{margin:0 0 18px;color:var(--dim);font-size:13px}
+.msg{min-height:20px;color:var(--dim);font-size:12px;margin-top:10px}
+#app{display:none;min-height:100%}
+aside{position:fixed;inset:0 auto 0 0;width:220px;background:rgba(15,19,28,.86);
+  border-right:1px solid var(--line);padding:18px 14px;backdrop-filter:blur(8px);z-index:5}
+.brand{display:flex;align-items:center;gap:10px;padding:4px 8px 18px}
+.logo{width:34px;height:34px;border-radius:12px;background:linear-gradient(135deg,var(--acc),var(--acc2));
+  display:grid;place-items:center;font-weight:700;color:#fff}
+.brand b{font-size:15px;display:block}.brand small{color:var(--dim);font-size:11px}
+nav{display:flex;flex-direction:column;gap:4px}
+nav button{display:flex;align-items:center;gap:10px;background:transparent;border:0;color:var(--dim);
+  padding:10px 12px;border-radius:10px;text-align:left;transition:.15s}
+nav button:hover{background:#1b2233;color:var(--txt)}
+nav button.on{background:linear-gradient(90deg,rgba(91,140,255,.22),rgba(124,92,255,.10));
+  color:#fff;box-shadow:inset 0 0 0 1px rgba(91,140,255,.35)}
+nav .ico{width:18px;text-align:center;opacity:.9}
+.side-foot{position:absolute;left:14px;right:14px;bottom:16px;color:var(--dim);font-size:11px;line-height:1.5}
+main{margin-left:220px;padding:22px 26px 60px;max-width:1280px}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:18px;flex-wrap:wrap}
+.top h2{margin:0;font-size:20px}
+.top .sp{flex:1}
+.chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);
+  background:var(--card);color:var(--dim);border-radius:999px;padding:5px 11px;font-size:12px}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px rgba(76,195,138,.15)}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(224,163,58,.15)}
+.dot.bad{background:var(--bad);box-shadow:0 0 0 3px rgba(224,90,90,.15)}
+.btn{background:var(--acc);border:0;color:#fff;padding:9px 15px;border-radius:10px;font-weight:600}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--dim);font-weight:500}
+.btn.danger{background:rgba(224,90,90,.16);color:#ff9d9d;border:1px solid rgba(224,90,90,.35)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.grid{display:grid;gap:14px}
+.g4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.g3{grid-template-columns:repeat(3,minmax(0,1fr))}
+.g2{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:1000px){.g4{grid-template-columns:repeat(2,1fr)}.g3{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:720px){aside{position:static;width:auto;height:auto;border-right:0;border-bottom:1px solid var(--line)}
+  main{margin-left:0;padding:16px}.g4,.g3,.g2{grid-template-columns:1fr}nav{flex-direction:row;flex-wrap:wrap}
+  .side-foot{display:none}}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.02),transparent),var(--card);
+  border:1px solid var(--line);border-radius:var(--radius);padding:16px}
+.card h3{margin:0 0 10px;font-size:14px;color:var(--dim);font-weight:600;letter-spacing:.02em}
+.stat{font-size:26px;font-weight:700;letter-spacing:-.02em}
+.stat small{font-size:12px;color:var(--dim);font-weight:400;margin-left:6px}
+.sub{color:var(--dim);font-size:12px}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;
+  font-size:12px;background:#1e2637;color:var(--dim);border:1px solid var(--line)}
+.badge.node{color:#9db7ff;border-color:rgba(91,140,255,.4);background:rgba(91,140,255,.12)}
+.badge.local{color:#9fe6c0;border-color:rgba(76,195,138,.35);background:rgba(76,195,138,.10)}
+.badge.warn{color:#ffd08a;border-color:rgba(224,163,58,.35);background:rgba(224,163,58,.10)}
+.badge.bad{color:#ff9d9d;border-color:rgba(224,90,90,.35);background:rgba(224,90,90,.10)}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:left;font-size:13px;vertical-align:top}
+th{color:var(--dim);font-weight:500;font-size:12px}
+tr:last-child td{border-bottom:0}
+.bar{height:7px;border-radius:99px;background:#0a0d14;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--acc),var(--acc2))}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.row>.grow{flex:1}
+.list{display:flex;flex-direction:column;gap:10px}
+.item{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:#10141e}
+.item .t{font-weight:600;margin-bottom:3px}
+.item .m{color:var(--dim);font-size:12px;display:flex;gap:10px;flex-wrap:wrap}
+.persona-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.persona{border:1px solid var(--line);border-radius:12px;padding:14px;background:#10141e;cursor:pointer;transition:.15s}
+.persona:hover{border-color:var(--acc);transform:translateY(-1px)}
+.persona b{display:block;margin-bottom:6px}
+.persona .sub{font-size:11px}
+.sticker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
+.sticker{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#0a0d14}
+.sticker img{width:100%;height:110px;object-fit:contain;display:block;background:#080b11}
+.sticker .cap{padding:6px 8px;font-size:11px;color:var(--dim);display:flex;justify-content:space-between}
+pre.log{background:#080b11;border:1px solid var(--line);border-radius:12px;padding:14px;
+  max-height:62vh;overflow:auto;font:12px/1.6 ui-monospace,Consolas,monospace;color:#c7d0e2;white-space:pre-wrap}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.tabs button{background:var(--card);border:1px solid var(--line);color:var(--dim);
+  padding:6px 12px;border-radius:999px;font-size:12px}
+.tabs button.on{color:#fff;border-color:var(--acc);background:rgba(91,140,255,.12)}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
+.field label{display:block;font-size:12px;color:var(--dim);margin-bottom:5px}
+.field .hint{font-size:11px;color:#6c768a;margin-top:4px}
+.empty{color:var(--dim);text-align:center;padding:30px;border:1px dashed var(--line);border-radius:12px}
+.toast{position:fixed;right:20px;bottom:20px;background:#1b2233;border:1px solid var(--line);
+  color:var(--txt);padding:10px 14px;border-radius:10px;opacity:0;transform:translateY(8px);
+  transition:.2s;z-index:30;max-width:420px}
+.toast.on{opacity:1;transform:none}
+.toast.bad{border-color:rgba(224,90,90,.5)}
+</style>
+</head>
+<body>
+
+<div id="login">
+  <div class="box">
+    <h1>小鲸鱼控制台</h1>
+    <p>输入启动 WebUI 时设置的 <code>WEBUI_TOKEN</code></p>
+    <input id="tok" type="password" placeholder="token" autocomplete="current-password">
+    <div class="row" style="margin-top:12px"><button class="btn" onclick="login()">进入</button></div>
+    <div class="msg" id="loginmsg"></div>
+  </div>
+</div>
+
+<div id="app">
+  <aside>
+    <div class="brand"><div class="logo">鲸</div><div><b>小鲸鱼</b><small>WebUI · 本地优先</small></div></div>
+    <nav id="nav"></nav>
+    <div class="side-foot">只改 .env / data，不碰代码<br><span id="ver"></span></div>
+  </aside>
+  <main>
+    <div class="top">
+      <h2 id="title">概览</h2>
+      <span class="chip"><span class="dot" id="dot"></span><span id="status">连接中</span></span>
+      <div class="sp"></div>
+      <button class="btn ghost" onclick="refresh()">刷新</button>
+      <button class="btn ghost" onclick="logout()">退出</button>
+    </div>
+    <div id="view"></div>
+  </main>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (s)=>document.querySelector(s);
+let S = null, TAB = 'overview', MEM = {q:'', items:[], total:0}, ARC = {q:'', items:[]};
+
+const TABS = [
+  ['overview','概览','◈'], ['persona','人格卡','✎'], ['models','模型与开关','⚙'],
+  ['memory','记忆','🧠'], ['archive','档案','🗂'], ['stickers','表情库','☺'],
+  ['usage','用量','▤'], ['plugins','三方插件','◫'], ['logs','日志','⌘'],
+  ['maintenance','维护','⚒'],
+];
+
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function fmt(n){n=Number(n||0); if(n>=1e6)return (n/1e6).toFixed(2)+'M'; if(n>=1e3)return (n/1e3).toFixed(1)+'k'; return String(n)}
+function pct(a,b){return b>0?Math.min(100,Math.round(a/b*100)):0}
+function toast(msg,bad){const t=$('#toast');t.textContent=msg;t.className='toast on'+(bad?' bad':'');setTimeout(()=>t.className='toast',2600)}
+
+async function api(path, opt={}){
+  const o = Object.assign({credentials:'same-origin',headers:{'X-WebUI':'1'}},opt);
+  if(o.body && typeof o.body==='object'){o.headers['Content-Type']='application/json';o.body=JSON.stringify(o.body)}
+  const r = await fetch(path,o);
+  const j = await r.json().catch(()=>({error:'返回不是 JSON'}));
+  if(r.status===401){$('#login').style.display='flex';$('#app').style.display='none';throw new Error('未登录')}
+  if(!r.ok) throw new Error(j.error||('HTTP '+r.status));
+  return j;
+}
+
+async function login(){
+  const tok=$('#tok').value.trim();
+  try{
+    await api('/api/login',{method:'POST',body:{token:tok}});
+    $('#login').style.display='none';$('#app').style.display='block';
+    await refresh();
+  }catch(e){$('#loginmsg').textContent='登录失败：'+e.message}
+}
+async function logout(){try{await api('/api/logout',{method:'POST'})}catch(e){} location.reload()}
+
+async function refresh(){
+  try{
+    S = await api('/api/state');
+    $('#status').textContent = '正常 · ' + (S.time||'');
+    $('#dot').className = 'dot';
+    $('#ver').textContent = '更新 ' + (S.time||'');
+    renderNav(); render();
+  }catch(e){
+    $('#status').textContent = e.message; $('#dot').className='dot bad';
+  }
+}
+
+function renderNav(){
+  $('#nav').innerHTML = TABS.map(([k,n,i])=>
+    `<button data-tab="${k}" class="${TAB===k?'on':''}" onclick="go('${k}')"><span class="ico">${i}</span>${n}</button>`
+  ).join('');
+}
+function go(t){TAB=t;renderNav();$('#title').textContent=(TABS.find(x=>x[0]===t)||['',''])[1];render()}
+
+function card(title, body){return `<div class="card"><h3>${title}</h3>${body}</div>`}
+function badge(x){return `<span class="badge ${x}">${x==='node'?'算力机':x==='local'?'本地':x}</span>`}
+
+function render(){
+  const v=$('#view');
+  if(!S){v.innerHTML='<div class="empty">还没连上</div>';return}
+  const f={overview:rOverview,persona:rPersona,models:rModels,memory:rMemory,
+           archive:rArchive,stickers:rStickers,usage:rUsage,plugins:rPlugins,
+           logs:rLogs,maintenance:rMaintenance}[TAB]||rOverview;
+  v.innerHTML=f();
+  if(TAB==='memory') loadMemory();
+  if(TAB==='archive') loadArchive();
+  if(TAB==='stickers') loadStickers();
+  if(TAB==='logs') loadLogs();
+}
+
+function rOverview(){
+  const q=S.quota||{}, u=S.usage||{}, caps=S.capabilities||[];
+  const used=q.used_today||0, lim=q.global_limit||0;
+  const top=(q.top||[]).map(x=>`<div class="row" style="margin:8px 0">
+      <div style="width:150px" class="sub">${esc(x.session||'未知')}</div>
+      <div class="grow bar"><i style="width:${pct(x.tokens, q.default||1)}%"></i></div>
+      <div class="sub" style="width:70px;text-align:right">${fmt(x.tokens)}</div></div>`).join('')||'<div class="sub">今天还没有用量</div>';
+  const purposes=(u.by_purpose||[]).slice(0,6).map(x=>`<div class="row" style="margin:8px 0">
+      <div style="width:90px" class="sub">${esc(x.purpose)}</div>
+      <div class="grow bar"><i style="width:${pct(x.prompt+x.completion, u.total||1)}%"></i></div>
+      <div class="sub" style="width:70px;text-align:right">${fmt(x.prompt+x.completion)}</div></div>`).join('')||'<div class="sub">暂无</div>';
+  const capRows=caps.map(c=>`<tr><td>${esc(c.name)}</td><td><code>${esc(c.env)}</code></td>
+      <td>${badge(c.backend)}</td><td>${c.local_ready?'<span class="badge local">就绪</span>':'<span class="badge warn">未配置</span>'}</td></tr>`).join('');
+  return `
+  <div class="grid g4">
+    ${card('磁盘剩余', `<div class="stat">${esc((S.disk||'').split(' ')[0]||'?')}<small>GB</small></div><div class="sub">${esc(S.disk||'')}</div>`)}
+    ${card('长期记忆', `<div class="stat">${fmt((S.memory||{}).count)}<small>条</small></div><div class="sub">后端 ${esc((S.memory||{}).backend)}｜最近 ${esc((S.memory||{}).last||'—')}</div>`)}
+    ${card('表情库', `<div class="stat">${fmt((S.stickers||{}).total)}<small>张</small></div><div class="sub">${(S.stickers||{}).tags||0} 个标签</div>`)}
+    ${card('今日 token', `<div class="stat">${fmt(used)}<small>tokens</small></div><div class="sub">默认额度 ${fmt(q.default)} / 群 / 人</div>`)}
+  </div>
+  <div class="grid g2" style="margin-top:14px">
+    ${card('能力开关', `<table><thead><tr><th>能力</th><th>开关</th><th>走哪边</th><th>本地</th></tr></thead><tbody>${capRows}</tbody></table>`)}
+    ${card('今日用量 Top', top + (lim?`<div class="sub" style="margin-top:10px">全局预算 ${fmt(used)} / ${fmt(lim)}（${pct(used,lim)}%）</div>`:''))}
+  </div>
+  <div class="grid g2" style="margin-top:14px">
+    ${card('按用途', purposes)}
+    ${card('快速入口', `<div class="row">
+        <button class="btn ghost" onclick="go('persona')">改人格</button>
+        <button class="btn ghost" onclick="go('models')">切模型/开关</button>
+        <button class="btn ghost" onclick="go('memory')">看记忆</button>
+        <button class="btn ghost" onclick="go('usage')">看用量</button>
+      </div><div class="sub" style="margin-top:12px">部署体检：<code>python3 scripts/deploy_check.py</code></div>
+      <div class="sub">本地部署文档：<code>docs/deploy-local.md</code></div>`)}
+  </div>`;
+}
+
+function rPersona(){
+  const list=(S.personas||[]).map(p=>`<div class="persona" onclick="openPersona('${esc(p.name)}')">
+      <b>${esc(p.name)} ${p.is_default?'<span class="badge local">默认</span>':''}</b>
+      <div class="sub">${p.chars} 字 · ${esc(p.mtime)}</div>
+      ${p.too_long?'<div class="sub" style="color:var(--warn)">超过 30000 字</div>':''}
+    </div>`).join('')||'<div class="empty">还没有人格卡</div>';
+  return `<div class="card"><div class="row" style="margin-bottom:12px">
+      <div class="grow"><input id="pname" placeholder="新人格名（中英文/数字）"></div>
+      <button class="btn" onclick="newPersona()">新建</button>
+    </div><div class="persona-grid">${list}</div></div>
+    <div id="pedit" style="margin-top:14px"></div>`;
+}
+async function openPersona(name){
+  try{
+    const d=await api('/api/persona?name='+encodeURIComponent(name));
+    $('#pedit').innerHTML=`<div class="card">
+      <div class="row"><h3 class="grow" style="margin:0">${esc(d.name)} · ${d.chars} 字</h3>
+        <button class="btn danger" onclick="delPersona('${esc(d.name)}')">停用</button></div>
+      <textarea id="ptext" style="margin-top:10px">${esc(d.text)}</textarea>
+      <div class="row" style="margin-top:10px"><button class="btn" onclick="savePersona('${esc(d.name)}')">保存</button>
+        <span class="sub">保存后重启 bot 生效（或等下次换人格）</span></div></div>`;
+    $('#pedit').scrollIntoView({behavior:'smooth'});
+  }catch(e){toast(e.message,true)}
+}
+async function savePersona(name){
+  try{await api('/api/persona',{method:'POST',body:{name,text:$('#ptext').value}});toast('已保存');await refresh()}
+  catch(e){toast(e.message,true)}
+}
+async function newPersona(){
+  const name=($('#pname').value||'').trim(); if(!name)return toast('先填人格名',true);
+  try{await api('/api/persona',{method:'POST',body:{name,text:'你是'+name+'。'}});toast('已新建');await refresh();openPersona(name)}
+  catch(e){toast(e.message,true)}
+}
+async function delPersona(name){
+  if(!confirm('停用（移到 data/webui_trash）？'))return;
+  try{await api('/api/persona?name='+encodeURIComponent(name),{method:'DELETE'});toast('已停用');await refresh()}
+  catch(e){toast(e.message,true)}
+}
+
+const GROUPS = [
+  ['部署模式', ['NODE_','LLM_QUOTA','LLM_DAILY','AGENT_BASE','LOCAL_']],
+  ['模型分配', ['ROLEPLAY','JUDGE','AUDIT','VISION','EXPRESSION','CONV_STATE','PROFILE','REFEREE']],
+  ['运行行为', ['POWER_MODE','GROUP_WATCH_MODE','PROACTIVE_DRY_RUN','REASONING_EFFORT','CODE_AGENT']],
+];
+function rModels(){
+  const rows=S.env||[];
+  let html='';
+  for(const [title,prefixes] of GROUPS){
+    const list=rows.filter(r=>prefixes.some(p=>r.key===p||r.key.startsWith(p)));
+    if(!list.length)continue;
+    html+=`<div class="card" style="margin-bottom:14px"><h3>${title}</h3><div class="form-grid">`+
+      list.map(r=>field(r)).join('')+`</div></div>`;
+  }
+  return html+`<div class="row"><button class="btn" onclick="saveEnv()">保存到 .env</button>
+    <span class="sub">改完需重启 bot；WebUI 只写白名单键，不显示密钥。</span></div>`;
+}
+function field(r){
+  const id='env_'+r.key;
+  if(r.kind==='bool'){
+    return `<div class="field"><label>${esc(r.label)} <code>${esc(r.key)}</code></label>
+      <select id="${id}"><option value="1"${r.value==='1'?' selected':''}>1 · 开 / node</option>
+      <option value="0"${r.value!=='1'?' selected':''}>0 · 关 / 本地</option></select></div>`;
+  }
+  if(r.kind.startsWith('enum:')){
+    const opts=r.kind.slice(5).split(',').map(x=>`<option value="${esc(x)}"${r.value===x?' selected':''}>${esc(x)}</option>`).join('');
+    return `<div class="field"><label>${esc(r.label)} <code>${esc(r.key)}</code></label>
+      <select id="${id}">${opts}</select></div>`;
+  }
+  return `<div class="field"><label>${esc(r.label)} <code>${esc(r.key)}</code></label>
+    <input id="${id}" value="${esc(r.value||'')}"></div>`;
+}
+async function saveEnv(){
+  const updates={};
+  for(const r of (S.env||[])){const el=document.getElementById('env_'+r.key); if(el) updates[r.key]=el.value}
+  try{await api('/api/env',{method:'POST',body:updates});toast('已写入 .env');await refresh()}
+  catch(e){toast(e.message,true)}
+}
+
+function rMemory(){
+  return `<div class="card"><div class="row">
+      <div class="grow"><input id="mq" value="${esc(MEM.q)}" placeholder="搜记忆：标题 / 摘要 / 标签" onkeydown="if(event.key==='Enter')searchMemory()"></div>
+      <button class="btn" onclick="searchMemory()">搜索</button>
+      <span class="sub">${MEM.total||0} 条</span></div></div>
+    <div class="list" id="mlist" style="margin-top:14px"></div>`;
+}
+async function searchMemory(){MEM.q=$('#mq').value.trim();MEM.items=[];await loadMemory(true)}
+async function loadMemory(reset=false){
+  if(reset){MEM.items=[]}
+  const d=await api('/api/memory?q='+encodeURIComponent(MEM.q)+'&limit=50&offset='+MEM.items.length);
+  MEM.total=d.total; MEM.items=MEM.items.concat(d.items||[]);
+  const list=$('#mlist'); if(!list)return;
+  list.innerHTML = MEM.items.map(x=>`<div class="item">
+      <div class="t">${esc(x.title||x.summary||'(无标题)')}</div>
+      <div class="sub" style="margin-bottom:4px">${esc((x.summary||'').slice(0,160))}</div>
+      <div class="m"><span>${esc(x.at)}</span><span>${esc(x.kind)}</span>
+        ${x.about_qq?`<span>QQ ${esc(x.about_qq)}</span>`:''}
+        ${x.emotion_hit?'<span class="badge warn">情绪刻痕</span>':''}</div></div>`).join('')
+    || '<div class="empty">没有匹配的记忆</div>';
+  if(MEM.items.length<MEM.total){
+    list.insertAdjacentHTML('beforeend',`<button class="btn ghost" onclick="loadMemory()">加载更多（${MEM.items.length}/${MEM.total}）</button>`);
+  }
+}
+
+function rArchive(){
+  return `<div class="card"><div class="row">
+      <div class="grow"><input id="aq" value="${esc(ARC.q)}" placeholder="搜档案：原话 / 人物" onkeydown="if(event.key==='Enter')searchArchive()"></div>
+      <button class="btn" onclick="searchArchive()">搜索</button>
+      <span class="sub">30 天以前的旧事</span></div></div>
+    <div class="list" id="alist" style="margin-top:14px"></div>`;
+}
+async function searchArchive(){ARC.q=$('#aq').value.trim();await loadArchive()}
+async function loadArchive(){
+  const d=await api('/api/archive?q='+encodeURIComponent(ARC.q)+'&limit=60');
+  const list=$('#alist'); if(!list)return;
+  list.innerHTML=(d.items||[]).map(x=>`<div class="item">
+      <div class="t">${esc(x.who||x.qq||'某人')} <span class="sub">${esc(x.at)}</span></div>
+      <div class="sub">${esc(x.text)}</div>
+      <div class="m"><span>群 ${esc(x.gid||'—')}</span><span>${esc(x.kind)}</span></div></div>`).join('')
+    || '<div class="empty">没有匹配的档案</div>';
+}
+
+function rStickers(){
+  return `<div class="card"><div class="row"><h3 class="grow" style="margin:0">表情库</h3>
+    <span class="sub">${(S.stickers||{}).total||0} 张 / ${(S.stickers||{}).tags||0} 个标签</span></div>
+    <div id="stags" class="grid g2" style="margin-top:12px"><div class="empty">加载中…</div></div></div>`;
+}
+async function loadStickers(){
+  try{
+    const d=await api('/api/stickers');
+    const box=$('#stags'); if(!box)return;
+    box.innerHTML=(d.tags||[]).map(t=>`<div class="card">
+      <div class="row"><b class="grow">${esc(t.tag)}</b><span class="badge">${t.count}</span></div>
+      <div class="sticker-grid" style="margin-top:10px">${(t.samples||[]).map(p=>
+        `<div class="sticker"><img loading="lazy" src="/media?path=${encodeURIComponent(p)}" alt="">
+         <div class="cap"><span>${esc(p.split('/').pop())}</span></div></div>`).join('')||'<div class="sub">没有可预览的图</div>'}
+      </div></div>`).join('')||'<div class="empty">表情库是空的</div>';
+  }catch(e){toast(e.message,true)}
+}
+
+function rUsage(){
+  const u=S.usage||{};
+  const rows=(u.by_purpose||[]).map(x=>`<tr><td>${esc(x.purpose)}</td><td>${fmt(x.prompt)}</td>
+    <td>${fmt(x.completion)}</td><td>${x.calls}</td><td>${x.ms}ms</td>
+    <td style="width:180px"><div class="bar"><i style="width:${pct(x.prompt+x.completion,u.total||1)}%"></i></div></td></tr>`).join('');
+  const sess=(u.by_session||[]).map(x=>`<tr><td>${esc(x.session||'未知')}</td><td>${fmt(x.tokens)}</td></tr>`).join('');
+  return `<div class="card"><div class="row"><h3 class="grow" style="margin:0">近 ${u.days||1} 天用量</h3>
+      <select id="udays" style="width:120px" onchange="loadUsage(this.value)">
+        <option value="1">今天</option><option value="7">7 天</option><option value="30">30 天</option></select></div>
+    <div class="grid g2" style="margin-top:12px">
+      <div><h3>按用途</h3><table><thead><tr><th>用途</th><th>输入</th><th>输出</th><th>次数</th><th>均延迟</th><th></th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=sub>暂无</td></tr>'}</tbody></table></div>
+      <div><h3>按会话</h3><table><thead><tr><th>会话</th><th>tokens</th></tr></thead><tbody>${sess||'<tr><td colspan=2 class=sub>暂无</td></tr>'}</tbody></table></div>
+    </div></div>`;
+}
+async function loadUsage(days){const d=await api('/api/usage?days='+days);S.usage=d;render()}
+
+function rPlugins(){
+  const list=S.plugins||[];
+  return `<div class="card"><h3>plugins/third（${list.length}）</h3>
+    <table><thead><tr><th>目录</th><th>名称</th><th>说明</th><th>plugin.toml</th></tr></thead><tbody>
+    ${list.map(p=>`<tr><td><code>${esc(p.name)}</code></td><td>${esc(p.title)}</td>
+      <td class="sub">${esc(p.desc)}</td><td>${p.has_toml?'<span class="badge local">有</span>':'<span class="badge">无</span>'}</td></tr>`).join('')
+      ||'<tr><td colspan=4 class=sub>没有三方插件</td></tr>'}
+    </tbody></table></div>`;
+}
+
+function rLogs(){return `<div class="card"><div class="row"><h3 class="grow" style="margin:0">最近日志</h3>
+  <button class="btn ghost" onclick="loadLogs()">刷新</button></div>
+  <pre class="log" id="logbox">加载中…</pre></div>`}
+async function loadLogs(){
+  try{const d=await api('/api/logs');$('#logbox').textContent=(d.lines||[]).join('\n')||'（空）'}
+  catch(e){$('#logbox').textContent='读取失败：'+e.message}
+}
+
+function rMaintenance(){
+  return `<div class="grid g2">
+    <div class="card"><h3>重启 bot</h3>
+      <p class="sub">需要 WebUI 以 <code>WEBUI_ALLOW_DOCKER=1</code> 启动，且在宿主机运行。</p>
+      <button class="btn danger" onclick="restartBot()">docker compose restart bot</button></div>
+    <div class="card"><h3>资源包上传</h3>
+      <p class="sub">zip 解压到 data/ 指定目录（petpet / ocr / stickers …）。</p>
+      <select id="atarget">${(S.asset_targets||[]).map(x=>`<option>${esc(x)}</option>`).join('')}</select>
+      <input type="file" id="afile" accept=".zip" style="margin-top:8px">
+      <button class="btn" style="margin-top:8px" onclick="uploadAsset()">上传并解压</button>
+      <div class="msg" id="amsg"></div></div>
+    <div class="card"><h3>部署体检</h3>
+      <p class="sub">在项目根目录运行：</p>
+      <pre class="log" style="max-height:180px">python3 scripts/deploy_check.py</pre>
+      <p class="sub">本地模式说明见 <code>docs/deploy-local.md</code>。</p></div>
+    <div class="card"><h3>数据位置</h3>
+      <p class="sub">项目目录：<code>${esc(S.root)}</code></p>
+      <p class="sub">人格卡：<code>services/Personality/</code></p>
+      <p class="sub">记忆/档案：<code>data/memory*</code>、<code>data/archive.db</code></p></div>
+  </div>`;
+}
+async function restartBot(){
+  if(!confirm('确定重启 bot？'))return;
+  try{await api('/api/restart',{method:'POST'});toast('已发出重启命令')}catch(e){toast(e.message,true)}
+}
+async function uploadAsset(){
+  const f=$('#afile').files[0]; if(!f)return toast('先选 zip',true);
+  $('#amsg').textContent='上传中…';
+  try{
+    const r=await fetch('/api/upload?target='+encodeURIComponent($('#atarget').value),
+      {method:'POST',credentials:'same-origin',headers:{'X-WebUI':'1','Content-Type':'application/zip'},body:f});
+    const j=await r.json(); if(!r.ok)throw new Error(j.error||'上传失败');
+    $('#amsg').textContent='完成：解包 '+j.files+' 个文件'; await refresh();
+  }catch(e){$('#amsg').textContent='失败：'+e.message}
+}
+
+(async()=>{
+  try{await refresh();$('#login').style.display='none';$('#app').style.display='block'}
+  catch(e){$('#login').style.display='flex'}
+})();
+</script>
+</body>
+</html>

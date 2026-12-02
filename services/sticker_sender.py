@@ -6,6 +6,17 @@ from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
 from services.sticker_library import sticker_lib
 from services.sticker_receiver import bump_sent
 
+# 单图桶 → 近义大桶。
+# 2026-12-02 用户：「她最近老是发疑惑表情包，但场景并不是疑惑」。
+# 「疑惑」这个标签库里只有 1 张（托腮+问号那张），她每次写 <sticker:疑惑> 都是同一张；
+# 换成「思考」（28 张）既贴切又不会每次都长一样。同类的还有「嫌弃」「无辜可爱」。
+TAG_ALIAS = {
+    "疑惑": "思考",
+    "嫌弃": "无语",
+    "无辜可爱": "撒娇",
+}
+SINGLETON_MIN = 2        # 桶里可用图少于这个数，就考虑换近义大桶
+
 REPLY_FALLBACK_TAG = {
     "开心": "嘲笑", "嘲笑": "开心", "无语": "困",
     "委屈": "哭", "生气": "嘲笑", "困": "无语",
@@ -38,10 +49,19 @@ def _pick(tag: str) -> tuple:
     pick = None
     tried = []
     if tag:
-        pick = sticker_lib.pick_by_tag(tag)
-        if pick:
-            tried.append(tag)
-        else:
+        # ① 单图桶先换近义大桶（疑惑→思考），避免「每次都同一张」
+        _alt = TAG_ALIAS.get(tag)
+        if (_alt and sticker_lib.tag_count(tag) < SINGLETON_MIN
+                and sticker_lib.tag_count(_alt) >= SINGLETON_MIN):
+            pick = sticker_lib.pick_by_tag(_alt)
+            if pick:
+                tried.append(f"{tag}→{_alt}（单图桶换大桶）")
+        # ② 精确标签
+        if not pick:
+            pick = sticker_lib.pick_by_tag(tag)
+            if pick:
+                tried.append(tag)
+        if not pick:
             # 自由心情词（得意洋洋/最强）→ 先归一化到标准标签（得意）
             std = ""
             try:

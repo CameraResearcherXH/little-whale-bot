@@ -256,6 +256,11 @@ score = 1.2×struct_match      # 人/时间/情绪命中
 
 落地顺序：**entities 表 → memory_tags 回填 → FTS5 → 同义/拼音 → 向量**。
 
+> 「繁简 + 拼音」「同义」两层现在的具体设计见
+> [understanding-layer-design.md](understanding-layer-design.md)：
+> 谐音/错字只做**查询侧注解**（gloss），三个消费点分别是检索、她的理解、认人；
+> 写入侧永远保留原话。拼音索引（要回填 7403 条）排在 P2，先测再上。
+
 ---
 
 ## 5.1 个人档案库（C 方案，本地 sqlite）
@@ -426,6 +431,8 @@ generate-on-budget：top5（≤500 token）导出 replay，交给 eval_replay.py
   `--allow-memory --min-age-days 30` 才允许放「已经从本地记忆滑出去」的归档。
 - **RAG 是可选组件**：没搭 RAG 的部署，`agent_client` 拿不到就返回空、
   10 分钟内不再试，聊天/记忆/心情都不受影响（开源默认就是这条路）。
+- **不在写入侧做谐音/错字归一化**：记忆/档案里必须保留原话（「他说蚌埠住了」），
+  否则她以后说话会变成规范书面语。归一化只发生在查询侧（见 `understanding-layer-design.md`）；
 - 不用「时间/情绪加权」代替过滤；
 - 不在标签覆盖 0.6% 时上向量（先补标签）；
 - 不整篇回填文档（只回填命中块所在小节）。

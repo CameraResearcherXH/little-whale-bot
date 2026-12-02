@@ -314,7 +314,14 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
         "就总结「他在接上文的哪件事 / 群里在聊什么」，"
         "**不要写「内容未显示完整 / 缺少上下文 / 无法判断」这类元评论**；",
         "· 不要评价、不要回答它、不要用「我」；",
-        "· 不超过 50 字，只输出这一句。",
+        "· 摘要不超过 50 字；",
+        # 2026-12-02 理解层（docs/understanding-layer-design.md）：
+        # 谐音/错字在这一步顺手给规范写法，**不额外花一次调用**。
+        # 这一行只喂检索和「▍这句的意思」私有块，不进记忆正文、不进她的回复。
+        "· 如果这句话里有明显的谐音/错别字（如「蚌埠住了」其实是「绷不住了」、"
+        "「小京鱼」是「小鲸鱼」），在摘要后面补「｜检索词：绷不住了」；"
+        "没有就写「｜检索词：-」；",
+        "· 只输出这一行，不要解释、不要引号。",
         "",
     ]
     if ctx:
@@ -326,7 +333,9 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
     payload = {
         "model": MODEL or "deepseek-chat",
         "messages": [
-            {"role": "system", "content": "你只输出一句中文事实摘要，不加引号。"},
+            {"role": "system", "content": "你只输出一行中文：事实摘要"
+                                        "（必要时用「｜检索词：…」补上谐音/错别字的规范写法），"
+                                        "不加引号、不解释。"},
             {"role": "user", "content": prompt},
         ],
         "temperature": 0.2,
@@ -343,18 +352,20 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
             try:
                 from . import llm_usage as _lu
                 _lu.record_from_response(data, purpose="judge",
-                                         provider="judge", model=MODEL or "deepseek-chat")
+                                         provider="judge", model=MODEL or "deepseek-chat",
+                                         session=str(session_key or ""))
             except Exception:
                 pass
         txt = str(((((data or {}).get("choices") or [{}])[0]
                     .get("message") or {}).get("content")) or "")
         txt = re.sub(r"\s+", " ", txt).strip("「」『』“”\"'。，,")
         if txt:
-            _SUM_CACHE[key] = (txt[:80], time.time())
+            # 120 字：摘要 50 + 「｜检索词：…」（2026-12-02 理解层）
+            _SUM_CACHE[key] = (txt[:120], time.time())
             if len(_SUM_CACHE) > 500:
                 for k in list(_SUM_CACHE)[:100]:
                     _SUM_CACHE.pop(k, None)
-        return txt[:80]
+        return txt[:120]
     except Exception as e:
         logger.debug(f"[MOOD-JUDGE] 摘要失败: {type(e).__name__}: {e}")
         return ""
@@ -745,7 +756,10 @@ async def _mind_only(words: str, think: str, ctx: list, word: str) -> str:
             data = r.json()
             try:
                 from . import llm_usage as _lu
-                _lu.record_from_response(data, purpose="judge", provider="judge", model=MODEL or "deepseek-chat")
+                # ⚠️ _mind_only 没有 session_key（补心理活动是后台动作），
+                #    只能记到全局；别写成 session_key 会 NameError（被 except 吞掉更难查）。
+                _lu.record_from_response(data, purpose="judge", provider="judge",
+                                         model=MODEL or "deepseek-chat")
             except Exception:
                 pass
         txt = str(((((data or {}).get("choices") or [{}])[0]
@@ -842,7 +856,9 @@ async def judge(words: str, ctx_lines=None, *, think: str = "",
             data = r.json()
             try:
                 from . import llm_usage as _lu
-                _lu.record_from_response(data, purpose="judge", provider="judge", model=MODEL or "deepseek-chat")
+                _lu.record_from_response(data, purpose="judge", provider="judge",
+                                         model=MODEL or "deepseek-chat",
+                                         session=str(session_key or ""))
             except Exception:
                 pass
         content = str((((data or {}).get("choices") or [{}])[0]
@@ -1084,6 +1100,43 @@ def trace_text(session_key: str, judge: dict = None) -> str:
     return "\n".join(lines)
 
 
+# ================= 弃权门的「同词矛盾」检测（2026-12-02 P0）=================
+# 为什么用内存而不是查库：窗口只有 24h、每次判读都调用、量很小；
+# 查 mood_history 还得从 delta 反推档位（anchor 行还混在里面）。
+# 代价：重启后清零（重新积累），可接受。
+_WORD_IMPACT: dict = {}
+
+
+def _word_conflict(session_key: str, word: str, impact: int) -> bool:
+    """同一个词在窗口内出现过**方向相反**的档位 → 这次判读不可靠。
+
+    只认「方向相反」（+1 和 -1、+2 和 -3），不认「强度差异」（+1 和 +2）——
+    后者是正常的情绪起伏，不该弃权。
+    注意：这个函数有副作用（把这次也记进去），每次判读都要调。
+    """
+    w = str(word or "").strip()
+    try:
+        imp = int(impact or 0)
+    except Exception:
+        imp = 0
+    if not w or imp == 0:
+        return False
+    key = f"{session_key}|{w}"
+    now = time.time()
+    try:
+        win = float(tuning.f("MOOD_CONFLICT_HOURS")) * 3600
+    except Exception:
+        win = 86400.0
+    lst = [x for x in (_WORD_IMPACT.get(key) or []) if now - x[0] <= win]
+    conflict = any((x[1] > 0) != (imp > 0) for x in lst)
+    lst.append((now, imp))
+    _WORD_IMPACT[key] = lst[-8:]
+    if len(_WORD_IMPACT) > 3000:
+        for k in list(_WORD_IMPACT)[:500]:
+            _WORD_IMPACT.pop(k, None)
+    return conflict
+
+
 async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                           think: str = "", force: bool = False,
                           speaker_qq: str = "", hint: str = "",
@@ -1119,13 +1172,12 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
     now = time.time()
     # 这一轮带回来的心理活动（节流时也要留住，见 _PENDING_THINK 的注释）
     _think_in = str(think or "").strip()
-    if not force and now - float(_LAST_AT.get(key) or 0) < MIN_INTERVAL:
+    # 👇 2026-12-01 用户拍板：「她每句都会写心理活动，180s 冷却就是个鸡肋，改成每句判断。」
+    #    所以节流只作用于**她没写 THINK 的被动窗口**；带 THINK 的这一轮一律照判。
+    _throttle_on = not _think_in
+    if _throttle_on and not force and now - float(_LAST_AT.get(key) or 0) < MIN_INTERVAL:
         left = MIN_INTERVAL - (now - float(_LAST_AT.get(key) or 0))
-        if _think_in:
-            _n = _push_pending_think(key, _think_in)
-            logger.info(f"[MOOD-JUDGE] {key} 节流 {left:.0f}s，THINK 先攒着"
-                        f"（{_n} 条），下次一起判")
-        return _skip(key, f"节流：还要 {left:.0f}s（MIN_INTERVAL={MIN_INTERVAL:.0f}s）")
+        return _skip(key, f"节流（无 THINK 的被动窗口）：还要 {left:.0f}s")
 
     if _calls_left(key, now) <= 0:
         if _think_in:
@@ -1313,7 +1365,11 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
             # ---- Δ 入口护栏（设计 §13.3 的前提：Δ 必须校准）----
             _raw_delta = _delta
             _guard = ""
-            if abs(_delta) < NOISE_DELTA:
+            # 👇 2026-12-01 用户拍板：「阈值低不是因为因子，是 LLM 初始就打得低；
+            #    让她按心里话给波动，不要本末倒置被限制不敢打阈值和名词。」
+            #    所以：她写了心理活动 → Δ 就是真的，不做噪音丢弃。
+            _noise_on = not wrote
+            if _noise_on and abs(_delta) < NOISE_DELTA:
                 if abs(_raw_delta) > 1e-9:
                     _guard = f"噪音丢弃（|Δ|{abs(_raw_delta):.3f} < {NOISE_DELTA}）"
                 _delta = 0.0
@@ -1357,12 +1413,38 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                 logger.info(f"[MOOD-JUDGE] {key} 旁观窗口（无 THINK）→ 不写心情")
                 return res
 
+            # ===== 弃权门（2026-12-02 P0）=====
+            # 去掉卡尔曼后，同一个档位的位移已经稳定；剩下的最大噪声是
+            # 「这次判读本身该不该信」。两个明确信号：
+            #   ① confidence < MOOD_RELIABLE_CONF —— 判读自己都没把握；
+            #   ② 同一个词在 24h 内出现过**方向相反**的档位
+            #      （「心里咯噔一下」实测 -3 和 +3 都出现过）。
+            # 不可靠 → 只写 mood_events 流水，**不进** 好感积分 / 记忆刻痕 / 群心情。
+            # 心情值本身照常步进（它是「此刻」，锚点会纠偏）。
+            # ⚠️ 2026-12-02 修：这里原来写的是 `impact` —— 那个变量只存在于
+            #    `judge()` 内部，`judge_and_store()` 里根本没有 → NameError，
+            #    被下面那个 `except` 用 debug 吞掉，于是**心情/好感/刻痕/群心情
+            #    整条写回链路静默失效**（selftest 三条 moodjudge 断言因此变红）。
+            _word_bad = _word_conflict(key, res.get("word") or "",
+                                       int(res.get("impact") or 0))
+            _conf_bad = (float(_fget(res, "confidence", 0.6))
+                         < tuning.f("MOOD_RELIABLE_CONF"))
+            _reliable = not (_word_bad or _conf_bad or _skip_update)
+            _why_bad = ("" if _reliable else
+                        "confidence 低" if _conf_bad else
+                        "同词方向矛盾" if _word_bad else "relevance 低")
+            res["reliable"] = _reliable
+            res["unreliable_why"] = _why_bad
+            if not _reliable:
+                logger.info(f"[MOOD-JUDGE] {key} 弃权（{_why_bad}）"
+                            f"→ 只记流水，不进好感/刻痕")
+
             # ⓪ 群心情（独立于整体心情）：这个群最近 5 小时让她涨/跌了多少。
             #    · cause=speaker → 记到这个人头上（单人跌 0.4 就单独不理他）
             #    · cause=other/environment → 只算群环境（3 人以上 + 群跌 0.7 才整群安静）
             #    · cause=self → 她自己的事，不算群环境
             if (key.startswith("group_") and abs(_delta) > 1e-9
-                    and not _skip_update):
+                    and _reliable):
                 try:
                     from . import group_mood
                     group_mood.record(
@@ -1375,7 +1457,7 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                 except Exception as e:
                     logger.debug(f"[MOOD-JUDGE] 写群心情失败: {type(e).__name__}: {e}")
 
-            # ① 心情值（P2 唯一链路）：impact → z → K → 步进；
+            # ① 心情值（P2 唯一链路）：impact → 固定位移（默认）/ K 加权（回滚）；
             #    MOOD_UPDATE=delta 时退回旧的「累加 Δ」，便于回滚。
             _prev_v = float(prev.get("value") or 0.0)
             _new_v = _prev_v
@@ -1455,7 +1537,8 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
             mood.set_judge(key, res["word"], _new_v,
                            why=res.get("why") or "", src=res.get("src") or "",
                            mind=res.get("mind") or "", delta=_delta,
-                           target=_target, target_qq=_tgt_qq)
+                           target=_target, target_qq=_tgt_qq,
+                           unreliable=_why_bad)
 
             # ①b a/d（唤醒/掌控）：一期只记录（置信加权 EMA + 独立半衰期），
             #     **不进 v 的 z/Δ**（emotion §1.5）。低置信判读不会大幅移动它。
@@ -1467,25 +1550,26 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                 logger.debug(f"[MOOD-JUDGE] 写 a/d 失败: {type(e).__name__}: {e}")
 
             # ①c 结构化心情事件（P4）：给「上次为什么对老大心情变好」这类查询用
-            # 2026-11-25：dv 记**实际位移**（以前记名义步长，事后审计会误判幅度）；
-            # 同时被 relevance 闸门挡住时不写。
-            if not _skip_update:
-                try:
-                    from . import memdb as _mdb
-                    # 2026-11-26：以前没传 `impact` → 库里全是 0，
-                    # 「今日事件按档位分布」这种分析永远看不到 ±1/±2/±3。
-                    _mdb.log_mood_event(
-                        session=key,
-                        about_qq=(_tgt_qq if _target in ("speaker", "recipient", "other")
-                                  else ""),
-                        target=_target, impact=res.get("impact"), dv=_dv_actual,
-                        confidence=_fget(res, "confidence", 0.6),
-                        relevance=_relevance, reason=res.get("why") or "")
-                except Exception as e:
-                    logger.debug(f"[MOOD-JUDGE] 写 mood_events 失败: {type(e).__name__}: {e}")
+            # 2026-11-25：dv 记**实际位移**（以前记名义步长，事后审计会误判幅度）。
+            # 2026-12-02：弃权也**照写流水**（带 reliable=0），否则「为什么没生效」
+            # 在库里查不到；下游统计可以按 reliable 过滤。
+            try:
+                from . import memdb as _mdb
+                # 2026-11-26：以前没传 `impact` → 库里全是 0，
+                # 「今日事件按档位分布」这种分析永远看不到 ±1/±2/±3。
+                _mdb.log_mood_event(
+                    session=key,
+                    about_qq=(_tgt_qq if _target in ("speaker", "recipient", "other")
+                              else ""),
+                    target=_target, impact=res.get("impact"), dv=_dv_actual,
+                    confidence=_fget(res, "confidence", 0.6),
+                    relevance=_relevance, reason=res.get("why") or "",
+                    reliable=1 if _reliable else 0)
+            except Exception as e:
+                logger.debug(f"[MOOD-JUDGE] 写 mood_events 失败: {type(e).__name__}: {e}")
 
-            # ③ 记忆刻痕（Δ=0 就不刻；relevance 闸门挡住也不刻）
-            if not _skip_update and turn_id and abs(_delta) > 1e-9:
+            # ③ 记忆刻痕（Δ=0 就不刻；弃权门挡住也不刻）
+            if _reliable and turn_id and abs(_delta) > 1e-9:
                 try:
                     from . import memory_v2
                     memory_v2.patch_turn(
@@ -1525,7 +1609,7 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
             if _is_v2 and _pf is not None:
                 # v2（2026-11-26）：只看 target（不再要求 cause==speaker），
                 # 吃 mood.observe 的实际位移 dv，由 profiles 做痕迹求和/三段式/巩固。
-                if (not _skip_update and _aff_qq
+                if (_reliable and _aff_qq
                         and abs(_dv_actual) >= 0.005):
                     try:
                         _new_aff = _pf.add_affinity_event(
@@ -1545,7 +1629,7 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                 #   · `dv` 项    = 她真的动了多少（`observe` 走出来的实际位移），
                 #                  走三段式，`|dv|≥0.30` 的尾部 = 一见钟情 / 心碎，能一次跳 0.36。
                 #   两项相加后乘人设/新鲜度/饱和 → 日常更慢，但突变性事件不会消失。
-                if (not _skip_update and _aff_qq and _cause == "speaker"
+                if (_reliable and _aff_qq and _cause == "speaker"
                         and (abs(_delta) >= 0.005 or abs(_dv_actual) >= 0.005)
                         and _pf is not None):
                     _cur_aff = float(_pf.get_affinity(_aff_qq))
@@ -1575,7 +1659,7 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                     except Exception as e:
                         logger.debug(f"[MOOD-JUDGE] 写好感失败: {type(e).__name__}: {e}")
             # ⑤ 好感名词：让模型参考档案给一个描述性说法（v1/v2 共用）
-            if _aff_qq and not _skip_update and _pf is not None:
+            if _aff_qq and _reliable and _pf is not None:
                 try:
                     _bw = str(res.get("bond_word") or "").strip()[:16]
                     if _bw:
@@ -1589,7 +1673,7 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
             # 所以 target=recipient 时记 B；target=other 时记第三人）。
             _rel_qq = (_tgt_qq if _target in ("speaker", "recipient", "other")
                        else "")
-            if _rel_qq and not _skip_update:
+            if _rel_qq and _reliable:
                 try:
                     from . import relationship
                     _rel_note = relationship.note_judge(
@@ -1600,7 +1684,9 @@ async def judge_and_store(session_key: str, words: str, ctx_lines=None, *,
                 except Exception as e:
                     logger.debug(f"[MOOD-JUDGE] 写关系失败: {type(e).__name__}: {e}")
         except Exception as e:
-            logger.debug(f"[MOOD-JUDGE] 写回失败: {type(e).__name__}: {e}")
+            # 2026-12-02：这里以前是 debug —— 上面那个 NameError 就是被它吞掉的，
+            # 表现是「判读日志正常、但心情值/好感一直不动」。写回失败必须看得见。
+            logger.warning(f"[MOOD-JUDGE] 写回失败: {type(e).__name__}: {e}")
         _LAST[key] = res
         _TRACE[key] = {"at": time.time(), "ok": True,
                        "word": res["word"], "delta": res.get("delta"),

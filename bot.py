@@ -27,9 +27,21 @@ _env_check()
 from services.config import NODE_COMPUTE, CODE_AGENT
 
 # 加载自研插件（NoneBot 只扫一层，不递归子目录）。
-# NODE_COMPUTE=0 时跳过「算力机专属」插件，让 plugins/third 里的现成插件接管
-# 同名指令（例如本机版 /画图、/唱歌）。
-_SKIP_WHEN_NO_NODE = {"draw", "song_cover"}
+# 2026-12-02：画图/翻唱改成「能力开关」：
+#   · 走 node（NODE_DRAW/NODE_COVER=1）→ 加载；
+#   · 走本地且配好了本地后端（LOCAL_COMFY_URL / LOCAL_COVER_CMD）→ 也加载；
+#   · 走本地但没配 → 跳过，让 plugins/third 里的现成插件接管同名指令。
+from services import capabilities as _caps
+
+_SKIP_WHEN_NO_NODE = set()
+if not _caps.use_node("draw"):
+    from services import local_draw as _ld0
+    if not _ld0.enabled():
+        _SKIP_WHEN_NO_NODE.add("draw")
+if not _caps.use_node("cover"):
+    from services import local_cover as _lc0
+    if not _lc0.enabled():
+        _SKIP_WHEN_NO_NODE.add("song_cover")
 # CODE_AGENT=harness 时，self_tools（自己写 Python 工具）整个不加载
 _SKIP_ALWAYS = {"self_tools"} if CODE_AGENT == "harness" else set()
 _PLUGIN_DIR = Path("plugins")
@@ -38,9 +50,10 @@ for _p in sorted(_PLUGIN_DIR.iterdir()):
         continue
     if not (_p / "__init__.py").exists():
         continue
-    if not NODE_COMPUTE and _p.name in _SKIP_WHEN_NO_NODE:
+    if _p.name in _SKIP_WHEN_NO_NODE:
         logger.info(
-            f"[BOOT] NODE_COMPUTE=0 → 跳过 plugins/{_p.name}（交给 plugins/third 的本机插件）")
+            f"[BOOT] 本地后端未就绪 → 跳过 plugins/{_p.name}"
+            f"（交给 plugins/third 的本机插件）")
         continue
     if _p.name in _SKIP_ALWAYS:
         logger.info(f"[BOOT] CODE_AGENT={CODE_AGENT} → 跳过 plugins/{_p.name}")

@@ -182,6 +182,38 @@ def load_recent(gid: str = "", limit: int = 30, days: int = 0) -> list:
     return out
 
 
+def recent_images(gid: str = "", qq: str = "", hours: float = 6.0,
+                  limit: int = 300) -> list:
+    """最近带图的对话（**新的在前**），给「她要看那张图」用。
+
+    为什么要有（2026-12-02 用户）：「她姐让她看图，她找不到这张图」。
+    以前只能拿 `vision_agent.last_image()`——那是**会话级**的，中间有人插了张图
+    就被覆盖，按人也找不到。
+
+    图片在 `data/images/{指纹}.jpg` 已经落盘，这里只返回记录；
+    调用方直接用本地文件（`Path(IMG_DIR).parent / rec["img"]`），**不用再下载 URL**
+    （QQ 的图片链接会过期）。
+    """
+    try:
+        rows = load_recent(gid=gid, limit=limit, days=2)
+    except Exception:
+        return []
+    since = time.time() - max(0.1, float(hours or 6.0)) * 3600
+    out = []
+    for r in reversed(rows):
+        try:
+            if float(r.get("ts") or 0) < since:
+                continue
+        except Exception:
+            continue
+        if not str(r.get("img") or ""):
+            continue
+        if qq and str(r.get("qq") or "") != str(qq):
+            continue
+        out.append(r)
+    return out
+
+
 def load_range(days: int = 7) -> list:
     """读最近 N 天的对话，按时间正序返回。"""
     out = []

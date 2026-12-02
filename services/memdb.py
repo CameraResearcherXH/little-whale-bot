@@ -312,12 +312,16 @@ def init() -> bool:
               impact INTEGER, direction TEXT,
               dv REAL, da REAL, dd REAL,
               confidence REAL, relevance REAL,
-              reason TEXT, msg_ids TEXT
+              reason TEXT, msg_ids TEXT,
+              -- 2026-12-02 弃权门：0 = 这次观测不可靠（只记流水，不进好感/刻痕）
+              reliable INTEGER DEFAULT 1
             );
             CREATE INDEX IF NOT EXISTS idx_mood_person
               ON mood_events(about_qq, direction, ts);
             """
         )
+        # 老库补列（建表是 IF NOT EXISTS，不会给已有表加字段）
+        _ensure_columns(c, "mood_events", {"reliable": "INTEGER DEFAULT 1"})
         fts = False
         try:
             c.executescript(
@@ -412,6 +416,24 @@ def _forget(now: float, last_hit: float, salience: float = 0.0,
 
 
 # ==================== 写入 ====================
+# 2026-12-01（用户：「这里记忆目录好像还是对话啊，不是我描述的事情概括类」）：
+# 目录行 = title，以前 title 兜底成 text[:30]，于是目录里全是「苏晓霜：哈哈表姐你就承认吧」。
+# 现在：
+#   · 调用方给 title（流水线的事实摘要 / 她自己记的 MEMO）→ 就用它；
+#   · 没给才退回正文**首行**（至少不带「这是你之前的回复：…」那半截）；
+#   · 顺手剥掉「（群号:123）」前缀和换行，目录里不出现元信息。
+_GROUP_PREFIX_RE = re.compile(r"^[（(]\s*群号\s*[:：]\s*\d+\s*[)）]\s*")
+
+
+def clean_title(title: str, text: str = "") -> str:
+    t = str(title or "").strip()
+    if not t:
+        t = str(text or "").strip().split("\n")[0]
+    t = _GROUP_PREFIX_RE.sub("", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t[:60]
+
+
 def remember(*, text: str, kind: str = "event", about_qq: str = "",
              tags=None, importance: float = 0.5, emotion_hit: bool = False,
              emotion_weight: float = 0.0, mood_word: str = "",
@@ -429,15 +451,26 @@ def remember(*, text: str, kind: str = "event", about_qq: str = "",
     _sal = float(salience) if salience is not None else max(0.0, min(1.0, _ew))
     _val = float(valence) if valence is not None else 0.0
     mid = uuid.uuid4().hex[:12]
-    toks = " ".join(tokenize(text))
     # 调用方显式给的 tags（如 weekly_apply 的 "weekly_check"）以前被丢掉了：
     # 这里只用了 tags_for() 自动派生，json 后端却会保留 → 两个后端行为不一致。
     _extra_tags = [("custom", str(t).strip()[:32], 1.0)
                    for t in (tags or []) if str(t).strip()]
+    # 2026-12-01：tokens 必须覆盖**全部结构化产物**，不能只切 detail。
+    # 以前 tokens=tokenize(text) → 12 万标签、心理活动全都没进召回，
+    # 只在打分时当乘数，等于白产（用户：「细化最详细，有用的一个没有」）。
+    _idx_tags = tags_for(text=text, about_qq=str(about_qq), gid=gid,
+                         kind=kind, mood_word=str(mood_word or ""),
+                         delta=delta, ts=now) + _extra_tags
+    # 只取高权重标签（≥0.8），防止弱标签把索引撑成噪音
+    _tag_words = " ".join(str(t) for t, _k, _w in _idx_tags
+                          if float(_w or 0) >= 0.8)[:400]
+    _title = clean_title(title, text)
+    toks = " ".join(tokenize(" ".join(
+        x for x in (text or "", _title or "", mind or "", _tag_words) if x)))
     row = {
         "id": mid, "turn_id": turn_id or None, "ts": now, "session": session,
         "gid": gid, "about_qq": str(about_qq), "kind": kind, "source": source,
-        "title": (title or text[:30]), "mind": mind, "detail": text,
+        "title": _title, "mind": mind, "detail": text,
         "mood_word": str(mood_word or "")[:20],
         "mood_value": None if mood_value is None else float(mood_value),
         "delta": None if delta is None else float(delta),
@@ -448,10 +481,19 @@ def remember(*, text: str, kind: str = "event", about_qq: str = "",
     with _LOCK:
         if turn_id:
             old = c.execute(
-                "SELECT id FROM memories WHERE turn_id=?", (turn_id,)
+                "SELECT id, title FROM memories WHERE turn_id=?", (turn_id,)
             ).fetchone()
             if old:
                 row["id"] = old["id"]
+                # 同一条消息会写两次（到达时 pending / 回复后 auto）：
+                # 后写的没带 title 时，**保留前一次已经写好的目录概括**，
+                # 否则 pending 的原话标题会把流水线摘要盖回去。
+                if not str(title or "").strip() and str(old["title"] or "").strip():
+                    row["title"] = clean_title(old["title"], text)
+                    toks = " ".join(tokenize(" ".join(
+                        x for x in (text or "", row["title"] or "",
+                                    mind or "", _tag_words) if x)))
+                    row["tokens"] = toks
                 c.execute(
                     """UPDATE memories SET ts=?, session=?, gid=?, about_qq=?, kind=?,
                        source=?, title=?, mind=?, detail=?, mood_word=?, mood_value=?,
@@ -469,10 +511,7 @@ def remember(*, text: str, kind: str = "event", about_qq: str = "",
                     "UPDATE memories SET storage_strength=max(storage_strength, ?), "
                     "retrieval_strength=max(retrieval_strength, ?) WHERE id=?",
                     (_store, _store, row["id"]))
-                _replace_tags(c, row["id"], tags_for(
-                    text=text, about_qq=row["about_qq"], gid=row["gid"],
-                    kind=row["kind"], mood_word=row["mood_word"],
-                    delta=row["delta"], ts=row["ts"]) + _extra_tags)
+                _replace_tags(c, row["id"], _idx_tags)
                 c.commit()
                 return row["id"]
         c.execute(
@@ -490,10 +529,7 @@ def remember(*, text: str, kind: str = "event", about_qq: str = "",
         _store = storage_strength_of(_sal, valence=_val)
         c.execute("UPDATE memories SET storage_strength=?, retrieval_strength=? "
                   "WHERE id=?", (_store, _store, mid))
-        _replace_tags(c, mid, tags_for(
-            text=text, about_qq=row["about_qq"], gid=row["gid"],
-            kind=row["kind"], mood_word=row["mood_word"],
-            delta=row["delta"], ts=row["ts"]) + _extra_tags)
+        _replace_tags(c, mid, _idx_tags)
         c.commit()
     return mid
 
@@ -1213,7 +1249,7 @@ def log_mood_event(*, ts=None, session: str = "", about_qq: str = "",
                    target: str = "", impact=None, dv: float = 0.0,
                    da: float = 0.0, dd: float = 0.0, confidence: float = 0.0,
                    relevance: float = 0.5, reason: str = "",
-                   msg_ids: str = "") -> str:
+                   msg_ids: str = "", reliable: int = 1) -> str:
     init()
     eid = uuid.uuid4().hex[:12]
     _dv = float(dv or 0.0)
@@ -1221,12 +1257,13 @@ def log_mood_event(*, ts=None, session: str = "", about_qq: str = "",
     with _LOCK:
         _conn().execute(
             "INSERT OR REPLACE INTO mood_events (id,ts,session,about_qq,target,"
-            "impact,direction,dv,da,dd,confidence,relevance,reason,msg_ids) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "impact,direction,dv,da,dd,confidence,relevance,reason,msg_ids,"
+            "reliable) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (eid, float(ts or time.time()), str(session), str(about_qq),
              str(target), impact, direction, _dv, float(da or 0.0),
              float(dd or 0.0), float(confidence or 0.0), float(relevance or 0.0),
-             str(reason or "")[:120], str(msg_ids or "")))
+             str(reason or "")[:120], str(msg_ids or ""),
+             1 if reliable else 0))
         _conn().commit()
     return eid
 

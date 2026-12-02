@@ -2,6 +2,10 @@
 
 > 服务器（QQ 机器人）不直接跑重活：画图、翻唱、语音合成、视频理解都交给
 > 「算力机」上的 `node.py`。两边通过 HTTP 任务队列通信。
+>
+> **2026-12-02：node 现在是可选的。** 不搭算力机也能跑：检索/复盘/画图/翻唱/语音
+> 都有本地替代，见 [deploy-local.md](deploy-local.md)。每个能力用
+> `NODE_DRAW/NODE_COVER/NODE_TTS/NODE_REFLECT…` 单独切 1（node）/0（本地）。
 
 ---
 

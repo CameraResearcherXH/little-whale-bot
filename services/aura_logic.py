@@ -301,6 +301,13 @@ def strip_protocol_residue(text: str) -> str:
     s = str(text or "")
     if not s:
         return s
+    # 2026-12-01：静默标签（工具名被写成文本）必须先剥掉，
+    # 否则整句带着心里话发到群里。成对的和自闭合的都处理。
+    s = re.sub(r"<\s*stay_silent\b[^>]*>.*?</\s*stay_silent\s*>", "",
+               s, flags=re.IGNORECASE | re.DOTALL)
+    s = re.sub(r"<\s*stay_silent\b[^>]*/>", "", s, flags=re.IGNORECASE)
+    if not s.strip():
+        return ""
     out, pos = [], 0
     while True:
         m = _PROTO_START_RE.search(s, pos)
@@ -558,9 +565,19 @@ def strip_markdown(text: str) -> str:
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
 
+# 2026-12-01 真机：模型没调 stay_silent 工具，而是把「静默」写成了文本标签，
+# 结果 `<stay_silent>没叫我，还是NSFW图，不凑热闹</stay_silent>` 整句当正文发到群里。
+# 这里两种写法都认：自闭合 `<stay_silent|reason="..."/>` 和成对标签。
+_SILENCE_TAG_RE = re.compile(
+    r"^\s*<\s*stay_silent\b[^>]*>(?:.*?</\s*stay_silent\s*>)?\s*$",
+    re.IGNORECASE | re.DOTALL)
+
+
 def is_silence(text: str) -> bool:
     t = str(text or "").strip()
-    return t in ("",) + _SILENCE_VARIANTS
+    if t in ("",) + _SILENCE_VARIANTS:
+        return True
+    return bool(_SILENCE_TAG_RE.match(t))
 
 # ================= [[FOCUS]] 回应对象 =================
 # 她回复时会标注自己在回哪一条（[[FOCUS|当前]] 或 [[FOCUS|3]]），

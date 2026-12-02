@@ -20,7 +20,7 @@ from pathlib import Path
 
 from nonebot import logger
 
-from . import agent_client, memory_v2, mood, profiles
+from . import agent_client, capabilities, memory_v2, mood, profiles
 
 JOURNAL_DIR = Path("data/journals")
 PROFILE_DIR = Path("data/profiles")
@@ -354,8 +354,14 @@ async def run_reflection(since_ts: float = None, *, post: bool = True,
     if not post:
         return {"ok": True, "bundle": bundle}
 
-    # HTTP 优先，不通自动退回任务队列（node.py 拉取）
-    data = await agent_client.reflection(bundle)
+    # 2026-12-02：NODE_REFLECT=0 → 直接走本地模型（同一份 REFLECT_INSTRUCTION）
+    if not capabilities.use_node("reflect"):
+        from . import local_reflect
+        logger.info("[REFLECT] 本地模式：用本机 provider 写日记")
+        data = await local_reflect.reflection(bundle)
+    else:
+        # HTTP 优先，不通自动退回任务队列（node.py 拉取）
+        data = await agent_client.reflection(bundle)
     if not data:
         # 两条通道都不通 → 只记录，绝不本地编造日记
         logger.warning("[REFLECT] ⚠️ 复盘失败：HTTP 与任务队列都没拿到结果")

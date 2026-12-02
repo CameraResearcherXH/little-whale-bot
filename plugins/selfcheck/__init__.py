@@ -406,6 +406,12 @@ async def c_mood(bot, ev, full):
 # ============================================================
 async def c_compute(bot, ev, full):
     try:
+        from services import capabilities as cap
+        if not cap.master():
+            return _r(OK, "本地模式（NODE_COMPUTE=0），不需要算力机")
+    except Exception:
+        pass
+    try:
         from plugins.tool_dispatcher import STATUS, HEARTBEAT_TIMEOUT
     except Exception as e:
         return _r(WARN, f"调度插件没加载（{type(e).__name__}）", "看启动日志")
@@ -476,8 +482,53 @@ async def c_vision_cfg(bot, ev, full):
 
 
 async def c_tts(bot, ev, full):
+    try:
+        from services import capabilities as cap
+        if not cap.use_node("tts"):
+            from services import local_tts
+            ok, why = cap.local_ready("tts")
+            if ok:
+                return _r(OK, f"本地 TTS：{local_tts.status_text().lstrip('· ')}")
+            return _r(WARN, f"本地 TTS 未就绪：{why}", "pip install edge-tts 或配 LOCAL_TTS_CMD")
+    except Exception:
+        pass
     local = os.getenv("USE_LOCAL_TTS", "true").lower() == "true"
     return _r(OK, f"{'本地 indextts（离线自动降 CosyVoice）' if local else '云端 CosyVoice'}")
+
+
+async def c_capabilities(bot, ev, full):
+    """能力开关总览：每一项走 node 还是本地、本地是否就绪。"""
+    try:
+        from services import capabilities as cap
+        rows = cap.summary()
+    except Exception as e:
+        return _r(BAD, f"{type(e).__name__}: {e}", "services/capabilities.py")
+    missing = [f"{r['name']}（{r['why']}）" for r in rows
+               if not r["node"] and not r["local_ready"]]
+    node_n = sum(1 for r in rows if r["node"])
+    txt = f"node {node_n}/{len(rows)} 项，本地 {len(rows) - node_n} 项"
+    if missing:
+        return _r(WARN, txt + "；未就绪：" + "、".join(missing[:4]),
+                  "看 docs/deploy-local.md；或把对应 NODE_* 改回 1")
+    return _r(OK, txt)
+
+
+async def c_quota(bot, ev, full):
+    """默认额度 / 本群 / 自己今天用了多少。"""
+    try:
+        from services import budget_guard as bg
+        from services import llm_usage as lu
+        if isinstance(ev, GroupMessageEvent):
+            session, gid = f"group_{ev.group_id}", str(ev.group_id)
+        else:
+            session, gid = f"private_{ev.user_id}", ""
+        parts = [f"默认 {int(bg.DEFAULT_QUOTA)}/群/人"]
+        if gid:
+            parts.append(f"本群 {lu.used_today_for(session=session)}/{int(bg.get_quota('group', gid))}")
+        parts.append(f"本人 {lu.used_today_for(qq=str(ev.user_id))}/{int(bg.get_quota('user', str(ev.user_id)))}")
+        return _r(OK, "｜".join(parts), "/token 看详情；/tokenadd 调整")
+    except Exception as e:
+        return _r(WARN, f"{type(e).__name__}: {e}", "")
 
 
 # ============================================================
@@ -515,11 +566,13 @@ GROUPS = [
         ("心情", c_mood),
     ]),
     ("🖥️ 算力与模型", [
+        ("能力开关", c_capabilities),
         ("算力机", c_compute),
         ("DeepSeek", c_deepseek),
         ("本地Qwen", c_local_llm),
         ("视觉配置", c_vision_cfg),
         ("语音", c_tts),
+        ("额度", c_quota),
     ]),
 ]
 

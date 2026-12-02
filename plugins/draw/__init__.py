@@ -316,9 +316,18 @@ async def _run_draw(bot: Bot, event: MessageEvent, mode: str, desc: str,
     if not draw_on():
         await bot.send(event, _draw_off_hint())
         return
-    if not _node_online():
+    # 2026-12-02：NODE_DRAW=0 → 直接调本机 ComfyUI，不要求算力机在线
+    from services import capabilities as _cap
+    _use_node = _cap.use_node("draw")
+    if _use_node and not _node_online():
         await bot.send(event, "😢 算力机画图服务离线，暂时画不了。")
         return
+    if not _use_node:
+        from services import local_draw as _ld
+        if not _ld.enabled():
+            await bot.send(event, "🖼️ 本地画图没配好：请在 .env 填 LOCAL_COMFY_URL"
+                                  "（本机 ComfyUI 地址），或把 NODE_DRAW 改回 1。")
+            return
     if event.user_id in _ACTIVE_USERS:
         await bot.send(event, "⏳ 你还有一张在画，等它出来再发下一张吧。")
         return
@@ -353,6 +362,43 @@ async def _run_draw(bot: Bot, event: MessageEvent, mode: str, desc: str,
     }
     if input_path is not None:
         payload["input"] = str(input_path)
+
+    # ---------- 本地模式：本机 ComfyUI ----------
+    if not _use_node:
+        async with _draw_semaphore:
+            _ACTIVE_USERS.add(event.user_id)
+            try:
+                if notify:
+                    await bot.send(event, "正在绘图，稍等哦" if mode == "txt2img"
+                                   else "正在以图绘图，稍等哦")
+                from services import local_draw as _ld
+                out_path = await _ld.run(
+                    mode, tags,
+                    image_path=str(input_path) if input_path is not None else "")
+                send_path = _compress_image(os.path.abspath(out_path))
+                try:
+                    await bot.send(event, MessageSegment.image(file=f"file://{send_path}"))
+                except Exception as e:
+                    if _is_send_timeout(e):
+                        logger.warning(f"[DRAW] 发图超时（图稍后到达）: {type(e).__name__}")
+                    else:
+                        logger.error(f"[DRAW] 发图失败: {e}")
+                        await bot.send(event, "😢 图画好了，但发图失败，稍后再试。")
+            except Exception as e:
+                logger.warning(f"[DRAW] 本地画图失败: {type(e).__name__}: {e}")
+                try:
+                    await bot.send(event, f"画失败了：{e}")
+                except Exception:
+                    pass
+            finally:
+                _ACTIVE_USERS.discard(event.user_id)
+                if input_path is not None and str(input_path).startswith(str(TEMP_DRAW)) \
+                        and Path(input_path).exists():
+                    try:
+                        Path(input_path).unlink()
+                    except Exception:
+                        pass
+        return
 
     async with _draw_semaphore:
         _ACTIVE_USERS.add(event.user_id)
@@ -549,8 +595,14 @@ def _tool_ready() -> str:
         return "画图功能现在被关了，别答应对方，直接说现在画不了。"
     if not draw_on():
         return "画图现在被关了（主人关的），别答应对方，直接说现在画不了。"
-    if not _node_online():
-        return "算力机画图服务离线，暂时画不了，直接跟对方说现在画不了。"
+    from services import capabilities as _cap0
+    if _cap0.use_node("draw"):
+        if not _node_online():
+            return "算力机画图服务离线，暂时画不了，直接跟对方说现在画不了。"
+    else:
+        from services import local_draw as _ld0
+        if not _ld0.enabled():
+            return "本地画图没配好（LOCAL_COMFY_URL），直接跟对方说现在画不了。"
     return ""
 
 
