@@ -1019,7 +1019,10 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
             arrow = f" → {to}" if to else " → 大家"
             body = str(m.get("text") or "").strip()
             if body:
-                lines.append(f"  {who}{arrow}：{body[:70]}")
+                # 2026-12-02 真机：15 分钟前的「发烧」被当成「他刚说」，
+                # 于是她对着戳一戳回「发烧了还手这么勤快」。每条带上相对时间，
+                # 模型才能看出哪些是旧话题。
+                lines.append(f"  [{_ago(m.get('ts') or 0)}] {who}{arrow}：{body[:70]}")
             if _to_is_bot(m, bot_qq) or (
                 not m.get("is_bot") and any(n and n in body for n in names)
             ):
