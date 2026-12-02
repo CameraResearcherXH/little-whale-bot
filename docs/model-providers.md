@@ -83,40 +83,57 @@ ROLEPLAY_PROVIDER=my
 - 短 JSON（90 token）不会空正文；
 - 延迟约 4~5s（单次 20~30 字回复）。
 
-推荐映射（省主聊天 + 判读的钱，识图仍用 qwen）：
+**测试结论（2026-12-02）：**
+
+| key / 端点 | 分组 | 可用模型 |
+|---|---|---|
+| 旧 key + `api.jie-shu.com` | `codex稳定高质` | `gpt-6*` / `gpt-image-*`；`deepseek-flash` 无渠道 |
+| 新 key + `api.jie-shu.com` | `mistral分组` | `deepseek-v4-1-flash-1017`、`zai-glm-5`、`zai-glm-5-3` |
+| 旧/新 key + `hk.jie-shu.com` | 香港 Mistral 端点 | `/v1/models` 为空；`deepseek-flash` / `gpt-6*` 都不可用 |
+
+**最终线上配置（新 key，国内端点，deepseek flash 等价模型）：**
 
 ```ini
 PROVIDER_JIESHU_BASE_URL=https://api.jie-shu.com/v1
 PROVIDER_JIESHU_API_KEY=sk-xxx
-PROVIDER_JIESHU_MODEL=gpt-6-sol
+PROVIDER_JIESHU_MODEL=deepseek-v4-1-flash-1017
 
 ROLEPLAY_PROVIDER=jieshu
-ROLEPLAY_MODEL=gpt-6.2-sol
+ROLEPLAY_BASE_URL=https://api.jie-shu.com/v1
+ROLEPLAY_MODEL=deepseek-v4-1-flash-1017
 
 JUDGE_PROVIDER=jieshu
-JUDGE_MODEL=gpt-6-sol
+JUDGE_MODEL=deepseek-v4-1-flash-1017
 AUDIT_PROVIDER=jieshu
-AUDIT_MODEL=gpt-6-sol
+AUDIT_MODEL=deepseek-v4-1-flash-1017
 CONV_STATE_PROVIDER=jieshu
-CONV_STATE_MODEL=gpt-6-sol
+CONV_STATE_MODEL=deepseek-v4-1-flash-1017
 EXPRESSION_PROVIDER=jieshu
-EXPRESSION_MODEL=gpt-6-sol
+EXPRESSION_MODEL=deepseek-v4-1-flash-1017
 PROFILE_PROVIDER=jieshu
-PROFILE_MODEL=gpt-6-sol
+PROFILE_MODEL=deepseek-v4-1-flash-1017
 REFEREE_PROVIDER=jieshu
-REFEREE_MODEL=gpt-6-sol
+REFEREE_MODEL=deepseek-v4-1-flash-1017
 
-# 识图保持 qwen3-vl-plus（中转站视觉可用，但中文 OCR/动漫识图未做对比）
+# 识图保持 qwen3-vl-plus（deepseek-v4-1-flash 也能读图，但中文 OCR/动漫识图未对比）
 VISION_PROVIDER=qwen
 VISION_MODEL=qwen3-vl-plus
 ```
 
+实测 `deepseek-v4-1-flash-1017`：
+
+- 中文角色扮演可用，单次 20~30 字回复约 1.5~2.7s；
+- 支持 **function calling**、**JSON mode**、**图片输入**；
+- `max_tokens=4000` 正常，`reasoning_tokens=0`（不会像 flash 那样吃正文）；
+- 短 JSON（90 token）不会空正文。
+
 注意：
 
-1. `ROLEPLAY_BASE_URL` 如果原来写着别家，要一起改成中转站地址（角色级 BASE_URL 优先于 provider）。
-2. 中转站模型名会变，换之前先 `GET /v1/models` 确认。
-3. 中转站免费额度用完后，把 `*_PROVIDER` 改回 `deepseek` / `qwen` 即可回滚，不用改代码。
-4. 不要把这把 key 写进仓库/文档；只放 `.env`。
+1. 换之前先 `GET /v1/models` 确认模型名；NewAPI 的「分组」决定你能看到哪些模型。
+2. 中转站免费额度用完后，把 `*_PROVIDER` 删掉/改回 `deepseek` 即可回滚，不用改代码。
+3. 不要把 key 写进仓库/文档；只放 `.env`。
+4. `hk.jie-shu.com` 不是「香港直连的同一个池子」，它当前是独立的 Mistral 端点，
+   且没有可用模型；不能拿 `api.jie-shu.com` 的 key 去调 `deepseek-flash`。
 
 ## 4. key 从哪来
 
