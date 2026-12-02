@@ -93,6 +93,9 @@ DEFAULTS = {
     'ROLEPLAY_MAX_TOKENS': 4000,
     'LLM_DEFAULT_MAX_TOKENS': 800,
     'LLM_MAX_TOKENS': 0,
+    # 主聊天 / 写歌单次 HTTP 请求超时（秒）。2026-12-02：60s 偶发不够，
+    # 中转站抖一下就直接吐「网有点慢」兜底话术；实测正常 7~20s，90s 只兜真卡住。
+    'LLM_HTTP_TIMEOUT': 90.0,
     'AGENT_REFLECT_QUEUE_TIMEOUT': 600.0,
     'AGENT_REFLECT_TIMEOUT': 180.0,
     # ---------- 部署模式 / 本地兜底（2026-12-02）----------
@@ -661,6 +664,7 @@ DOCS = {
     'ROLEPLAY_MAX_TOKENS': '主聊天单次输出 token 上限（默认 4000，含 thinking；推理模型别低于 4000）',
     'LLM_DEFAULT_MAX_TOKENS': '其它角色（判读/审核/表达…）默认输出 token 上限',
     'LLM_MAX_TOKENS': '全局输出 token 覆盖（>0 时压过各角色默认；0=不覆盖）',
+    'LLM_HTTP_TIMEOUT': '主聊天/写歌请求超时（秒）。实测 24k 输入 prefill 1.2s、生成 4000 tokens≈30s；90 含工具轮余量',
     'AGENT_REFLECT_QUEUE_TIMEOUT': '算力机反思任务排队超时（秒）',
     'AGENT_REFLECT_TIMEOUT': '算力机反思任务执行超时（秒）',
     'API_USAGE_KEEP_DAYS': '旧版用量记录保留天数',
@@ -992,6 +996,7 @@ FILES = {
     'ROLEPLAY_MAX_TOKENS': 'services/providers.py',
     'LLM_DEFAULT_MAX_TOKENS': 'services/providers.py',
     'LLM_MAX_TOKENS': 'services/providers.py',
+    'LLM_HTTP_TIMEOUT': 'services/llm.py',
     'AGENT_REFLECT_QUEUE_TIMEOUT': 'services/agent_client.py',
     'AGENT_REFLECT_TIMEOUT': 'services/agent_client.py',
     'API_USAGE_KEEP_DAYS': 'services/api_usage.py',

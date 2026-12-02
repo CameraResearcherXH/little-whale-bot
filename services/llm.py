@@ -42,6 +42,11 @@ VISION_TAG = "[图片识别结果]"
 #   · GLM / Qwen 没有 low 档 → 直接关思考（最快，避免超时）
 # 取值：low（默认）/ medium / high / off（一律关）/ auto（不注入）
 REASONING_EFFORT = (os.getenv("REASONING_EFFORT", "low") or "low").strip().lower()
+
+# 单次 HTTP 请求超时（秒）。2026-12-02：线上 60s 偶发不够 —— 中转站抖一下就直接吐
+# 「网有点慢」兜底话术。实测正常 9000 字 prompt + 1100 tokens 只要 7~20s，
+# 所以 60→90 只影响「真卡住」的那一次，正常回复速度不变。
+LLM_HTTP_TIMEOUT = tuning.f("LLM_HTTP_TIMEOUT")
 _REASONING_MODEL_HINTS = (
     "reasoner", "-r1", "r1-", "qwq", "o1", "o3", "o4",
     "thinking", "flash", "deepseek-v4",
@@ -2911,7 +2916,7 @@ async def call_llm(
         payload = {"model": ROLEPLAY_MODEL, "messages": msgs,
                    "temperature": 1.2,
                    ROLEPLAY_MAX_TOKENS_FIELD: min(500, ROLEPLAY_MAX_TOKENS)}
-        kwargs = {"timeout": 60}
+        kwargs = {"timeout": LLM_HTTP_TIMEOUT}
         if PROXY: kwargs["proxy"] = PROXY
         async with httpx.AsyncClient(**kwargs) as client:
             r = await client.post(f"{ROLEPLAY_BASE_URL}/chat/completions",
@@ -3506,7 +3511,7 @@ async def call_llm(
                 f"{'，推理模型已注入' if _reasoning_payload() else '，普通模型不注入'}）...")
     headers = {"Authorization": f"Bearer {ROLEPLAY_API_KEY}",
                "Content-Type": "application/json"}
-    kwargs = {"timeout": 60}
+    kwargs = {"timeout": LLM_HTTP_TIMEOUT}
     if PROXY: kwargs["proxy"] = PROXY
 
     # soft 档（用到日预算 90%）：提醒她「这轮说完就休息」——

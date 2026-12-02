@@ -33,7 +33,7 @@
 | 主动私聊 | 17 |
 | 安静 / 破冰 | 6 |
 | 提示词 | 8 |
-| 模型调用 | 21 |
+| 模型调用 | 22 |
 | 用量监测 | 4 |
 | 回复审核 | 14 |
 | 表达 / 语气 | 7 |
@@ -43,7 +43,7 @@
 | 世界书 | 4 |
 | 安全 / 工具 | 10 |
 | 其他 | 150 |
-| **合计** | **526** |
+| **合计** | **527** |
 
 ## 回复 / 限流 / 主动插话
 
@@ -357,6 +357,7 @@
 | `HIST_LONG_AT` | `150` | 历史里超过多少字算长消息 | `services/llm.py` |
 | `HIST_TOTAL_BUDGET` | `3000` | 历史总字数预算 | `services/llm.py` |
 | `LIBRARY_COOLDOWN` | `600` | 同一梗/素材的冷却时间（秒） | `services/llm.py` |
+| `LLM_HTTP_TIMEOUT` | `90` | 主聊天/写歌请求超时（秒）。实测 24k 输入 prefill 1.2s、生成 4000 tokens≈30s；90 含工具轮余量 | `services/llm.py` |
 | `LLM_TRACE_KEEP_DAYS` | `7` | 模型调用 trace 保留天数 | `services/llm.py` |
 | `LLM_TRACE_MAX_CHARS` | `60000` | 单条 trace 最大字符数 | `services/llm.py` |
 | `LOCAL_MEMORY_DAYS` | `30` | 本地记忆回溯天数 | `services/llm.py` |

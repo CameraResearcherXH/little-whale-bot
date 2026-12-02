@@ -2,6 +2,17 @@
 
 ## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
 
+- **主聊天 HTTP 超时 60s → 90s（可配 `LLM_HTTP_TIMEOUT`）**：
+  2026-12-02 线上出现一次「网有点慢，我重新想想」兜底，查日志是
+  `[LLM] ❌ 云端请求失败（timeout）` 正好卡在 60s（中转站偶发抖动，不是 NapCat 发送超时）。
+  实测同一中转站（deepseek-v4-1-flash-1017）：
+  - **24k tokens 输入 prefill = 1.1~1.4s**（24k 是 prompt 拼装的理论上限，实际很难到）；
+  - **24k 输入 + 2008 tokens 输出 = 14.3s**（约 140 tok/s，折合 4000 tokens ≈ 30s）；
+  - **2k 图片识别 = 1~3s**（1568px/2048px 都是；首次冷启动 19.9s，之后正常）。
+  所以正常回复速度不变，90s 是「24k+4000 最坏 30s」的 3 倍余量，还能兜住工具轮
+  和偶发抖动。`services/llm.py` 的主聊天与写歌请求都改成读
+  `tuning.f("LLM_HTTP_TIMEOUT")`（默认 90）。图片识别本身不占主 LLM 超时，
+  不需要额外加延时；VISION_TIMEOUT 保持 60（实测 1~3s，冷启动 20s）。
 - **`.env.example` 不再「全部清空」**（用户：「全清空让用户怎么活，只清 qq 号和 api key 就好了」）：
   `scripts/make_dist.py` 改为以现有模板为骨架、用线上 `.env` 覆盖，**只清 QQ 号 / API key**；
   空值自动回填 `core/tuning.py` 的 `DEFAULTS` 或代码里 `os.getenv` 的字面量默认
