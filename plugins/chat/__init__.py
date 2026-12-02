@@ -5552,6 +5552,18 @@ async def _session_worker(bot: Bot, session_key: str):
                             + "\n（这条只是叫了你一声，没说要聊什么。"
                             "**别接着上面的旧话题往下聊**；回一句轻的："
                             "问他想干嘛 / 换个话题 / 撒个娇都行。）")
+                # 2026-12-02 用户：「延迟太久了，其他人误认为叫他们了」。
+                # 段尾消息距今超过 8 秒 → 群里已经刷过去了，不引用就看不出在回谁。
+                try:
+                    _lag_s = time.time() - float(
+                        (_seg_records[-1] or {}).get("ts") or 0)
+                except Exception:
+                    _lag_s = 0.0
+                if session_key.startswith("group") and _lag_s >= 8.0:
+                    text = (str(text or "")
+                            + f"\n（这条已经过去 {int(_lag_s)} 秒，群里可能刷过去了。"
+                            "回的时候**必须**用 `<reply:消息号>` 引你真正在回的那条，"
+                            "不然大家看不出你在回谁。）")
                 _gid_s = str(getattr(ev, "group_id", "") or "")
                 # 👇 上下文和判心情**同源同条数**（用户 2026-11-22）：
                 #    都读 group_scene 里「收发件人标签处理过的历史」，
@@ -6839,6 +6851,13 @@ async def _session_worker(bot: Bot, session_key: str):
                         # 这一轮其实在回更早的「在开会」，系统却把最后那张图自动引上了。
                         # 标一下「这条引用是图」，等下只有正文真在说图时才用。
                         _auto_is_media = True
+                elif (_is_group and _last_mid
+                        and locals().get("_lag_s", 0.0) >= 8.0):
+                    # 2026-12-02 用户：「延迟太久了，其他人误认为叫他们了」。
+                    # 段尾已经过去 8 秒以上、模型又没写 <reply:> → 兜底引段尾，
+                    # 至少让人看出在回哪条（不引比引错更难排查）。
+                    _auto_rid = _last_mid
+                    _auto_call = str(_last_row.get("name") or "")
                 _quote_left = bool(_auto_rid)
             except Exception:
                 _auto_rid, _quote_left = "", False
