@@ -289,6 +289,66 @@ def _gid_of(session: str) -> str:
     return k[len("group_"):] if k.startswith("group_") else ""
 
 
+# ---------- 主人 / 白名单（2026-12-02）----------
+def _owner() -> str:
+    """主人 QQ。多级兜底：access（nonebot 已初始化时）→ driver → env。
+
+    2026-12-02：`access.OWNER_QQ` 是模块导入时算的一次，若导入早于 nonebot
+    driver 初始化会为空 → 主人豁免失效。这里每次都重新取，并兜底解析 SUPERUSERS。
+    """
+    try:
+        from . import access
+        o = str(access.OWNER_QQ or "").strip()
+        if o:
+            return o
+    except Exception:
+        pass
+    try:
+        from nonebot import get_driver
+        supers = get_driver().config.superusers
+        if supers:
+            return str(next(iter(supers))).strip()
+    except Exception:
+        pass
+    o = os.getenv("OWNER_QQ", "").strip()
+    if o:
+        return o
+    raw = (os.getenv("SUPERUSERS", "") or "").strip()
+    if raw:
+        try:
+            import json as _j
+            arr = _j.loads(raw)
+            if isinstance(arr, list) and arr:
+                return str(arr[0]).strip()
+        except Exception:
+            for x in raw.strip("[]").split(","):
+                x = x.strip().strip("\"'")
+                if x:
+                    return x
+    return ""
+
+
+def _is_owner(qq: str) -> bool:
+    o = _owner()
+    return bool(o) and str(qq or "").strip() == o
+
+
+def whitelist(scope: str) -> set:
+    """`.env` 白名单：群 = ALLOWED_GROUPS，人 = ALLOWED_PRIVATE。"""
+    key = "ALLOWED_GROUPS" if str(scope) == "group" else "ALLOWED_PRIVATE"
+    return {x.strip() for x in (os.getenv(key, "") or "").split(",") if x.strip()}
+
+
+def in_whitelist(scope: str, key: str) -> bool:
+    """群 / 人是否在白名单里；主人永远算在内。"""
+    k = str(key or "").strip()
+    if not k:
+        return False
+    if str(scope) == "user" and _is_owner(k):
+        return True
+    return k in whitelist(scope)
+
+
 def scope_state(session: str = "", qq: str = "") -> dict:
     """这个群 / 这个人今天到哪一档。
 
@@ -297,6 +357,11 @@ def scope_state(session: str = "", qq: str = "") -> dict:
       "used": 0, "limit": 0}`
     """
     from . import llm_usage as _lu
+    # 主人不限额（2026-12-02 用户：「主人也不限制，但用量也要被统计」）。
+    # 这里只影响刹车；用量统计在 llm_usage 里照常按 qq/session 记。
+    if qq and _is_owner(qq):
+        return {"state": "off", "scope": "owner", "key": str(qq),
+                "used": int(_lu.used_today_for(qq=str(qq))), "limit": 0}
     best = {"state": "off", "scope": "", "key": "", "used": 0, "limit": 0}
     rank = {"off": 0, "ok": 1, "soft": 2, "rest": 3}
 
@@ -343,6 +408,8 @@ def notify_quota(session: str, qq: str, st: dict) -> bool:
         return False
     scope = str(st.get("scope") or "")
     key = str(st.get("key") or "")
+    if scope == "user" and _is_owner(key):
+        return False          # 主人不限额，也就不存在「用尽」
     if not claim(f"quota_{scope}", key):
         return False
     try:
@@ -379,8 +446,9 @@ def quota_text(session: str = "", qq: str = "", is_owner: bool = False) -> str:
     gid = _gid_of(session)
     lines = [f"▍token 额度（{_today()}）"]
     if DEFAULT_QUOTA > 0:
-        lines.append(f"· 默认：每个群 / 每个人 {int(DEFAULT_QUOTA)} tokens/天"
-                     f"（可用 /tokenadd 单独调整）")
+        lines.append(f"· 默认：白名单内每个群 / 每个人 {int(DEFAULT_QUOTA)} tokens/天"
+                     f"（主人不限，但用量照常统计）")
+        lines.append("· 用尽会私聊主人提醒；群里不提示")
 
     def _row(label, used, limit, explicit=None):
         if explicit is False and DEFAULT_QUOTA > 0:
@@ -400,8 +468,10 @@ def quota_text(session: str = "", qq: str = "", is_owner: bool = False) -> str:
                           get_quota("group", gid),
                           explicit=_quota_raw("group", gid) is not None))
     if qq:
-        lines.append(_row("你自己", _lu.used_today_for(qq=qq),
-                          get_quota("user", qq),
+        _me_owner = _is_owner(qq)
+        lines.append(_row("你自己" + ("（主人，不限）" if _me_owner else ""),
+                          _lu.used_today_for(qq=qq),
+                          0 if _me_owner else get_quota("user", qq),
                           explicit=_quota_raw("user", qq) is not None))
     if is_owner:
         gs = d.get("groups") or {}

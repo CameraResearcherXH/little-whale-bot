@@ -2,6 +2,14 @@
 
 ## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
 
+- **额度规则定稿（2026-12-02 用户）**：「总量不限制、主人不限制、白名单群/人各 100w、用尽私聊主人」：
+  - 线上 `LLM_DAILY_BUDGET=0`：全局只统计不刹车（`budget_guard.state()` 返回 off）；
+  - `budget_guard.scope_state()` 开头判主人：`OWNER_QQ` 直接返回 off（**用量照常记进
+    `llm_usage` 的 `qq` 列**，`/token` 显示「主人，不限」）；
+  - `/tokenadd` 只能给 `ALLOWED_GROUPS` / `ALLOWED_PRIVATE` 白名单内的群/人设额度，
+    不在名单直接拒绝（主人自己永远算在白名单）；
+  - 修 `_quota_notify` 的 bot 获取：以前从 `TOOL_CTX["bot"]` 取，但那里从未赋值 →
+    通知只打日志、主人收不到；现在 `nonebot.get_bot()` 兜底，群/人用尽能真私聊到主人。
 - **主聊天 HTTP 超时 60s → 90s（可配 `LLM_HTTP_TIMEOUT`）**：
   2026-12-02 线上出现一次「网有点慢，我重新想想」兜底，查日志是
   `[LLM] ❌ 云端请求失败（timeout）` 正好卡在 60s（中转站偶发抖动，不是 NapCat 发送超时）。

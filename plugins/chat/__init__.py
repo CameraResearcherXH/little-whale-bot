@@ -3397,7 +3397,13 @@ early_observe = on_message(priority=1, block=False)
 
 
 @early_observe.handle()
-async def _early_observe_handler(event: MessageEvent):
+async def _early_observe_handler(bot: Bot, event: MessageEvent):
+    # 额度用尽要私聊主人：主链路 call_llm 没有 bot 参数，这里顺手放进 TOOL_CTX。
+    # （2026-12-02：以前 TOOL_CTX["bot"] 从未赋值，通知只打日志发不出去。）
+    try:
+        llm_mod.TOOL_CTX["bot"] = bot
+    except Exception:
+        pass
     try:
         await _early_observe(event)
     except Exception as e:
@@ -3662,11 +3668,22 @@ _TOKENADD_USAGE = (
 def _quota_notify(text: str):
     """额度用尽 → **只私聊主人**（群里一个字都不说）。返回协程，由 budget_guard 调度。"""
     try:
-        from services import access as _acc
-        owner = str(_acc.OWNER_QQ or "")
+        from services import budget_guard as _bg
+        owner = str(_bg._owner() or "")
+        if not owner:
+            logger.info("[BUDGET] 通知主人跳过（OWNER_QQ 未配置）")
+            return None
         bot = llm_mod.TOOL_CTX.get("bot")
-        if not owner or bot is None:
-            logger.info(f"[BUDGET] 通知主人跳过（owner={bool(owner)} bot={bool(bot)}）")
+        if bot is None:
+            # TOOL_CTX 只在主链路里才有 bot；额度通知也可能从旁路触发。
+            # 2026-12-02 修：以前这里永远是 None → 通知只打日志，主人收不到。
+            try:
+                from nonebot import get_bot
+                bot = get_bot()
+            except Exception:
+                bot = None
+        if bot is None:
+            logger.warning("[BUDGET] 通知主人失败：没有可用 bot")
             return None
         return bot.send_private_msg(user_id=int(owner), message=text)
     except Exception as e:
@@ -3723,6 +3740,12 @@ async def _tokenadd_cmd(event: MessageEvent, arg=CommandArg()):
     if scope:
         if not str(key).isdigit():
             await tokenadd_cmd.finish("群号 / QQ 要是数字。\n" + _TOKENADD_USAGE)
+        # 2026-12-02：只能给白名单内的群 / 人设额度（主人自己不受限）
+        if not budget_guard.in_whitelist(scope, key):
+            _wl = "ALLOWED_GROUPS" if scope == "group" else "ALLOWED_PRIVATE"
+            await tokenadd_cmd.finish(
+                f"{'群' if scope == 'group' else '人'} {key} 不在 {_wl} 白名单里。\n"
+                f"先把 {'群号' if scope == 'group' else 'QQ'} 加进 .env 的 {_wl}，再设额度。")
         budget_guard.set_quota(scope, key, n)
         what = "群" if scope == "group" else "人"
         if n == 0:

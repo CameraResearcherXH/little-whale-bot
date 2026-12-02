@@ -10,15 +10,24 @@
 
 | 层 | 存在哪 | 谁设 | 到顶行为 |
 |---|---|---|---|
-| **全局**（老逻辑） | `.env: LLM_DAILY_BUDGET` + `data/budget_extra.json`（`/tokenadd N` 追加） | 主人 | soft 加一句提示；rest 每个会话当天第一次回固定话术，之后静默 |
+| **全局**（老逻辑） | `.env: LLM_DAILY_BUDGET`（**线上 0 = 不限制总量，只统计**）+ `data/budget_extra.json`（`/tokenadd N` 追加） | 主人 | 配了正数才会 soft/rest；0 = 永远不刹车 |
 | **群** | 默认 `LLM_QUOTA_DEFAULT`（100w）；覆盖写 `data/budget_quota.json` → `groups{群号: tokens}` | 默认值 / 主人 | **群里一个字都不说**；只私聊主人一次 |
 | **人** | 默认 `LLM_QUOTA_DEFAULT`（100w）；覆盖写 `data/budget_quota.json` → `users{QQ: tokens}` | 默认值 / 主人 | 这个人的消息不触发回复；只私聊主人一次 |
+| **主人** | 不写额度文件 | —— | **永不限额**；用量照常记进 `llm_usage`（`qq` 列），`/token` 里显示「主人，不限」 |
 
-**默认额度（2026-12-02 用户追加）**：「每天每个群和人默认用量 100w，可以单独增加。」
-`LLM_QUOTA_DEFAULT=1000000`；没单独设置的群/人直接套这个默认值，不用逐个配。
+**默认额度（2026-12-02 用户追加）**：「每天每个群和每个 env 白名单私聊人分配 100w，可以单独增加。」
+`LLM_QUOTA_DEFAULT=1000000`；白名单（`ALLOWED_GROUPS` / `ALLOWED_PRIVATE`）内没单独设置的
+群/人直接套这个默认值，不用逐个配。`/tokenadd` 只能给白名单内的目标设额度。
 
-判定顺序（`budget_guard.scope_state`）：群 → 人 → 全局，取**最严重**的一档。
+**总量不限制（2026-12-02 用户追加）**：「总量的 token add 可以不限制了」——
+线上 `LLM_DAILY_BUDGET=0`：全局只统计、不刹车；额度只按群/人（各 100w）生效。
+
+判定顺序（`budget_guard.scope_state`）：**主人直接 off** → 群 → 人 → 全局，取**最严重**的一档。
 `rest` 才拦；`soft` 只记录，不拦（按群/人暂时没有 soft 话术，避免群里突然冒出"额度"字样）。
+
+**通知主人**：群/人用尽时 `budget_guard.notify_quota()` 私聊主人一次（每 scope+key 每天一次），
+群里不提示。2026-12-02 修了一个 bug：以前通知器从 `TOOL_CTX["bot"]` 取 bot，但那里从来没被赋值
+→ 只打日志、主人收不到；现在用 `nonebot.get_bot()` 兜底。
 
 `data/budget_quota.json` 的三种取值：
 
