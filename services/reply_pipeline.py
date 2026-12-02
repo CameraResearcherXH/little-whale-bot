@@ -27,7 +27,7 @@ import json
 import os
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 from core import tuning
@@ -183,6 +183,56 @@ def strip_visual_blocks(text: str) -> str:
 
 # 记忆「旧背景」补位：主路命中太少（题面短）时才多查一路 —— 用上一段的
 # 压缩 brief（总结 + 她回了什么）当检索词。结果只作背景，标注「别主动提」。
+# ---------- 记忆召回补充（2026-12-02）----------
+# 真机：谐音梗题问了 5 次都答错。长 query 把 BM25 分数稀释，正确答案
+# （「强扭的瓜不甜（补天）」只含「补天」一个词）被挤出前 4，召回的全是
+# 她之前答错的「五彩石」。这里用高频 bigram 补一路，再让「纠正句」优先。
+_FIX_RE = re.compile(
+    r"不对|错了|错啦|正确答案|答案是|其实是|应该是|是因为"
+    r"|因为.{0,12}(不甜|补天)")
+_STOP_BIGRAM = {"什么", "怎么", "时候", "的是", "用的", "一个", "这个",
+                "那个", "下一", "一题", "是不", "不是", "可以", "我们",
+                "你还", "记得", "告诉", "说说"}
+
+
+def _top_terms(text: str, k: int = 2) -> list:
+    """取 query 里出现频次最高的 2 字词（长 query 的补充召回用）。
+
+    优先「重复出现的词」（谐音梗题里「补天」会出现两次），没有再按顺序补。
+    """
+    s = re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(text or ""))
+    grams = [s[i:i + 2] for i in range(max(0, len(s) - 1))]
+    c = Counter(w for w in grams if w not in _STOP_BIGRAM)
+    k = max(1, int(k))
+    out = [w for w, n in c.most_common() if n >= 2][:k]
+    if len(out) < k:
+        out += [w for w, _ in c.most_common() if w not in out][:k - len(out)]
+    return out
+
+
+def _merge_hits(primary: list, extra: list) -> list:
+    seen, out = set(), []
+    for h in list(primary or []) + list(extra or []):
+        key = str(h.get("id") or "") or str(h.get("text") or "")[:60]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(h)
+    return out
+
+
+def _rank_hits(hits: list, terms: list) -> list:
+    """纠正句（不对/错了/正确答案）优先，其次按关键词重合度。"""
+    def _key(h):
+        # 只用正文：summary 是 LLM 概括，可能把两条话题混在一起
+        # （真机：伊甸园那条 summary 混进了「女娲补天」，把正确答案挤掉）。
+        t = str(h.get("text") or h.get("text_full") or "")
+        fix = 1 if _FIX_RE.search(t) else 0
+        overlap = sum(1 for w in terms if w and w in t)
+        return (-fix, -overlap)
+    return sorted(list(hits or []), key=_key)
+
+
 BG_TRIGGER = 2
 BG_HITS = 2
 
@@ -619,6 +669,35 @@ async def build(
                                   limit=(_ld.EVIDENCE if _long else 4),
                                   speaker_qq=speaker_qq, gid=gid),
                 min(3.0, left()), default=[]) or []
+            # 2026-12-02 真机：谐音梗题问了 5 次都答错 —— 长 query 会稀释 BM25，
+            # 正确答案（「强扭的瓜不甜/补天」只含「补天」一个词）被挤出前 4，
+            # 召回到的全是她之前答错的「五彩石」记录。
+            # 补救：用 query 的高频 bigram 再召回一路，合并后「纠正句」优先。
+            if not _long and len(str(query)) >= 8:
+                try:
+                    _terms = _top_terms(query, 3)
+                    if _terms:
+                        async def _extra_recall():
+                            out = []
+                            for _t in _terms:
+                                try:
+                                    out.extend(await asyncio.to_thread(
+                                        memory_v2.recall, _t, limit=5,
+                                        speaker_qq=speaker_qq, gid=gid,
+                                        mark_hit=False) or [])
+                                except Exception:
+                                    pass
+                            return out
+                        _extra = await asyncio.wait_for(
+                            _extra_recall(), timeout=min(1.8, left())) or []
+                        if _extra:
+                            _hits = _rank_hits(
+                                _merge_hits(_hits, _extra), _terms)[:5]
+                            logger.info(
+                                f"[PIPE] 记忆补充召回 {' '.join(_terms)} → "
+                                f"{len(_hits)} 条（纠正句优先）")
+                except Exception as e:
+                    logger.debug(f"[PIPE] 记忆补充召回跳过: {type(e).__name__}: {e}")
             # 题面太短（主路 0~1 条）时，用上一段的压缩 brief 补一路背景召回。
             # 只补词、不改主路覆盖率；命中标记 bg，prompt 里只能当背景，不许主动提。
             # 只按「真正命中」计数：recall 没命中时会用最近记忆兜底，
