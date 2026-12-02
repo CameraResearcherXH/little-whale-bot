@@ -15,7 +15,7 @@
 | [deploy-with-ide.md](deploy-with-ide.md) | 把部署交给 IDE 助手的提示词、命令清单、验收标准 |
 | [webui.md](webui.md) | **自己的 WebUI**：概览/人格/模型开关/记忆/档案/表情/用量/插件/日志 |
 | [features.md](features.md) | **功能总览**：每个能力是干嘛的、怎么用、配置在哪 |
-| [model-providers.md](model-providers.md) | **模型分配**：每个角色单独选 provider/model；中转站（jie-shu）实测与推荐映射 |
+| [model-providers.md](model-providers.md) | **模型分配**：每个角色单独选 provider/model；自定义中转站写法 |
 | [plugin-dev.md](plugin-dev.md) | 插件开发：`plugin.toml`、工具声明、插件商城 |
 | [third-party-integration.md](third-party-integration.md) | **三方插件接入**：怎么变成 function calling 工具 + 我们对上游改了什么 |
 | [harness-bridge.md](harness-bridge.md) | **DSH 会话桥**：QQ ↔ DeepSeek Harness 改代码（`CODE_AGENT`） |

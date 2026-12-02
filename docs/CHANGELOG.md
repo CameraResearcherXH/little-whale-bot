@@ -40,15 +40,6 @@
 - 部署文档扩写：`docs/deployment.md` 增加三条路线、一键脚本、自己的 WebUI（含 systemd）、
   本地画图/翻唱/语音/视频与 node 的选择；`docs/DESIGN.md` 新增 §2.1 部署形态与能力开关；
   `CONTRIBUTING.md` 补提交前检查、提交信息格式、脱敏与 `make_dist` 流程。
-- **线上切中转站（2026-12-02，最终方案）**：新 key 属于 `mistral分组`，国内端点
-  `https://api.jie-shu.com/v1` 可用模型为 `deepseek-v4-1-flash-1017`、`zai-glm-5`、
-  `zai-glm-5-3`；`deepseek-flash` 精确名不可用，用 `deepseek-v4-1-flash-1017` 等价替代。
-  实测该模型支持 function calling / JSON mode / 图片输入，1.5~2.7s，`max_tokens=4000`
-  正常且 `reasoning_tokens=0`。线上 `ROLEPLAY/JUDGE/AUDIT/CONV_STATE/EXPRESSION/PROFILE/REFEREE`
-  全部走 `jieshu`；`VISION` 也切到 `jieshu / deepseek-v4-1-flash-1017`
-  （容器内阿尼亚图 2.8s，fallback 仍是 glm-4v-plus）。`hk.jie-shu.com` 是独立 Mistral
-  端点、模型列表为空，不可用。key 只放 `.env`，不进仓库/文档。
-  详见 `docs/model-providers.md` §3.1。
 - 新增 `scripts/selftest_deploy.py`：不连外网/不调模型的本地部署自检
   （能力开关矩阵、本地检索、本地复盘失败路径、画图模板、翻唱/语音降级、
   默认额度、脚本文件、WebUI 登录/state/记忆/档案/用量/表情/插件/媒体/CSRF）。
