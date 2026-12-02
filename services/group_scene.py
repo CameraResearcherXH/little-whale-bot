@@ -1525,7 +1525,9 @@ def history_lines(gid: str, n: int = 8, *, width: int = 160,
         # 以前只写「→ 你」不打 ⭐，而规矩让模型找 ⭐ → 她根本找不到重点。
         _star = "⭐" if to == "你" else ""
         _done = "〔已回〕" if (_mid and _mid in _replied) else ""
-        out.append(f"{_star}{_done}{who} → {to}: {txt[:width]}")
+        # 2026-12-02：历史行也带相对时间。之前只有「▍现在时间」和线程标题有，
+        # 每条消息没有 → 模型把 15 分钟前的「发烧」当成「他刚说」。
+        out.append(f"[{_ago(m.get('ts') or 0)}]{_star}{_done}{who} → {to}: {txt[:width]}")
     return out[-max(1, int(n)):]
 
 
