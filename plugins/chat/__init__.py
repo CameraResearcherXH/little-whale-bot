@@ -5507,15 +5507,14 @@ async def _session_worker(bot: Bot, session_key: str):
                 #    下面 exclude_mids 又会把同 mid 的识图简报排掉 → 描述两头落空
                 #    （2026-11-28 实测视觉丢失链）。段里有图片就把识别结果并进 text。
                 _item_text = str(item[1] or "")
-                _has_img = False
                 _seg_vdesc_suffix = ""
-                for _r in _seg_records:
-                    _ev = _r.get("ev")
-                    if _ev is not None and any(
-                            getattr(s, "type", "") == "image"
-                            for s in _ev.get_message()):
-                        _has_img = True
-                        break
+                # ⚠️ 2026-12-02 真机：只看「最后一条（真正要回的）」有没有图。
+                #    以前看整段 → 39 秒前混进段的图把一条纯 @ 变成「只评论这张图」，
+                #    她把「恍然大悟」表情包 + 前文充钱话题缝成「想通这钱还是别充了」。
+                _last_ev = _seg_records[-1].get("ev")
+                _has_img = bool(_last_ev is not None and any(
+                    getattr(s, "type", "") == "image"
+                    for s in _last_ev.get_message()))
                 if _has_img:
                     _vdesc = (_item_text if _item_text.startswith(llm_mod.VISION_TAG)
                               else "")
@@ -5530,6 +5529,29 @@ async def _session_worker(bot: Bot, session_key: str):
                     if _vdesc:
                         _seg_vdesc_suffix = f"\n\n{_vdesc}"
                         text = f"{text}{_seg_vdesc_suffix}"
+                # ⚠️ 2026-12-02 用户：「他艾特鱼是想离开这个话题找鱼玩」。
+                #    纯 @（没有文字 / 图 / 引用）不是「接上面的话题」，而是找人；
+                #    不提示的话，模型会顺着背景里的旧话题（充钱/手册）继续聊。
+                _bare_at = False
+                if _last_ev is not None and not _has_img:
+                    try:
+                        _msegs = list(_last_ev.get_message())
+                        _has_txt = any(
+                            getattr(s, "type", "") == "text"
+                            and str((getattr(s, "data", {}) or {}).get("text", "")).strip()
+                            for s in _msegs)
+                        _has_other = any(
+                            getattr(s, "type", "") in ("image", "video", "mface", "reply")
+                            for s in _msegs)
+                        _has_at = any(getattr(s, "type", "") == "at" for s in _msegs)
+                        _bare_at = bool(_has_at and not _has_txt and not _has_other)
+                    except Exception:
+                        _bare_at = False
+                if _bare_at:
+                    text = (str(text or "")
+                            + "\n（这条只是叫了你一声，没说要聊什么。"
+                            "**别接着上面的旧话题往下聊**；回一句轻的："
+                            "问他想干嘛 / 换个话题 / 撒个娇都行。）")
                 _gid_s = str(getattr(ev, "group_id", "") or "")
                 # 👇 上下文和判心情**同源同条数**（用户 2026-11-22）：
                 #    都读 group_scene 里「收发件人标签处理过的历史」，
