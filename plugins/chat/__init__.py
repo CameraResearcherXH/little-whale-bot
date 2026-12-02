@@ -6926,6 +6926,29 @@ async def _session_worker(bot: Bot, session_key: str):
                                     f"不引用（避免引错人）")
                                 _explicit_rid = ""
                     _rid = _explicit_rid
+                    # 2026-12-02 真机：「那我就得问了，蛇是怎么进的园子」
+                    # 引用到了别人的一张图（正文根本没在说图）。
+                    # 显式引用媒体、但正文没提图 → 改引「唯一 @ 她」那条；没有就不引。
+                    if _rid and _seg_records:
+                        _qrow = next((r for r in _seg_records
+                                      if str(r.get("mid") or "") == _rid), None)
+                        _q_is_media = bool(_qrow and re.search(
+                            r"\[图片\]|\[视频\]|\[图\]",
+                            str(_qrow.get("text") or "")))
+                        _q_says_media = any(k in val for k in (
+                            "图", "猫", "这张", "这幅", "这画", "表情", "照片",
+                            "画面", "视频", "截图", "截屏", "头像"))
+                        if _q_is_media and not _q_says_media:
+                            _q_addr = [r for r in _seg_records
+                                       if segments.is_addressed(r)]
+                            if len(_q_addr) == 1:
+                                _rid = str(_q_addr[0].get("mid") or "")
+                                logger.info(
+                                    f"[REPLY] 引用了图但正文没提图 → 改引 @ 她的那条 {_rid}")
+                            else:
+                                logger.info(
+                                    "[REPLY] 引用了图但正文没提图 → 不引用")
+                                _rid = ""
                     # 2026-12-01 用户：看了整段背景后，引用别引错句子。
                     # 引用默认应该挂 ⭐ 那几条；引到非激活行时记一笔，便于复盘。
                     # 只记日志、不改行为 —— 她有时确实在回背景里的某句，
