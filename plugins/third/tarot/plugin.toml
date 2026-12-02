@@ -18,3 +18,18 @@ handler = "services.tarot_tool:draw"
 scope = ["private", "group"]
 hold = true
 parameters = { type = "object", properties = { qq = { type = "string", description = "抽给谁（QQ 号）。用户 @ 某人 时填那个人的 QQ；省略 = 当前说话人" } } }
+
+[[tools]]
+name = "tarot_today"
+description = """
+看今天群里谁抽了塔罗、抽到什么牌、运势如何（一行一个人，卡片图不带牌面）。
+什么时候用：用户问「今天塔罗抽了几张」「今天谁抽了塔罗」「塔罗总结」「今日塔罗」时。
+什么时候不用：只是问「塔罗怎么玩」时，别调，直接介绍。
+返回后按你自己的语气概括（谁抽到好牌、谁抽到烂牌），别照抄整张表；
+卡片图会进待发列表，用 send(pending=编号, text=一句话) 发出去。
+"""
+level = "safe"
+handler = "services.tarot_tool:today"
+scope = ["private", "group"]
+hold = true
+parameters = { type = "object", properties = {} }

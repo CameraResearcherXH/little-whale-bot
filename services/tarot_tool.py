@@ -213,6 +213,45 @@ async def _send_card_image(bot, ev, index: int) -> str:
         return "（牌面图没发出去，口述牌名和牌义就好）"
 
 
+async def _send_summary_card(data: dict) -> str:
+    """今日总结卡片进待发列表（hold），返回给模型的提示。"""
+    from . import llm
+    bot = llm.TOOL_CTX.get("bot")
+    ev = llm.TOOL_CTX.get("event")
+    if not (bot and ev):
+        return "\n（没有会话信息，口述就好）"
+    try:
+        from . import tarot_card
+        img = await tarot_card.render_tarot_card(
+            data["date"], data["total"], data["rows"])
+        if not img:
+            return "\n（卡片没渲染出来，口述就好）"
+        from nonebot.adapters.onebot.v11 import MessageSegment
+        await bot.send(event=ev,
+                       message=MessageSegment.image(f"file://{Path(img).resolve()}"))
+        return ("\n（今日塔罗卡片已进待发列表。用 send(pending=编号, text=一句话概括) "
+                "把卡片发出去；别只发图，也别把整张表念一遍。）")
+    except Exception as e:
+        logger.warning(f"[TAROT] 总结卡片发送失败: {type(e).__name__}: {e}")
+        return "\n（卡片没发出去，口述就好）"
+
+
+async def today(args: dict) -> str:
+    """LLM 工具：今天谁抽了什么（文字给模型，卡片进待发列表）。"""
+    data = today_summary(limit=20)
+    if not data["total"]:
+        return "今天还没人抽塔罗牌。"
+    lines = [f"今天共 {data['total']} 人抽了塔罗（{data['date']}）："]
+    for i, r in enumerate(data["rows"], 1):
+        lines.append(
+            f"{i}. {r['name']}：{r['position']}「{r['card']}」｜{r['luck']}")
+    if data["total"] > len(data["rows"]):
+        lines.append(f"…还有 {data['total'] - len(data['rows'])} 人没列出")
+    lines.append("按你自己的语气概括，别照抄整张表。")
+    note = await _send_summary_card(data)
+    return "\n".join(lines) + note
+
+
 async def draw(args: dict) -> str:
     """抽一张塔罗牌；每人每天一张，重复抽返回当天同一张。"""
     from . import llm

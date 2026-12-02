@@ -2,6 +2,16 @@
 
 ## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
 
+- **塔罗今日总结（`/塔罗总结`）**（用户：「今天抽了多少张、谁抽到什么、运势怎么样，
+  图片不用显示、一行一个人」→「改成 google 卡片渲染」→「加到 skill 里让她动态拉」）：
+  - `services/tarot_tool.today_summary()` 读 `data/tarot/daily.json`，按抽牌时间排序，
+    牌名只留中文，牌义压成 1~2 个短句；
+  - `services/tarot_card.render_tarot_card()` 用 `html_to_pic` 渲染 Material 风格卡片
+    （白底 / 16px 圆角 / 双层阴影 / 正位蓝、逆位红胶囊），渲染失败自动退回文字；
+  - `plugins/tarot_summary`：命令 `/塔罗总结`（别名 `/今日塔罗` `/塔罗今日`），
+    超过 20 人只列前 20；
+  - `plugin.toml` 注册工具 `tarot_today`（hold=true，卡片进待发列表由她 send），
+    她可以在聊天里被问「今天谁抽了塔罗」时自己调；`tool_index` / `skill_switch` 已挂。
 - **额度规则定稿（2026-12-02 用户）**：「总量不限制、主人不限制、白名单群/人各 100w、用尽私聊主人」：
   - 线上 `LLM_DAILY_BUDGET=0`：全局只统计不刹车（`budget_guard.state()` 返回 off）；
   - `budget_guard.scope_state()` 开头判主人：`OWNER_QQ` 直接返回 off（**用量照常记进

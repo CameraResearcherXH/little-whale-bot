@@ -52,6 +52,7 @@ _ALIAS = {
     "hash_decode": "哈希 md5 base64 解码 解密",
     "chat_switch": "安静 休息 别说话",
     "tarot_draw": "塔罗 塔罗牌 占卜 抽牌",
+    "tarot_today": "今天塔罗 塔罗总结 今日塔罗 谁抽了塔罗",
 }
 
 # 触发词（×2）。
@@ -77,6 +78,7 @@ _KEYWORDS = {
     "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
     "chat_switch": "安静 闭嘴 休息 别回",
     "tarot_draw": "塔罗 塔罗牌 占卜 抽一张 牌",
+    "tarot_today": "塔罗 今天 今日 总结 抽了 谁",
 }
 
 # kind → 加分工具（atmosphere 意图类型透传进工具检索）。
