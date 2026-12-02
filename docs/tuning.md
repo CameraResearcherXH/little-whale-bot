@@ -81,13 +81,13 @@
 | `PEER_REPLY_PROB` | `0.15` | 对鱼的消息接话概率（0~1） | `plugins/chat/__init__.py` |
 | `PRIVATE_MAX_HANZI` | `20` | 私聊单条回复的字数上限（同上） | `plugins/chat/__init__.py` |
 | `QUOTE_MAX_CHARS` | `500` | 引用原文最多带多少字 | `plugins/chat/__init__.py` |
-| `RANDOM_CHAT_INTERVAL` | `180` | 主动插话的巡检间隔（秒） | `plugins/chat/__init__.py` |
-| `RANDOM_CHAT_MIN_MSGS` | `3` | 群里至少累积多少条消息才考虑插话 | `plugins/chat/__init__.py` |
-| `RANDOM_CHAT_PROB` | `0.35` | 满足条件后实际插话的概率（0~1） | `plugins/chat/__init__.py` |
+| `RANDOM_CHAT_INTERVAL` | `900` | 主动插话的巡检间隔（秒） | `plugins/chat/__init__.py` |
+| `RANDOM_CHAT_MIN_MSGS` | `5` | 群里至少累积多少条消息才考虑插话 | `plugins/chat/__init__.py` |
+| `RANDOM_CHAT_PROB` | `0.08` | 满足条件后实际插话的概率（0~1） | `plugins/chat/__init__.py` |
 | `RANDOM_CHAT_VOICE_RATE` | `0.3` | 插话时发语音的概率（0~1） | `plugins/chat/__init__.py` |
 | `REPLY_DEDUP_RATIO` | `0.72` | 判定为重复的相似度阈值（0~1） | `plugins/chat/__init__.py` |
 | `REPLY_DEDUP_SEC` | `60` | 重复回复去重窗口（秒） | `plugins/chat/__init__.py` |
-| `REPLY_INTERVAL` | `10` | 同一会话两条回复之间最少间隔秒数（限流） | `plugins/chat/__init__.py` |
+| `REPLY_INTERVAL` | `6` | 同一会话两条回复之间最少间隔秒数（限流） | `plugins/chat/__init__.py` |
 | `SEGMENT_WAIT_FAST` | `1.2` | 群聊分段：@ 她 / 叫名字时只等多久（默认 1.2，别让她慢半拍） | `plugins/chat/__init__.py` |
 | `SLEEP_HOUR_END` | `8` | 群聊免打扰结束小时（0-23） | `plugins/chat/__init__.py` |
 | `SLEEP_HOUR_START` | `0` | 群聊免打扰开始小时（0-23） | `plugins/chat/__init__.py` |
@@ -160,7 +160,7 @@
 | `MOOD_JUDGE_CTX` | `8` | 判读时带多少条上下文（8 = 5~8 条，和主模型上下文同源同条数） | `services/mood_judge.py` |
 | `MOOD_JUDGE_FRESH_SEC` | `600` | 判读结果有效期（秒），过期不当「现在」 | `services/mood.py` |
 | `MOOD_JUDGE_MAX_PER_HOUR` | `60` | 每会话每小时最多判读几次（含补判窗口）；超了只判最后一窗 | `services/mood_judge.py` |
-| `MOOD_JUDGE_MIN_INTERVAL` | `20` | 两次判读的最小间隔（秒）：只作用于「她没写 THINK」的被动窗口；写了心理活动就每句都判（2026-12-01） | `services/mood_judge.py` |
+| `MOOD_JUDGE_MIN_INTERVAL` | `60` | 两次判读的最小间隔（秒）：只作用于「她没写 THINK」的被动窗口；写了心理活动就每句都判（2026-12-01） | `services/mood_judge.py` |
 | `MOOD_JUDGE_REFRESH` | `300` | 她没主动写心情时，多久用群聊重新判一次（秒）。0 = 只在她说的时候判 | `services/mood_judge.py` |
 | `MOOD_JUDGE_SMOOTH` | `0.35` | ⚠️ LEGACY（P2 删）：判读值平滑系数，旧公式用 | `services/mood.py` |
 | `MOOD_JUDGE_TIMEOUT` | `12` | 判读调用超时（秒） | `services/mood_judge.py` |
@@ -403,7 +403,7 @@
 | 参数 | 默认 | 说明 | 生效位置 |
 |---|---|---|---|
 | `CONV_STATE_MAX_CHARS` | `420` | 对话状态摘要最大字数 | `services/conv_state.py` |
-| `CONV_STATE_MIN_INTERVAL` | `150` | 对话状态更新的最小间隔（秒） | `services/conv_state.py` |
+| `CONV_STATE_MIN_INTERVAL` | `300` | 对话状态更新的最小间隔（秒） | `services/conv_state.py` |
 | `CONV_STATE_TIMEOUT` | `20` | 对话状态调用超时（秒） | `services/conv_state.py` |
 | `EXPRESSION_EVERY` | `40` | 每多少轮更新一次语气/表达 | `services/expression.py` |
 | `EXPRESSION_MAX_PER_SCOPE` | `30` | 每个会话最多保留多少条表达记录 | `services/expression.py` |
@@ -460,7 +460,7 @@
 | `COVER_RVC_WAIT_SEC` | `900` | 等 RVC 变声的超时（秒） | `plugins/song_cover/__init__.py` |
 | `COVER_SPLIT_WAIT_SEC` | `900` | 等人声分离的超时（秒） | `plugins/song_cover/__init__.py` |
 | `COVER_VOICE_MAX_MB` | `3` | 翻唱输入音频大小上限（MB） | `plugins/song_cover/__init__.py` |
-| `COVER_VOICE_MAX_SEC` | `58` | 翻唱输入音频时长上限（秒） | `plugins/song_cover/__init__.py` |
+| `COVER_VOICE_MAX_SEC` | `100` | 翻唱输入音频时长上限（秒） | `plugins/song_cover/__init__.py` |
 | `F0_PERIODICITY_MIN` | `0.45` | F0 周期度阈值：低于它的帧当噪声丢弃（0.45） | `services/song_gender.py` |
 | `LOCAL_COVER_TIMEOUT` | `1800` | 本地翻唱命令超时（秒） | `services/local_cover.py` |
 | `MEDIA_REPEAT_WAIT_SEC` | `300` | 语音复读等算力机变声的上限（秒） | `plugins/song_cover/__init__.py` |
@@ -473,8 +473,8 @@
 | `RVC_PITCH_MALE` | `-12` | 男声变调半音数 | `plugins/song_cover/__init__.py` |
 | `RVC_PITCH_MAX` | `24` | RVC 变调上限（半音） | `services/song_gender.py` |
 | `RVC_PITCH_MIN` | `-24` | 自适应 pitch 的上下限，防止测错把歌毁了 | `services/song_gender.py` |
-| `RVC_PROTECT_FEMALE` | `0.4` | 女声保护辅音参数（0~1） | `plugins/song_cover/__init__.py` |
-| `RVC_PROTECT_MALE` | `0.4` | 男声保护辅音参数（0~1） | `plugins/song_cover/__init__.py` |
+| `RVC_PROTECT_FEMALE` | `0.45` | 女声保护辅音参数（0~1） | `plugins/song_cover/__init__.py` |
+| `RVC_PROTECT_MALE` | `0.45` | 男声保护辅音参数（0~1） | `plugins/song_cover/__init__.py` |
 | `RVC_RMS_FEMALE` | `0.8` | 女声响度归一化目标 | `plugins/song_cover/__init__.py` |
 | `RVC_RMS_MALE` | `0.8` | 男声响度归一化目标 | `plugins/song_cover/__init__.py` |
 | `RVC_SAME_GENDER_MAX_SEMIS` | `3` | 源是女声时的移调上限（半音）：女→女只换音色，不该大幅降调 | `services/song_gender.py` |
@@ -527,7 +527,7 @@
 | `BUBBLE_DELAY_PER_CHAR` | `90` | 多气泡停顿按字数叠加（毫秒/字） | `services/aura_logic.py` |
 | `CTX_ANCHOR` | `200` | 引用锚点上限 | `services/ctx_budget.py` |
 | `CTX_CUSTOM` | `250` | 自定义样本上限（替代 style） | `services/white_moon.py` |
-| `CTX_ENFORCE` | `0` | 块级预算是否真裁剪（0=只告警，1=超限裁剪） | `services/ctx_budget.py` |
+| `CTX_ENFORCE` | `1` | 块级预算是否真裁剪（0=只告警，1=超限裁剪） | `services/ctx_budget.py` |
 | `CTX_EXPRESSION` | `120` | 口癖块上限 | `services/ctx_budget.py` |
 | `CTX_HISTORY` | `150` | 历史行上限 | `services/ctx_budget.py` |
 | `CTX_LONG_DOC_EVIDENCE` | `6000` | long_doc 时证据上限 | `services/ctx_budget.py` |
@@ -600,7 +600,7 @@
 | `PIPELINE_BUDGET` | `16` | 回复前动态取数（心情/档案/记忆/图书馆）的总预算（秒） | `services/reply_pipeline.py` |
 | `PIPE_METRICS` | `1` | 流水线是否把每轮各步耗时落盘（周报 p95 用） | `services/reply_pipeline.py` |
 | `PIPE_STAGE_SAMPLES` | `500` | 流水线每步在内存里保留多少个耗时样本（算 p95） | `services/reply_pipeline.py` |
-| `POKE_MAX_PER_WINDOW` | `1` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
+| `POKE_MAX_PER_WINDOW` | `3` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
 | `POKE_WINDOW_HOURS` | `2` | 戳一戳屏蔽的统计窗口（小时） | `services/poke_guard.py` |
 | `REL_AFFINITY_BASE` | `0` | 好感基线 | `services/relationship.py` |
 | `REL_AFFINITY_HALF_LIFE_DAYS` | `7` | 好感半衰期（天，再乘深度系数） | `services/relationship.py` |

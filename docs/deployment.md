@@ -469,7 +469,9 @@ docker restart qq-grok-bot && docker logs --tail 30 qq-grok-bot
 
 ## 5.4 关键 `.env` 对照表（我们线上值，不是猜的）
 
-发行仓的 `.env.example` 就是按线上 `.env` 生成的（密钥清空、白名单换占位号）。
+发行仓的 `.env.example` 就是按线上 `.env` 生成的：**只清空了 QQ 号和 API key**
+（白名单换成 `123456789` 占位），其余参数（模型分配、回复节奏、RAG、记忆、额度、
+本地兜底）全部保留我们线上在用的值，`cp` 之后填 key 就能跑，不需要逐项猜。
 下面这些值**决定行为**，配错就会出现「不理人 / 刷屏 / 卡住」：
 
 | 键 | 线上值 | 作用 / 配错的后果 |
@@ -485,10 +487,10 @@ docker restart qq-grok-bot && docker logs --tail 30 qq-grok-bot
 | `PRIVATE_MAX_HANZI` | `20` | 私聊同上 |
 | `LONG_FORWARD_MIN` | `120` | 系统长文（视频总结等）转卡片的下限 |
 | `GROUP_REPLY_COOLDOWN` | `45` | 回完一句后，**没点她**的消息只记上下文；@/喊名字/关注窗口不受限 |
-| `REPLY_INTERVAL` | 见 `.env` | 同一会话两次回复的最小间隔 |
-| `SLEEP_HOUR_START/END` | 见 `.env` | 群聊睡眠时段（私聊由 `PRIVATE_SLEEP` 控制） |
-| `MEMORY_BACKEND` | `sqlite` | `json` 是旧后端（O(N) 扫描，慢）；切换前先备份 `data/` |
-| `NODE_COMPUTE` | `1` | 没有算力机就设 `0`，否则相关工具会等超时 |
+| `REPLY_INTERVAL` | `6` | 同一会话两次回复的最小间隔 |
+| `SLEEP_HOUR_START/END` | `0` / `8` | 群聊睡眠时段（私聊由 `PRIVATE_SLEEP` 控制） |
+| `MEMORY_BACKEND` | 线上 `sqlite` / 发行 `json` | 发行仓不带 `data/` 历史库，从 `json` 起；切 `sqlite` 前先跑迁移自检 |
+| `NODE_COMPUTE` | 线上 `1` / 发行 `0` | 没有算力机就设 `0`，否则相关工具会等超时 |
 | `CODE_AGENT` | `self_tool` | 改成 `harness` 需要另配桥 |
 | `USE_LOCAL_TTS` | `true` | 没有算力机时建议 `false`，否则每条语音先白等再降级 |
 

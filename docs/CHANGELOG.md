@@ -2,6 +2,19 @@
 
 ## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
 
+- **`.env.example` 不再「全部清空」**（用户：「全清空让用户怎么活，只清 qq 号和 api key 就好了」）：
+  `scripts/make_dist.py` 改为以现有模板为骨架、用线上 `.env` 覆盖，**只清 QQ 号 / API key**；
+  空值自动回填 `core/tuning.py` 的 `DEFAULTS` 或代码里 `os.getenv` 的字面量默认
+  （415 键里只剩 29 个真正该留空的：凭据 / 白名单 / 本机地址）。同时：
+  - 私有端点强制清空：`AGENT_*`、`PIXR_RSSHUB`、`NETEASE_API`、`TARGET_VOICE_*`；
+    `*_BASE_URL` 不在公开白名单（deepseek/openai/xai/dashscope/glm）的一律清空，
+    防止中转站 / 自建站跟着 `.env` 泄进发行仓；
+  - `DEFAULT_PERSONA=我的角色`（对齐 `personality.example.txt` 的复制指引，避免开箱找不到人格）；
+  - `MEMORY_BACKEND=json`（发行仓不带 `data/` 历史库，从 json 起最稳）；
+  - `NAPCAT_ACCOUNT` / `SELF_ID` 补进「1. 框架」区，用 `123456789` 占位。
+- **`core/tuning.py` 同步 11 个线上覆盖值**（`REPLY_INTERVAL=6`、`RANDOM_CHAT_PROB=0.08`、
+  `CTX_ENFORCE=1`、`COVER_VOICE_MAX_SEC=100`、`RVC_PROTECT_*=0.45` 等），
+  保证「删掉 .env 里那一行」和「留着」行为一致；`docs/tuning.md` 已重新生成（526 项）。
 - **默认额度 100w**（用户：「每天每个群和人默认用量 100w，可以单独增加」）：
   `services/budget_guard.py` 新增 `LLM_QUOTA_DEFAULT`（默认 1000000）；
   群/人没单独设置时直接套默认值。`/tokenadd 群号 0` = 回默认，`-1` = 不限；

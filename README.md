@@ -60,12 +60,14 @@ scripts\bootstrap.bat              # Windows
 **手动**：
 
 1. 安装 Python 3.11+，`pip install -r requirements.txt`
-2. 复制配置：`cp .env.example .env`，至少填：
+2. 复制配置：`cp .env.example .env`。模板已带我们线上在用的默认值
+   （模型分配 / 回复节奏 / RAG / 记忆 / 额度 / 本地兜底全都填好了），只需要改：
    - `SUPERUSERS` / `OWNER_QQ`（主人）
    - `ALLOWED_GROUPS` / `ALLOWED_PRIVATE`（允许的群和私聊）
    - `NAPCAT_ACCOUNT` / `SELF_ID`（当前登录号 / 人格 ID）
-   - `ROLEPLAY_PROVIDER` / `ROLEPLAY_API_KEY` / `ROLEPLAY_MODEL`（主对话模型；
-     兼容老的 `XAI_*`）
+   - `XAI_API_KEY`（主对话模型 key；也可以改用 `ROLEPLAY_PROVIDER` 那套按角色分配）
+   - 人格：`cp personality.example.txt services/Personality/我的角色.txt`，
+     并让 `DEFAULT_PERSONA` 与文件名一致
 3. 启动 NapCat（QQ 协议端），配置反向 WS：`ws://127.0.0.1:8080/onebot/v11/ws`
 4. 启动机器人：`python bot.py`
 5. 体检：`python3 scripts/deploy_check.py`

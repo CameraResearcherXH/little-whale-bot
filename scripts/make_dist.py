@@ -341,6 +341,7 @@ def _is_plain_value(val: str) -> bool:
     return False
 
 # 私人基础设施地址 → 公开默认值（2026-11-24：阿里云专属工作区 / 自建站不能进发行仓）
+# 2026-12-02：中转站 / 自建 node 的地址一律清空，绝不跟着 .env 进发行仓。
 _ENV_REWRITE = {
     "DASHSCOPE_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "BT_BASE_URL": "",
@@ -350,7 +351,107 @@ _ENV_REWRITE = {
     "NODE_MEMORY": "0", "NODE_ARCHIVE": "0", "NODE_DRAW": "0", "NODE_COVER": "0",
     "NODE_TTS": "0", "NODE_VIDEO": "0", "NODE_REFLECT": "0",
     "LLM_QUOTA_DEFAULT": "1000000",
+    # 发行仓不带 data/ 历史库，从零开始用 json 最稳；切 sqlite 前要跑迁移自检
+    "MEMORY_BACKEND": "json",
+    # 发行版没有算力机 / 自建服务，这些地址留着只会让用户连到不存在的端口
+    "AGENT_BASE_URL": "",
+    "AGENT_RECALL_ENDPOINT": "",
+    "AGENT_QUERY_ENDPOINT": "",
+    "AGENT_REFLECT_ENDPOINT": "",
+    "AGENT_SMART_QUERY_ENDPOINT": "",
+    "PIXR_RSSHUB": "",
+    "NETEASE_API": "",
+    # 私人音色模型（发行仓不带 .pth/.index）
+    "TARGET_VOICE_FEMALE": "",
+    "TARGET_VOICE_MALE": "",
+    # 发行仓只带 personality.example.txt，默认人格改成文档里让人复制的名字
+    "DEFAULT_PERSONA": "我的角色",
 }
+
+# 这些键留空有语义（= 不启用 / 用代码里的 data/ 默认），不能用代码默认值回填，
+# 否则会把用户指向不存在的服务或打开不该开的功能。
+_ENV_KEEP_EMPTY = {
+    # 白名单 / 列表：留空 = 不启用
+    "ALLOWED_PRIVATE", "ME_COMMON_NAMES", "ME_BLOCK_NAMES",
+    "GROUP_CHAT_OVERRIDES", "GROUP_INTERJECT_OVERRIDES",
+    "PEER_GROUPS", "PEER_QQS", "GROUP_TOOL_DENY", "MOCK_REPLY",
+    # 凭据：只能用户自己填
+    "XAI_API_KEY", "DASHSCOPE_API_KEY", "GLM_API_KEY", "TAVILY_API_KEY",
+    "STEAM_API_KEY", "AI_API_KEY", "BAIDU_TRANS_APPID", "BAIDU_TRANS_APIKEY",
+    "PIXR_COOKIE", "PIXIV_REFRESH_TOKEN", "CIVITAI_TOKEN",
+    "PICSEARCH_SAUCENAO_KEY", "API_SECRET", "COVER_API_KEYS",
+    "NAPCAT_QUICK_PASSWORD",
+    # 本机 / 私有服务地址
+    "PIXR_LOCAL_PROXY", "BT_MIRRORS", "BT_FORWARD_UIN", "BT_FORWARD_NAME",
+    "AI_API_BASE", "STEAM_CHROMEDRIVER", "HTMLRENDER_BROWSER",
+    "HTMLRENDER_BROWSER_ARGS", "LOCAL_COMFY_URL", "LOCAL_EMBED_URL",
+    # 本地路径：留空 = 代码里的 data/ 默认
+    "API_USAGE_FILE", "UPLOAD_DIR", "DIALOGUE_LOG", "LLM_TRACE_DIR",
+    "AVATAR_DIR", "SELF_TOOL_DIR",
+}
+
+# 公开可写的端点白名单：不在名单里的 BASE_URL 一律清空（防中转站/自建站泄进发行仓）
+_PUBLIC_URL_HOSTS = (
+    "api.deepseek.com", "api.openai.com", "api.x.ai",
+    "dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com",
+    "open.bigmodel.cn", "generativelanguage.googleapis.com",
+    "127.0.0.1", "localhost",
+)
+_URL_KEY_RE = re.compile(r"(^|_)(BASE_URL|API_BASE|_ENDPOINT)$")
+
+
+def _fmt_default(v) -> str:
+    """默认值转成 .env 里的字面量（10.0 → 10，True → 1）。"""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, float):
+        return "%g" % v
+    return str(v)
+
+
+def _tuning_defaults() -> dict:
+    """core/tuning.py 的 DEFAULTS —— 所有数值阈值的唯一默认值来源。"""
+    try:
+        import importlib.util
+        p = ROOT / "core" / "tuning.py"
+        spec = importlib.util.spec_from_file_location("_dist_tuning", str(p))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return {k: _fmt_default(v) for k, v in (getattr(mod, "DEFAULTS", {}) or {}).items()}
+    except Exception:
+        return {}
+
+
+_GETENV_LITERAL = re.compile(
+    r'os\.getenv\(\s*["\']([A-Z_][A-Z0-9_]*)["\']\s*,\s*(["\'])([^"\']*)\2\s*\)')
+
+
+def _code_defaults() -> dict:
+    """扫代码里 os.getenv("KEY", "字面量") 的默认值（布尔/枚举开关用）。
+
+    config.py 先扫，保证同名键取到的是全局默认，而不是某个插件里的局部默认。
+    """
+    files = [ROOT / "services" / "config.py", ROOT / "bot.py"]
+    for d in ("core", "services"):
+        files += sorted((ROOT / d).glob("*.py"))
+    files += sorted((ROOT / "plugins").rglob("*.py"))
+    d = {}
+    for p in files:
+        try:
+            t = p.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        for m in _GETENV_LITERAL.finditer(t):
+            v = m.group(3).strip()
+            if v:
+                d.setdefault(m.group(1), v)
+    return d
+
+
+def _is_public_url(val: str) -> bool:
+    host = re.sub(r"^[a-z]+://", "", val.strip()).split("/")[0]
+    host = host.split("@")[-1].split(":")[0].lower()
+    return any(host == h or host.endswith("." + h) for h in _PUBLIC_URL_HOSTS)
 
 # 发行版 .env.example 顶部固定加一段「部署模式」，即使用户线上 .env 没这些键也有。
 _DEPLOY_BLOCK = """# ==================== 0. 部署模式（先看这里）====================
@@ -383,16 +484,54 @@ _DEPLOY_KEYS = {ln.split("=", 1)[0] for ln in _DEPLOY_BLOCK
 
 
 def gen_env_example(dest: Path) -> int:
-    """生成 .env.example：密钥/私人名单清空，**普通参数保留当前值**当参考。"""
-    src = ROOT / ".env"
-    if not src.exists():
+    """生成 .env.example：**只清 QQ 号和 API key**，其余保留我们线上的默认值。
+
+    2026-12-02 用户要求：「全清空让用户怎么活，只清 qq 号和 api key 就好了」。
+    以现有 .env.example 为骨架（键名/注释最全，415 键），用 .env 的实际值覆盖，
+    空值再回填 core/tuning.py 的 DEFAULTS 或代码里 os.getenv 的字面量默认。
+    """
+    env_src = ROOT / ".env"
+    skeleton = ROOT / ".env.example"
+    if not env_src.exists() and not skeleton.exists():
         return 0
-    out = ["# 自动生成：密钥已清空；白名单/账号用 123456789 占位（必须改成你自己的）。",
-           "# 数字 / 布尔 / 短枚举类参数保留我们线上的值，可直接用。", ""]
+    # 线上真实值（有值的键才覆盖骨架，避免把模板里的占位/默认冲掉）
+    env_vals = {}
+    if env_src.exists():
+        for line in env_src.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
+            if m:
+                env_vals[m.group(1)] = m.group(2)
+    if skeleton.exists():
+        lines = skeleton.read_text(encoding="utf-8", errors="ignore").splitlines()
+    else:
+        lines = env_src.read_text(encoding="utf-8", errors="ignore").splitlines()
+    # 跳过旧头部 + 部署块：从「1. 框架」开始，避免注释重复
+    body = 0
+    for i, ln in enumerate(lines):
+        if ln.startswith("# ==================== 1."):
+            body = i
+            break
+    tune = _tuning_defaults()
+    code_def = _code_defaults()
+    filled = 0
+    out = [
+        "# 自动生成：这份模板 = 我们线上在用的配置，只清空了 QQ 号和 API key。",
+        "#",
+        "# 最少改 3 处就能跑起来：",
+        "#   ① SUPERUSERS / ALLOWED_GROUPS / NAPCAT_ACCOUNT 里的 123456789 → 你自己的 QQ / 群号",
+        "#   ② XAI_API_KEY → 你的 DeepSeek key（换别的 OpenAI 兼容服务就同时改 XAI_BASE_URL/XAI_MODEL）",
+        "#   ③ 人格：cp personality.example.txt services/Personality/我的角色.txt",
+        "#      （下面 DEFAULT_PERSONA 已写成「我的角色」，改成人格文件名即可）",
+        "#",
+        "# 其余参数（模型分配、回复节奏、RAG、记忆、额度、本地兜底…）都按我们的调优值填好了；",
+        "# 想改直接改。删掉某行 = 回到同一个默认值（唯一来源是 core/tuning.py）。",
+        "# 完整默认值清单见 docs/tuning.md；每个键后面的「默认值」就是删掉这行后的行为。",
+        "",
+    ]
     out.extend(_DEPLOY_BLOCK)
     out.append("")
     n = 0
-    for line in src.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in lines[body:]:
         m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
         if not m:
             if line.strip().startswith("#"):
@@ -406,6 +545,12 @@ def gen_env_example(dest: Path) -> int:
             val, comment = val.split("#", 1)
             comment = "#" + comment
         val = val.strip()
+        # 线上 .env 有值 → 用真实值覆盖骨架
+        _ev = env_vals.get(key)
+        if _ev is not None:
+            _v = _ev.split("#", 1)[0].strip()
+            if _v:
+                val = _v
         _ku = key.upper()
         _strong = any(t in _ku for t in _STRONG_SECRET_HINTS)
         _weak = any(t in _ku for t in _WEAK_SECRET_HINTS)
@@ -416,13 +561,28 @@ def gen_env_example(dest: Path) -> int:
             val = ""
         elif key in _ENV_REWRITE:
             val = _ENV_REWRITE[key]
+        elif val == "" and key not in _ENV_KEEP_EMPTY:
+            # 空值回填代码默认值：用户一眼能看到实际生效值，删掉这行行为完全一样
+            if key in tune:
+                val = tune[key]
+                filled += 1
+                comment = comment or "# 默认值（可留空）"
+            elif key in code_def:
+                val = code_def[key]
+                filled += 1
+                comment = comment or "# 默认值（可留空）"
         else:
             for num in sorted(PRIVATE_NUMBERS):
                 if num in val:
                     val = val.replace(num, _num_placeholder(num))
+        # 端点保护：中转站 / 自建站的 BASE_URL 绝不能进发行仓
+        if val and _URL_KEY_RE.search(key) and not _is_public_url(val):
+            val = ""
+            comment = "# 自建/中转端点已清空，填你自己的（如 https://api.deepseek.com）"
         out.append("%s=%s" % (key, val + ((" " + comment.strip()) if comment.strip() else "")))
         n += 1
     (dest / ".env.example").write_text("\n".join(out) + "\n", encoding="utf-8")
+    print("  .env.example: %d 键，回填默认值 %d 个" % (n, filled))
     return n
 
 

@@ -125,7 +125,7 @@ DEFAULTS = {
     'BURST_WINDOW_SEC': 30.0,
     # 戳一戳屏蔽：同一个人 POKE_WINDOW_HOURS 内最多回 POKE_MAX_PER_WINDOW 次，
     # 第 N+1 次起不回也不戳回（2026-11-27 用户：3 次还是太多，2 小时内回 1 次刚好）
-    'POKE_MAX_PER_WINDOW': 1,
+    'POKE_MAX_PER_WINDOW': 3,
     'POKE_WINDOW_HOURS': 2.0,
     # ---------- L0 规则自检（2026-11-27，docs/addressing-design.md §7.7.1）----------
     # 1 = 发送前跑纯规则自检（复读拦截 / 长度标记 / 未答标记 / vent 禁方案词）
@@ -161,7 +161,7 @@ DEFAULTS = {
 
     # ---------- 对话状态 ----------
     'CONV_STATE_MAX_CHARS': 420,
-    'CONV_STATE_MIN_INTERVAL': 150.0,
+    'CONV_STATE_MIN_INTERVAL': 300.0,
     'CONV_STATE_TIMEOUT': 20.0,
 
     # ---------- 算力机 ----------
@@ -171,7 +171,7 @@ DEFAULTS = {
     'COVER_RVC_WAIT_SEC': 900.0,
     'COVER_SPLIT_WAIT_SEC': 900.0,
     'COVER_VOICE_MAX_MB': 3.0,
-    'COVER_VOICE_MAX_SEC': 58.0,
+    'COVER_VOICE_MAX_SEC': 100.0,
     'COVER_PITCH_MAX_TOLERANCE': 0.1,
 
     # ---------- 回复 / 限流 / 主动插话 ----------
@@ -353,7 +353,7 @@ DEFAULTS = {
     'MOOD_PEAK_MIN_DELTA': 0.03,
     'MOOD_JUDGE_CTX': 8,
     'MOOD_JUDGE_FRESH_SEC': 600.0,
-    'MOOD_JUDGE_MIN_INTERVAL': 20.0,
+    'MOOD_JUDGE_MIN_INTERVAL': 60.0,
     'MOOD_JUDGE_MAX_PER_HOUR': 60,
     # ---------- 心情驱动接话（2026-12-01）：取代「冷却 + 概率 × 亲密度」 ----------
     'MOOD_DRIVE_ENABLED': 1,
@@ -503,9 +503,9 @@ DEFAULTS = {
 
     # ---------- 回复 / 限流 / 主动插话 ----------
     'QUOTE_MAX_CHARS': 500,
-    'RANDOM_CHAT_INTERVAL': 180,
-    'RANDOM_CHAT_MIN_MSGS': 3,
-    'RANDOM_CHAT_PROB': 0.35,
+    'RANDOM_CHAT_INTERVAL': 900,
+    'RANDOM_CHAT_MIN_MSGS': 5,
+    'RANDOM_CHAT_PROB': 0.08,
     'RANDOM_CHAT_VOICE_RATE': 0.3,
 
     # ---------- 记忆迁移 ----------
@@ -524,7 +524,7 @@ DEFAULTS = {
     # ---------- 回复 / 限流 / 主动插话 ----------
     'REPLY_DEDUP_RATIO': 0.72,
     'REPLY_DEDUP_SEC': 60.0,
-    'REPLY_INTERVAL': 10.0,
+    'REPLY_INTERVAL': 6.0,
     # 刚回过这个群 → 紧接着的非点名消息先不单独回（防「同一件事回两遍」）
     'GROUP_REPLY_COOLDOWN': 45.0,
 
@@ -538,8 +538,8 @@ DEFAULTS = {
     'RVC_PITCH_MALE': -12,
     'RVC_PITCH_MAX': 24,
     'RVC_PITCH_MIN': -24,
-    'RVC_PROTECT_FEMALE': 0.4,
-    'RVC_PROTECT_MALE': 0.4,
+    'RVC_PROTECT_FEMALE': 0.45,
+    'RVC_PROTECT_MALE': 0.45,
     'RVC_RMS_FEMALE': 0.8,
     'RVC_RMS_MALE': 0.8,
     'RVC_SAME_GENDER_MAX_SEMIS': 3,
@@ -1471,7 +1471,7 @@ DEFAULTS.update({
     'CTX_SOFT_CAP': 2700,
     'CTX_HARD_CAP': 12000,
     # 块级预算是否真的裁剪：0=只统计/告警（默认，先看数据）；1=超限裁剪
-    'CTX_ENFORCE': 0,
+    'CTX_ENFORCE': 1,
     # 同一个块超限告警的最小间隔（秒），避免每轮刷屏
     'CTX_WARN_SEC': 600.0,
     'CTX_LONG_DOC_EVIDENCE': 6000,
