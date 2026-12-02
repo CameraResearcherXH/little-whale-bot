@@ -67,6 +67,57 @@ ROLEPLAY_PROVIDER=my
 
 `my` 只是名字，随便起（大小写不敏感，`-` 会转成 `_`）。
 
+### 3.1 中转站实测（jie-shu，2026-12-02）
+
+`GET /v1/models` 当前返回 19 个模型：
+
+- 文本 / 多模态：`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-terra`、`gpt-6.1-sol`、
+  `gpt-6-sol`、`gpt-6-astra`、`gpt-6-luna`、`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`
+- 图片：`gpt-image-2`、`gpt-image-2-2k`、`gpt-image-2-4k`、
+  `gpt-image-2.5-flare` / `-2k` / `-4k`、`gpt-image-2.5-sunburst` / `-2k` / `-4k`
+
+实测（2026-12-02）：
+
+- `gpt-6-sol` / `gpt-6.2-sol` / `gpt-6.1-sol` 都支持 **function calling**、**JSON mode**、**图片输入**；
+- 中文角色扮演可用，`max_tokens=4000` 正常；
+- 短 JSON（90 token）不会空正文；
+- 延迟约 4~5s（单次 20~30 字回复）。
+
+推荐映射（省主聊天 + 判读的钱，识图仍用 qwen）：
+
+```ini
+PROVIDER_JIESHU_BASE_URL=https://api.jie-shu.com/v1
+PROVIDER_JIESHU_API_KEY=sk-xxx
+PROVIDER_JIESHU_MODEL=gpt-6-sol
+
+ROLEPLAY_PROVIDER=jieshu
+ROLEPLAY_MODEL=gpt-6.2-sol
+
+JUDGE_PROVIDER=jieshu
+JUDGE_MODEL=gpt-6-sol
+AUDIT_PROVIDER=jieshu
+AUDIT_MODEL=gpt-6-sol
+CONV_STATE_PROVIDER=jieshu
+CONV_STATE_MODEL=gpt-6-sol
+EXPRESSION_PROVIDER=jieshu
+EXPRESSION_MODEL=gpt-6-sol
+PROFILE_PROVIDER=jieshu
+PROFILE_MODEL=gpt-6-sol
+REFEREE_PROVIDER=jieshu
+REFEREE_MODEL=gpt-6-sol
+
+# 识图保持 qwen3-vl-plus（中转站视觉可用，但中文 OCR/动漫识图未做对比）
+VISION_PROVIDER=qwen
+VISION_MODEL=qwen3-vl-plus
+```
+
+注意：
+
+1. `ROLEPLAY_BASE_URL` 如果原来写着别家，要一起改成中转站地址（角色级 BASE_URL 优先于 provider）。
+2. 中转站模型名会变，换之前先 `GET /v1/models` 确认。
+3. 中转站免费额度用完后，把 `*_PROVIDER` 改回 `deepseek` / `qwen` 即可回滚，不用改代码。
+4. 不要把这把 key 写进仓库/文档；只放 `.env`。
+
 ## 4. key 从哪来
 
 provider 内置的 key 会按顺序找，兼容历史变量：

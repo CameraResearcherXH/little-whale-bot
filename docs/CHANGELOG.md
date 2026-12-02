@@ -40,6 +40,12 @@
 - 部署文档扩写：`docs/deployment.md` 增加三条路线、一键脚本、自己的 WebUI（含 systemd）、
   本地画图/翻唱/语音/视频与 node 的选择；`docs/DESIGN.md` 新增 §2.1 部署形态与能力开关；
   `CONTRIBUTING.md` 补提交前检查、提交信息格式、脱敏与 `make_dist` 流程。
+- **线上切中转站省钱（2026-12-02 用户）**：线上 `.env` 新增
+  `PROVIDER_JIESHU_*`，`ROLEPLAY_PROVIDER=jieshu / gpt-6.2-sol`，
+  `JUDGE/AUDIT/CONV_STATE/EXPRESSION/PROFILE/REFEREE` 全部 `jieshu / gpt-6-sol`；
+  `VISION` 保持 `qwen3-vl-plus`。实测 `gpt-6-sol` 支持 function calling、JSON mode、
+  图片输入，短 JSON 不会空正文；模型清单与回滚写法见 `docs/model-providers.md` §3.1。
+  中转站 key 只写 `.env`，不进仓库/文档。
 - 新增 `scripts/selftest_deploy.py`：不连外网/不调模型的本地部署自检
   （能力开关矩阵、本地检索、本地复盘失败路径、画图模板、翻唱/语音降级、
   默认额度、脚本文件、WebUI 登录/state/记忆/档案/用量/表情/插件/媒体/CSRF）。
