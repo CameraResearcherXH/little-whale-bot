@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 from pathlib import Path
 
@@ -131,6 +132,59 @@ def draw_card() -> dict:
         "position": "正位" if upright else "逆位",
         "meaning": card["upright"] if upright else card["reversed"],
     }
+
+
+def _name_of(qq: str) -> str:
+    """昵称优先（群名片/档案），拿不到就用 QQ 尾号。"""
+    try:
+        from . import profiles
+        n = str((profiles.get_profile(str(qq)) or {}).get("nickname") or "").strip()
+        if n:
+            return n
+    except Exception:
+        pass
+    q = str(qq or "")
+    return f"…{q[-4:]}" if len(q) > 4 else (q or "?")
+
+
+def _luck_short(meaning: str, n: int = 30) -> str:
+    """牌义压成 1~2 个短句（一行放得下）。"""
+    parts = [x.strip() for x in re.split(r"[；;，,、]", str(meaning or ""))
+             if x.strip()]
+    s = "、".join(parts[:2])
+    return s[:n] + ("…" if len(s) > n else "")
+
+
+def today_summary(limit: int = 20) -> dict:
+    """今天谁抽了什么（按抽牌时间排序，不带图）。
+
+    返回 {"date": "2026-12-02", "total": N, "rows": [
+        {"qq","name","card","position","luck","ts"}, ...]}
+    """
+    today = _today()
+    d = _load_limits()
+    rows = []
+    if d.get("date") == today:
+        for qq, rec in (d.get("users") or {}).items():
+            try:
+                idx = int((rec or {}).get("card") or 0)
+            except Exception:
+                continue
+            if not (0 <= idx < len(CARDS)):
+                continue
+            card = CARDS[idx]
+            upright = bool((rec or {}).get("upright"))
+            rows.append({
+                "qq": str(qq),
+                "name": _name_of(str(qq)),
+                # 只留中文名（「愚者(The Fool)」→「愚者」），一行放得下
+                "card": re.sub(r"\s*\(.*?\)", "", card["name"]).strip(),
+                "position": "正位" if upright else "逆位",
+                "luck": _luck_short(card["upright"] if upright else card["reversed"]),
+                "ts": int((rec or {}).get("ts") or 0),
+            })
+    rows.sort(key=lambda x: x["ts"])
+    return {"date": today, "total": len(rows), "rows": rows[:max(1, int(limit))]}
 
 
 def _image_of(index: int) -> Path:
