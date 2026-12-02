@@ -600,7 +600,7 @@
 | `PIPELINE_BUDGET` | `16` | 回复前动态取数（心情/档案/记忆/图书馆）的总预算（秒） | `services/reply_pipeline.py` |
 | `PIPE_METRICS` | `1` | 流水线是否把每轮各步耗时落盘（周报 p95 用） | `services/reply_pipeline.py` |
 | `PIPE_STAGE_SAMPLES` | `500` | 流水线每步在内存里保留多少个耗时样本（算 p95） | `services/reply_pipeline.py` |
-| `POKE_MAX_PER_WINDOW` | `3` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
+| `POKE_MAX_PER_WINDOW` | `1` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
 | `POKE_WINDOW_HOURS` | `2` | 戳一戳屏蔽的统计窗口（小时） | `services/poke_guard.py` |
 | `REL_AFFINITY_BASE` | `0` | 好感基线 | `services/relationship.py` |
 | `REL_AFFINITY_HALF_LIFE_DAYS` | `7` | 好感半衰期（天，再乘深度系数） | `services/relationship.py` |

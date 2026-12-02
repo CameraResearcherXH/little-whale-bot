@@ -353,6 +353,8 @@ _ENV_REWRITE = {
     "LLM_QUOTA_DEFAULT": "1000000",
     # 发行仓不带 data/ 历史库，从零开始用 json 最稳；切 sqlite 前要跑迁移自检
     "MEMORY_BACKEND": "json",
+    # 以线上值为准（本地 .env 是测试环境，可能比线上宽松）
+    "POKE_MAX_PER_WINDOW": "1",
     # 发行版没有算力机 / 自建服务，这些地址留着只会让用户连到不存在的端口
     "AGENT_BASE_URL": "",
     "AGENT_RECALL_ENDPOINT": "",

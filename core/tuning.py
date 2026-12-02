@@ -125,7 +125,7 @@ DEFAULTS = {
     'BURST_WINDOW_SEC': 30.0,
     # 戳一戳屏蔽：同一个人 POKE_WINDOW_HOURS 内最多回 POKE_MAX_PER_WINDOW 次，
     # 第 N+1 次起不回也不戳回（2026-11-27 用户：3 次还是太多，2 小时内回 1 次刚好）
-    'POKE_MAX_PER_WINDOW': 3,
+    'POKE_MAX_PER_WINDOW': 1,
     'POKE_WINDOW_HOURS': 2.0,
     # ---------- L0 规则自检（2026-11-27，docs/addressing-design.md §7.7.1）----------
     # 1 = 发送前跑纯规则自检（复读拦截 / 长度标记 / 未答标记 / vent 禁方案词）
