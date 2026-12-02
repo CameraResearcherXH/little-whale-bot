@@ -98,6 +98,13 @@ def check() -> list:
                         f"（LLM_QUOTA_DEFAULT）")
     except Exception:
         pass
+    # 能力开关一行日志：线上 node / 发行本地，一眼能确认
+    try:
+        from . import capabilities as _cap
+        logger.info("[ENV] 能力开关：%s",
+                    _cap.report_text().replace("\n", "｜"))
+    except Exception:
+        pass
 
     # 输出 token（2026-11-27 用户真机）：GLM 当主聊天模型时，800 会被 thinking 吃光，
     # 正文为空；改 .env 以前根本不生效（代码写死 800）。现在读配置，但要在启动时提醒。

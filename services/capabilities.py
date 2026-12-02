@@ -173,7 +173,9 @@ def report_text() -> str:
     lines = [f"▍能力开关（NODE_COMPUTE={1 if master() else 0}）"]
     for row in summary():
         side = "算力机" if row["node"] else "本地"
-        extra = "" if row["local_ready"] else f"｜本地未就绪：{row['why']}"
+        # 走 node 时不提示本地未就绪（否则线上日志会被本地配置刷屏）
+        extra = ("" if row["node"] or row["local_ready"]
+                 else f"｜本地未就绪：{row['why']}")
         lines.append(f"· {row['name']}（{row['env']}）：{side}{extra}")
     return "\n".join(lines)
 

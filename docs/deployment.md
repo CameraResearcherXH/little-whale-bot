@@ -42,6 +42,32 @@ node.py（GPU 算力机：ComfyUI / RVC / IndexTTS）
 > [deploy-local.md](deploy-local.md)。
 > 想让 IDE 助手代配：[deploy-with-ide.md](deploy-with-ide.md)。
 
+### 0.1.1 我们线上 vs 发行默认（重要）
+
+| 场景 | `NODE_COMPUTE` | 说明 |
+|---|---|---|
+| **我们线上（有算力机）** | `1` | 检索/复盘/画图/翻唱/TTS/视频全部走 `node.py`；`NODE_*` 不写即继承 1 |
+| **开源发行默认** | `0` | 新用户零算力也能跑；检索/记忆/档案本地，画图/翻唱/语音按本地后端配置 |
+
+线上推荐写法（`/home/admin/qq-grok-bot/.env`）：
+
+```ini
+NODE_COMPUTE=1
+AGENT_BASE_URL=http://127.0.0.1:8001
+# 下面不写 = 全部继承 1；想显式也可以逐项写 1
+# NODE_RAG=1
+# NODE_LIBRARY=1
+# NODE_REFLECT=1
+# NODE_DRAW=1
+# NODE_COVER=1
+# NODE_TTS=1
+# 如果不想 node 掉线时混入本地事实，可关掉兜底：
+# LOCAL_RAG_FALLBACK=0
+```
+
+> 改完 `.env` 必须 `docker compose up -d --force-recreate bot`；`restart` 不重读 env_file。
+> 启动日志会打印 `[ENV] 能力开关：...`，`/自检` 的「能力开关」也能逐项确认。
+
 ### 0.2 一键脚本（推荐先跑这个）
 
 ```bash

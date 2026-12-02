@@ -70,11 +70,14 @@ scripts\bootstrap.bat              # Windows
 4. 启动机器人：`python bot.py`
 5. 体检：`python3 scripts/deploy_check.py`
 
-> **不用算力机也能跑**：`.env` 里 `NODE_COMPUTE=0`（默认）即可，
+> **不用算力机也能跑**：`.env` 里 `NODE_COMPUTE=0`（发行默认）即可，
 > 检索/记忆/档案全本地；画图/翻唱/语音可接本机 ComfyUI / Demucs / edge-tts。
 > 每个能力一个开关（`NODE_RAG` / `NODE_DRAW` / `NODE_COVER` / `NODE_TTS`…），
 > 详见 [docs/deploy-local.md](docs/deploy-local.md)；
 > 想让 IDE 代配看 [docs/deploy-with-ide.md](docs/deploy-with-ide.md)。
+>
+> **我们线上**：`NODE_COMPUTE=1`，全部走自己的 `node.py`（检索/复盘/画图/翻唱/TTS）；
+> `NODE_*` 不写就继承 1。不要把线上 `.env` 照抄成 0。
 
 Docker 用户：`docker compose up -d`（`data/` 与 `.env` 用挂载，不打进镜像）。
 完整步骤见 [docs/deployment.md](docs/deployment.md)。

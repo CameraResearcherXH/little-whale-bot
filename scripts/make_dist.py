@@ -358,9 +358,12 @@ _DEPLOY_BLOCK = """# ==================== 0. 部署模式（先看这里）=====
 #  体检：    python3 scripts/deploy_check.py
 #  完整说明：docs/deploy-local.md ｜ IDE 代配：docs/deploy-with-ide.md
 #
-#  A 全云 API + 本地检索：NODE_COMPUTE=0（默认）
+#  A 全云 API + 本地检索：NODE_COMPUTE=0（默认，发行版推荐）
 #  B 本地小模型 + 本地 RAG：NODE_COMPUTE=0 + LOCAL_LLM_URL + LOCAL_RAG_VECTOR=1
 #  C 算力机 node：NODE_COMPUTE=1 + AGENT_BASE_URL
+#
+#  ⚠️ 本文件默认 0 是给「新用户零算力跑通」用的。
+#     我们线上 / 有算力机：改成 NODE_COMPUTE=1，下面 NODE_* 不写即全部继承 1。
 NODE_COMPUTE=0
 NODE_RAG=0
 NODE_LIBRARY=0
