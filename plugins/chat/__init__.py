@@ -6498,12 +6498,25 @@ async def _session_worker(bot: Bot, session_key: str):
                             _d_w = str(_wake.get("fallback") or "").strip()
                             _m_w = str(_wake.get("mid") or "")
                         if _d_w:
-                            _msg_w = _d_w[:150]
+                            _kind_w = str(_t_w.get("kind") or _wake.get("kind") or "")
+                            if _kind_w == "song":
+                                # 唱歌：摘要就是成品说明（歌名/时长），照发
+                                _msg_w = _d_w[:150]
+                            else:
+                                # 识图/视频：detail 是内部识别报告，绝不能原样发出去。
+                                # 2026-12-02 真机：群里出现「游戏对局战绩结算界面，
+                                # 左右分列十名玩家的英雄头像、昵称、装备栏…」这种播报。
+                                _msg_w = random.choice([
+                                    "看完了，这张我一时不知道该怎么接",
+                                    "图我看到了，就是有点没头绪",
+                                    "嗯…看完了，先让我缓缓",
+                                ])
                             if _m_w.isdigit():
                                 _msg_w = MessageSegment.reply(int(_m_w)) + _msg_w
                             await bot.send(ev, _msg_w)
                             _LAST_TOOL_SEND[session_key] = time.time()
-                            logger.info(f"[MEDIA] 唤醒轮沉默 → 直接发出摘要 #{_m_w}")
+                            logger.info(
+                                f"[MEDIA] 唤醒轮沉默 → 发一句人话（不发摘要） #{_m_w}")
                     except Exception as _we:
                         logger.debug(f"[MEDIA] 唤醒兜底发送失败: "
                                      f"{type(_we).__name__}: {_we}")

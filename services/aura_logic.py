@@ -669,7 +669,15 @@ def parse_reply(text: str, quote_text: str = "") -> dict:
     for bubble in raw.split("|||"):
         part = bubble.strip()
         if not part: continue
-        regex = re.compile(r"<poke\s*/?>|<reply:\s*#?(\d+)\s*>|<voice>([\s\S]*?)</voice>|<sticker:([^>]+?)>(?:\s*</sticker>)?|!\[[^\]]*\]\(\s*([^)\s]+)\s*\)")
+        regex = re.compile(
+            r"<poke\s*/?>|<reply:\s*#?(\d+)\s*>|<voice>([\s\S]*?)</voice>"
+            r"|<sticker:([^>]+?)>(?:\s*</sticker>)?"
+            r"|!\[[^\]]*\]\(\s*([^)\s]+)\s*\)"
+            # 2026-12-02 真机：模型自己编了个 <review>2143023100</review> 当引用，
+            # parse_reply 不认识 → 原样发进群。尖括号标签只认上面几种
+            # （<at:…> 要留给发送层），其余整段丢弃。
+            r"|<(?!at:)(?P<utag>[A-Za-z][A-Za-z0-9_:-]{0,24})>[^<]*</(?P=utag)>"
+            r"|</?(?!at:)[A-Za-z][A-Za-z0-9_:-]{0,24}>")
         last = 0
         for m in regex.finditer(part):
             from_idx = len(items)
