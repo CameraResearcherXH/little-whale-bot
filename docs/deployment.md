@@ -6,6 +6,10 @@
 > 2026-11-30 补充：本地零算力、三方资源包、AstrBot/MaiBot 迁移、人格卡字数、
 > 模型分配、WebUI、交给 AI 助手部署的边界，统一见
 > [onboarding-and-migration.md](onboarding-and-migration.md) 与 [../HARNESS.md](../HARNESS.md)。
+>
+> 2026-12-04 补充：NapCat / SnowLuma 协议端、本地 RAG / node RAG、
+> 功能部署矩阵、小模型选择脚本，统一见
+> [deployment-matrix.md](deployment-matrix.md)。
 
 ## 0. 组成
 

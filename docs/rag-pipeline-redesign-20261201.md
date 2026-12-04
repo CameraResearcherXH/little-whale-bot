@@ -4,6 +4,10 @@
 > 用户原话：「我们分的不同的 RAG 要不同的用法。虽然搜索都是 BM25……我们的整条 pipeline
 > 该像流水线一样归整的流程工作整理。现在各顾各一团乱麻。」
 > 配套文档：`memory-recall-redesign-20261201.md`（记忆侧原则 P1~P7）。
+>
+> **2026-12-03 补**：任何外部/搜索内容入库必须带 `event_at` / `fetched_at` /
+> `time_source`，避免「火山爆发」这种旧闻被当成现在发生。
+> 见 [retrieval-design.md](retrieval-design.md) §11。
 
 ---
 

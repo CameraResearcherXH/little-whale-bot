@@ -117,6 +117,22 @@ _NETEASE_SHORT_RE = re.compile(r"https?://163cn\.tv/\S+", re.I)
 _NOT_SONG_RE = re.compile(r"(playlist|album|djradio|radio|dj)\s*\?", re.I)
 
 
+def _song_singer(song: dict) -> str:
+    """网易云 API：新版返回 `ar`，老版/搜索结果返回 `artists`，两个都认。
+
+    2026-12-03 真机：按 id 查《无名之花》(3413947631) 只有 `ar`，
+    代码只读 `artists` → 歌手空 → 性别判定掉到 L3（算力机听人声），
+    白白多等一轮。
+    """
+    for k in ("ar", "artists"):
+        arr = (song or {}).get(k) or []
+        if isinstance(arr, list) and arr:
+            n = str((arr[0] or {}).get("name") or "").strip()
+            if n:
+                return n
+    return ""
+
+
 def parse_netease_song_id(text: str) -> str:
     """从分享文本/链接里抠出网易云歌曲 id，抠不到返回空串。"""
     s = str(text or "").strip()
@@ -437,14 +453,39 @@ def _pending_item(key: str):
     return item
 
 
+# 回复里的标点先清掉：「我要整首！」「要要要！我也要听整首的」都要认出来
+_REPLY_PUNCT_RE = re.compile(
+    r"[\s，。！？、,.!?~～…:：;；\"'“”‘’()（）\[\]【】<>《》]+")
+_NO_SUB = ("不要", "不用", "不需要", "不了", "算了", "不听", "别发", "别放", "不好")
+
+
+def _clean_reply(t: str) -> str:
+    return _REPLY_PUNCT_RE.sub("", str(t or "")).lower()
+
+
+def _is_no_reply(txt: str) -> bool:
+    return txt in _NO_WORDS or any(w in txt for w in _NO_SUB)
+
+
 async def _is_full_reply(event: MessageEvent) -> bool:
     key = _pkey(event)
     if key not in PENDING_FULL:
         return False
-    txt = event.get_plaintext().strip().lower()
+    txt = _clean_reply(event.get_plaintext())
+    if not txt:
+        return False
+    if _is_no_reply(txt):
+        return True
     if getattr(event, "group_id", None):
-        return txt in (_YES_WORDS_GROUP | _NO_WORDS)
-    return txt in _ALL_WORDS
+        if txt in _YES_WORDS_GROUP:
+            return True
+        # 2026-12-03 真机：晓霜说「我要整首！」「我也要听整首的」，
+        #   以前只做精确匹配（整首/要整首）→ 漏掉 → 落到聊天，
+        #   模型以为她重新点歌，回「行啊，点吧」。
+        return len(txt) <= 12 and "整首" in txt
+    if txt in _ALL_WORDS:
+        return True
+    return len(txt) <= 12 and "整首" in txt
 
 
 # priority=1：比所有对话/指令都高，问完立刻拦，避免「要」被别的插件吃掉
@@ -460,7 +501,7 @@ async def _(bot: Bot, event: MessageEvent):
         await full_reply.finish()
 
     p = Path(item["path"])
-    if event.get_plaintext().strip().lower() in _NO_WORDS:
+    if _is_no_reply(_clean_reply(event.get_plaintext())):
         try:
             p.unlink(missing_ok=True)
         except Exception:
@@ -640,7 +681,7 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         await say("😭 这首曲子被锁了（即使有VIP Cookie也下不了），换一首试试？")
                         return res
 
-                    singer_name = (songs[0].get("artists") or [{}])[0].get("name", "")
+                    singer_name = _song_singer(songs[0])
 
                 # ---------- 下载前先判性别，决定 RVC 参数 ----------
                 # 三级链见 services.song_gender.resolve_gender_chain：
@@ -1436,7 +1477,7 @@ async def _resolve_song_meta(song_name: str) -> dict:
             return {"ok": False, "error": f"找不到《{song_name}》"}
         sid = str(songs[0]["id"])
         title = songs[0].get("name") or song_name
-        singer = (songs[0].get("artists") or [{}])[0].get("name", "")
+        singer = _song_singer(songs[0])
         level = (os.getenv("COVER_SOURCE_LEVEL", "exhigh") or "exhigh").strip()
         url = ""
         for p, params in (
@@ -1464,6 +1505,23 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
     caps = STATUS.get("caps") or set()
     if "rvc" not in caps:
         return None, "算力机不在线或不支持变声"
+    # 2026-12-03：算力机串行，前面若有 RVC 卡死，新任务会排在后面一直超时。
+    # 入队前先看有没有 processing 超过 NODE_STALE_SEC 的任务；有就快速失败，
+    # 不让用户白等 5~10 分钟。
+    try:
+        _now = time.time()
+        _stale_sec = float(os.getenv("NODE_STALE_SEC", "600") or 600)
+        for _tid, _t in list(STATUS.get("tasks", {}).items()):
+            if str((_t or {}).get("status") or "") != "processing":
+                continue
+            _leased = float((_t or {}).get("leased_at") or 0)
+            if _leased and _now - _leased > _stale_sec:
+                _age = (_now - _leased) / 60.0
+                logger.warning(
+                    f"[RVC] 算力机有任务卡住 {_tid}（{_age:.0f} 分钟）→ 快速失败")
+                return None, f"算力机有任务卡住 {_age:.0f} 分钟，先重启 node 再试"
+    except Exception:
+        pass
     ps = VOICE_PRESETS[DEFAULT_PRESET_KEY]
     pitch = int(ps["pitch"])
     try:
@@ -1486,7 +1544,9 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         "rvc_env": {}, "output": "",
     }
     logger.info(f"[RVC] 下发变声任务 {task_id} pitch={pitch}")
-    wait = float(wait_sec or tuning.f("MEDIA_REPEAT_WAIT_SEC") or 300)
+    # 2026-12-03：真机 1.7MB 音频在 6KB/s 链路上下了 291s，原来 300s 等待
+    # 只差十几秒就超时；复读至少给 600s，避免“刚下完就被判超时”。
+    wait = max(600.0, float(wait_sec or tuning.f("MEDIA_REPEAT_WAIT_SEC") or 300))
     for _ in range(max(30, int(wait / 2))):
         await asyncio.sleep(2)
         t = STATUS["tasks"].get(task_id) or {}

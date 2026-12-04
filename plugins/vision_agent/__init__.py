@@ -783,15 +783,18 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             _mtask = _mt2.create(
                 kind=_k0, session_key=session_key, mid=_msg_mid,
                 qq=str(event.user_id), name=_nick0,
-                gid=str(event.group_id), event=event, bot=bot)
+                gid=str(event.group_id), req_mid=_msg_mid,
+                event=event, bot=bot)
             if _mtask:
                 _mt2.start(_mtask["id"])
-                from plugins.chat import media_ack as _mack
-                await _mack(bot, event, _msg_mid, kind=_k0)
+                _acked = False
+                if _mt2.ack_enabled(_k0):
+                    from plugins.chat import media_ack as _mack
+                    _acked = await _mack(bot, event, _msg_mid, kind=_k0)
                 from services import segments as _sg0
                 _sg0.set_media(session_key, _msg_mid, kind=_k0, state="running")
                 logger.info(f"[MEDIA] 搁置识图 #{_msg_mid}（{_k0}）→ "
-                            f"ack 已发，识完走唤醒轮")
+                            f"{'ack 已发' if _acked else '静默处理'}，识完走唤醒轮")
         except Exception as _me:
             logger.debug(f"[MEDIA] 记账失败，退回当场回: {type(_me).__name__}: {_me}")
             _mtask = {}
@@ -836,8 +839,12 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     # 👇 走「结构化识别 + 联网核验 + 指纹缓存」：
     #    VL 对画面的描述可信，但对动漫角色/名人的**专名**幻觉率极高（实测 ~60%）。
     #    所以让它把「看到的画面」和「猜的作品/角色」分开写，专名再拿搜索结果核对一遍。
+    _vl_calls = 0
+
     async def _vl(prompt: str, max_tokens: int = 200) -> str:
         # GIF 抽帧后是本地生成的 PNG，没有可直传的链接 → url 置空走上传
+        nonlocal _vl_calls
+        _vl_calls += 1
         return await _vl_describe(_vl_data, prompt, max_tokens=max_tokens,
                                   url="" if _is_gif else img_url)
 
@@ -907,6 +914,7 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             logger.info(
                 f"[VISION] report sha={_rep.get('sha1') or '?'} sharp={_q}"
                 f" text={_txt}"
+                f" vl={_vl_calls}"     # 这张图调了几次视觉模型（排查「识别好几遍」）
                 f" 2nd={os.getenv('VISION_SECOND_MODE', 'off')}"
                 f" cost={_rep.get('cost_ms')}ms")
     except Exception as e:

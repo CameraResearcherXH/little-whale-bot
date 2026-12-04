@@ -85,6 +85,9 @@ def _looks_like_noise(s: str) -> bool:
         return True
     if re.fullmatch(r"https?://\S+", s):
         return True
+    # 2026-12-03：@人 / 引用 / 表情残留不是「说话方式」
+    if "@" in s or "<at:" in s.lower() or s.startswith(("[", "【", "（")):
+        return True
     return False
 
 

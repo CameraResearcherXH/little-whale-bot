@@ -315,12 +315,24 @@ async def _(event: MessageEvent):
         image_segment = Message("\n（图池为空，请联系管理员刷新）")
 
     # 发送消息的排版
+    # 2026-12-03：以前是纯文本 `@{nickname}`，sender.nickname 为空时
+    #   会退成「用户1665」，看着像 @ 了一串号码（用户：「白饭团子艾特成号码了」）。
+    #   群里改用真正的 at 段，让 QQ 自己渲染群名片/昵称。
+    try:
+        from nonebot.adapters.onebot.v11 import GroupMessageEvent
+        _is_group = isinstance(event, GroupMessageEvent)
+    except Exception:
+        _is_group = False
+    if _is_group:
+        _head = Message(MessageSegment.at(event.user_id)) + Message("，阁下的今日运势是：\n")
+    else:
+        _head = Message(f"{nickname}，阁下的今日运势是：\n")
     msg = (
-        Message(f"@{nickname}，阁下的今日运势是：\n"
-                f"{title}\n"
-                f"{data['stars']}\n"
-                f"{text}\n"
-                f"{data['detail']}")
+        _head
+        + Message(f"{title}\n"
+                   f"{data['stars']}\n"
+                   f"{text}\n"
+                   f"{data['detail']}")
         + image_segment
         + Message("仅供娱乐｜相信科学｜请勿迷信")
     )

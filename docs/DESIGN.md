@@ -7,7 +7,7 @@
 > **例外**：好感 v2（`AFF_MODEL=v2`）的公式以
 > [affinity-quantification-design.md](affinity-quantification-design.md)（v2.5）为准；
 > 本文 §3.2 只描述 v1（默认线上口径）并指向它。
-> 阅读路线：§0 结论 → §0.1 状态 → §1 一张图 → §3 口径表 → §4 决策记录 → 对应子文档。
+> 阅读路线：§0 结论 → §0.1 legacy 状态 → §0.2 v4 运行形态 → §1 一张图 → §3 口径表 → §4 决策记录 → 对应子文档。
 
 ---
 
@@ -63,7 +63,8 @@
 | 输出气泡 40 字 / 2 泡 | **【已接线】群聊 40 / 私聊 20（拍板不改）** | `OUT_BUBBLE_CHARS` / `OUT_BUBBLES_MAX`（超 2 泡合并转发，不截断）；私聊 `PRIVATE_MAX_HANZI=20` —— **20 是「超过就发合并转发」的阈值，不是字数上限**（用户 2026-11-27 拍板保持 20） |
 | 运行档位（full/eco） | **【已接线】** | `config.POWER_MODE` + `power_on()`；与 `GROUP_WATCH_MODE` 正交 |
 | 长答 long_doc | **【已接线】** | `services/long_doc.py`（判定 + `LONG_DOC_PIECES=3`×`LONG_DOC_PIECE_CHARS=1900`）被 `llm.py` 与 `reply_pipeline` 共用；`build_packet(long_doc=True)` 把 `memory_index` 放到 `CTX_LONG_DOC_EVIDENCE=6000`、`library` 放到 `CTX_LONG_DOC_LIBRARY=3000`（**字符**口径），渲染正文而不是目录；`scripts/check_runtime_wiring.py` 断言 3×1900≤6000 且块真有正文 |
-| 工具检索 top6 | **【已接线】** | `llm.tools_for(key, text)` + `RET_TOOLS_TOP`（send/stay_silent 必留） |
+| 工具检索 top-k + 候选分 | **【已接线】** | `llm.tools_for(key, text)` + `RET_TOOLS_TOP`；core 只留 `send/stay_silent/ask_user`，动态只挂正分候选；`tool_index.score_parts` / `rank_candidates` 给先验分，`call_llm` 只把候选分当提示，最终由主 LLM 选 |
+| 鱼八股最终打分 / 返工 | **【已接线】** | `services/bagu_guard.py` Qwen2.5-7B 打分；高分由 `llm._rewrite_bagu` 让主 LLM 返工一次；默认 `block`，可切 `shadow`；见 [bagu-guard.md](bagu-guard.md) |
 | 收发件人归因 | **【已接线】仅高置信** | `mood_judge.resolve_target` + `[ADDR]`；conf≥`ADDR_ASSERT_MIN` 才改归属 |
 | 互动边 `interaction_edges` | **【已接线】** | `memdb.note_edge` + `[EDGE]`；只记高置信「谁 → 谁」 |
 | 记忆双写 json→sqlite | **【已接线】默认开** | `memory_v2._dual_mirror` + `[MEM] dual-write`；`MEMORY_DUAL_WRITE=0` 关 |
@@ -88,6 +89,62 @@
 > `RET_LIB_LATENCY_MS` 是图书馆延迟告警阈值；`RET_STYLE_TOP` 控制白月光注入几句原话；
 > `RET_WORLD_TOP` 控制图书馆候选池条数；`RET_FUSION_RRF=1` 可开多路 RRF。
 > 线上验证方法见 [verification-runbook.md](verification-runbook.md)。
+
+### 0.2 运行形态（2026-12-04，v4）
+
+> §0.1 是 **NoneBot legacy 链路的接线表**；本节是 v4 新增层的运行形态。
+> 两者不是二选一：线上当前是 `hybrid`，legacy 仍负责生成，v4 负责会话/工具/审计。
+
+```text
+① nonebot legacy
+   plugins/chat → prompt_builder → llm._call_llm_legacy
+   状态：mood / profiles / memory / group_scene
+   工具：旧 handler（无 manifest 的内置工具仍走这里）
+
+② hybrid（代码默认 AGENT_FLOW_MODE=off；线上 .env 设为 on）
+   llm.call_llm
+     → 外层建 ReplySession（finalize / close / outcome）
+     → 生成仍走 legacy
+     → TOOL_EXEC_MODE=registry 时，有 manifest 的插件走 ToolRegistry/gateway
+   产物：data/agent_flow/outcomes.jsonl
+
+③ portable（RUNTIME_MODE=portable，不依赖 NoneBot）
+   ChatEvent → ReplySession → ContextBuilder
+     → ToolRegistry / ChatAdapter
+     → WAITING_USER / decision_id
+   产物：同一套 ReplyOutcome + SessionStore 快照
+```
+
+工具 lane（`plugin.toml` / `ToolManifest.lane`）：
+
+```text
+action     抽牌、搜图、点歌、发消息等有动作的工具
+knowledge  记忆/档案/图书馆/搜索等只读工具
+media      图片、GIF、视频、语音等媒体处理
+protocol   ask_user / send / stay_silent 等协议工具
+```
+
+v4 层的状态口径：
+
+```text
+· ReplySession 只活一轮；关闭后只保留 ReplyOutcome，不把工具流水带进下一轮。
+· ContextBuilder 只读：memory / mood / profiles / style → ContextSlice；
+  不写 mood / affinity / memory。
+· 工具 / RAG / 子 agent 的结果只进本轮上下文，不改 mood / affinity。
+· WAITING_USER 的快照只用于恢复同一轮或附加上轮问答；
+  不是新状态源。
+```
+
+安全边界（不要读成“默认隔离”）：
+
+```text
+· 第三方插件默认只加载 PLUGIN_TRUSTED_DIRS；
+· TOOL_AUTO_DISCOVER=0，function tool 只注册 TOOL_TRUSTED_PLUGINS；
+· 静态扫描 PLUGIN_AUDIT_MODE=block 只挡 eval/exec/os.system/pickle 等
+  字面量高危调用，是“降低误装”的护栏，不是安全沙箱；
+· sandbox=true 的无状态工具走子进程，但子进程仍继承项目 cwd，
+  不隔离文件系统/网络；有状态 NoneBot 插件仍在主进程。
+```
 
 ---
 
@@ -126,6 +183,9 @@ ADR-013 的快速通道；`mind` 只认她的 `[[THINK]]`）。详见 [pipeline-
 | 文档 | 回答什么 | 不回答什么 |
 |---|---|---|
 | **DESIGN.md（本文）** | 全局怎么串、口径是什么、决策是什么 | 具体公式推导 |
+| [agent-flow-v4-design.md](agent-flow-v4-design.md) | **Agent Flow v4 现行架构**：ReplySession / ContextBuilder / ToolRegistry / portable / 多适配器 / 插件工具协议 | v2 心情/好感公式 |
+| [block-routing-report-20261204.md](block-routing-report-20261204.md) | 块级路由与处理的 PASS/SKIP/FAIL 实测报告 | 设计推导 |
+| [style-packs-design.md](style-packs-design.md) | 风格两池、候选菜单、白月光借风格 | 状态公式 |
 | [addressing-design.md](addressing-design.md) | 「谁 → 谁」怎么判、置信度、怎么用于归因/关系/记忆 | 状态公式 |
 | [emotion-dynamics-design.md](emotion-dynamics-design.md) | 心情怎么更新、关系怎么涨/怎么衰减、人设怎么量化、安静/主动 | 检索实现 |
 | [retrieval-design.md](retrieval-design.md) | sqlite 怎么建、时间/情绪怎么优先、关键词工程、和 RAG 怎么分 | 情绪公式 |
@@ -222,7 +282,7 @@ ADR-013 的快速通道；`mind` 只认她的 `[[THINK]]`）。详见 [pipeline-
 | ~~观测噪声 R~~ | `0.02 + 0.60×(1−confidence)²` | 同上（仅回滚）：置信低 → 几乎不动 |
 | 锚点触发 | **每窗按权重混入**；`P` 每 **20 个判读窗口**回补一次（`mood.observe`）；静默回补由**定时器** `anchor_tick` 负责（阈值 `MOOD_ANCHOR_IDLE_MIN=30min`；只认 `MOOD_ANCHOR_THINK_AGE_SEC=**2100s/35min**` 内的 THINK —— 必须 ≥ 30min + tick 间隔 5min，否则几乎永远为假） | `anchor_level` 必填（2026-11-26 用户拍板）；按会话计数，不是全局。**注意**：`observe` 内部没有「静默」判断——它每窗刷新 `anchor_at`/`updated_at`，静默分支会恒 False，2026-11-26 已删 |
 | 锚点映射 | `level ±2 → ±0.7`、`±1 → ±0.35`，**叠在她本人基线上**：`z_abs = clamp(baseline_v + map(level))` | `level` 是相对基线的档位，不是绝对心情值 |
-| 锚点增益 | 每窗混入 `W = 0.45×confidence`（`MOOD_ANCHOR_WEIGHT`）；**全局锚点再 ×`GLOBAL_SHARE`(0.35)**；独立锚点 `K_a = 0.25×confidence`；死区 **0.15（软死区：smoothstep 平滑，不是硬跳过）**；单次 `|Δ_a| ≤ 0.20`（`MOOD_ANCHOR_MAX_MOVE`） | 每窗最多挪「差距的 45%」→ `anchor_level` 占最终 `v` 的大头；周期锚点只补 `P`，不重复拉。**全局 ×0.35 是 2026-11-27 修的**（以前事件步进乘了、锚点没乘，导致最吵的群把全局拉走）；按本表算全局锚点必须记得乘 |
+| 锚点增益 | 每窗混入 `W = 0.45×confidence`（`MOOD_ANCHOR_WEIGHT`）；**全局锚点再 ×`GLOBAL_SHARE`(0.35)**；独立锚点 `K_a = 0.25×confidence`；死区 **0.15（软死区：smoothstep 平滑，不是硬跳过）**；单次 `|Δ_a| ≤ 0.10`（`MOOD_ANCHOR_MAX_MOVE`，2026-12-03 从 0.20 降） | 每窗最多挪「差距的 45%」→ `anchor_level` 占最终 `v` 的大头；周期锚点只补 `P`，不重复拉。**全局 ×0.35 是 2026-11-27 修的**（以前事件步进乘了、锚点没乘，导致最吵的群把全局拉走）；按本表算全局锚点必须记得乘 |
 | ~~强负面护栏~~ | **已删除（ADR-038）**：不再按「@她 + 辱骂词」钳 `v` —— 那是拿对方的话猜她的心情 | 没有 THINK 就不改心情；`mood.fast_guard` 函数保留，**线上无调用**（只有 `test_new_features` 用它做回归） |
 
 > **`P` 已停用（2026-12-02，回应「卡尔曼是不是摆设」→ 结论是「是」）**
@@ -375,7 +435,7 @@ ADR-013 的快速通道；`mind` 只认她的 `[[THINK]]`）。详见 [pipeline-
 |---|---|
 | 单窗 | 8 条消息（`MOOD_JUDGE_CTX`） |
 | 单段 | ≤5 窗（40/8，段上限天然封顶）；**passive 窗只记 `note_window`，不调模型**（2026-11-26，省 ~80% 调用） |
-| 每会话每小时 | ≤30 次（`MOOD_JUDGE_MAX_PER_HOUR`；超了丢掉最早的窗，只判最近几窗） |
+| 每会话每小时 | ≤60 次（`MOOD_JUDGE_MAX_PER_HOUR`；2026-12-04 代码默认 60，旧文档写 30；超了丢掉最早的窗，只判最近几窗） |
 | 单窗 token | **实际 ≈2k**（规则段 ~1.1k 字 + 8×160 ctx + archive/think/src）；1.2k 是旧估算，已不成立 |
 | 锚点 | 每窗按权重混入（`MOOD_ANCHOR_WEIGHT=0.45`）；每 20 窗回补 `P`；静默定时器**只认 30 分钟内的 `[[THINK]]`**（`MOOD_ANCHOR_THINK_AGE_SEC`），且吃判读预算 |
 
@@ -458,6 +518,19 @@ judge 输出的 `target` 字段会被覆盖（`mood_judge.py:1147`）。
 
 > ✅ **G1~G10 全部定案（2026-11-25）**，见 ADR-026~035。
 
+### 3.7 Agent Flow v4 新层口径（2026-12-04）
+
+| 项 | 口径 | 代码 |
+|---|---|---|
+| 一次回复 | 一个 `ReplySession`；关闭只留 `ReplyOutcome` | `services/reply_session.py` |
+| 工具结果 | `summary` 给模型；`data` 深 4 / 项 40 / 字符串 2000 / 总 8KB 截断 | `services/tooling/limits.py` |
+| 工具次数 | 一轮最多 `TOOL_MAX_CALLS_PER_TURN=6` | `services/llm.py` |
+| 工具权限 | `safe` 执行；`owner` 校验主人；`confirm` 只有 NoneBot 主链路能走 ask_user；portable 直接拒绝 | `services/tooling/registry.py` |
+| 工具执行 | `TOOL_EXEC_MODE=registry` 时有 manifest 的插件走 gateway；否则旧 handler | `services/llm.py` |
+| 上下文 | `ContextBuilder` 只读 memory/mood/profiles/style，输出 `ContextSlice`；不写状态 | `services/context/builder.py` |
+| WAITING_USER | portable 可恢复同一轮；NoneBot 重启后退化为新一轮，附带上轮问答 | `services/ask_user.py`、`session_store.py` |
+| 新层状态 | 工具 / RAG / 子 agent 结果只进本轮，不改 mood / affinity / memory | 本表 + §0 因果链 |
+
 ---
 
 ## 4. 决策记录（ADR）
@@ -508,6 +581,8 @@ judge 输出的 `target` 字段会被覆盖（`mood_judge.py:1147`）。
 | ADR-042 | **`anchor_level` 必填，且占最终心情的大头**：每窗按 `W=0.45×conf` 向绝对档位混入（单次 ≤0.20）；每 20 窗只回补 `P`（静默回补在 `anchor_tick`）。**锚点位移 `anchored` 不进好感**，`dv` 只含事件步进 | ✅ 已接线 | 2026-11-26 用户：「锚点要不要强制模型填 anchor_level；可以做个权重，anchor_level 也占一大部分」。纯相对步进会漂，而「每 20 轮纠一次」太弱；把绝对档位变成每窗的主项，`dv` 只负责「这一窗又推了多少」 |
 | ADR-043 | **v1 好感同时吃 `Δ` 和 `dv`**：`0.25×\|Δ\|×gain(≈0.10)×人设项` + `0.30×三段式(dv)`，单次夹 `AFF_V1_CAP=0.15`（= 日上限） | ✅ 已接线（`AFF_MODEL=v1` 默认） | 2026-11-26 用户：「v1 可以吃个 _delta 和 dv 的系数，不就都吃上，好感也不会那么快了，也能拟合上；当然还有一见钟情那几种突变性事件」。旧 v1 只吃名义步长 `Δ`，事件一重就按满格走（比心情实际位移快得多），且与「好感只吃心情涨落」矛盾；压小 `Δ` 系数后日常变慢，`dv` 尾部仍能一次跳 ≈0.12 |
 | ADR-044 | **纪律要落到代码**：`±3` 每会话每日限 `MOOD_IMPACT3_DAILY_MAX=1` 次，超了降 `±2`；锚点死区改**软死区**（smoothstep，不再硬跳过） | ✅ 已接线（2026-11-27） | 2026-11-27 外部审计：prompt 写「±3 一天一次」但代码无计数；死区 0.15 让 EMA 变 bang-bang。都改成「可复现的代码行为」，不是文档承诺 |
+| ADR-046 | **本地梗百科**：6792 条 cnmeme.wiki 词库落 `data/memewiki/memes.db`，意图层/流水线按标点切词扫梗，命中只注入 1~2 条「怎么接 + 含义」；运行时只读不联网，更新走 `scripts/sync_memewiki.py`；成人标签默认跳过 | ✅ 已接线（2026-12-03） | 用户：「意图理解层要会查字典……避免被梗拖入非正确理解」。谐音/黑话不能靠模型硬猜；先查本地，查不到就说不知道，别编出处 |
+| ADR-045 | **回复语料两池**：她自己的历史回复按「性格 / 梗串子」两池检索（BM25 + 向量补充），每轮给 API 2 条性格 + 0~2 条梗/阴阳 + 1 条语义最近的**候选菜单**，由 API 按人设底色/心情/好感/场景自己选；不预选、不拼句子；人格白名单硬过滤 + 场景只做 prompt 提示（不硬门控）+ 短样本（≤40 字）；**草稿→向量检索→二次加工（`STYLE_POLISH`）** | ✅ 已接线（2026-12-03） | 用户：「整体回复人机感重……可以分为性格类和梗串子类，两种加权选，拼装句子让 API 选」。预选 1+1 等于替她做风格决定；摊开候选 + 允许阴阳，才更可能在心情波动时选到怼/阴阳。梗不一定带梗词，BM25 不够，补向量；草稿再加工是第二层保险 |
 
 > **数值验算（2026-11-26 外部审计要求，写 ADR 必须算一遍）**
 >
@@ -550,7 +625,8 @@ judge 输出的 `target` 字段会被覆盖（`mood_judge.py:1147`）。
 | 接入 / 收发件人 | `plugins/chat`、`services/segments.py`、`services/group_scene.py` |
 | 状态（心情/关系） | `services/mood.py`、`services/mood_judge.py`、`services/profiles.py`、`services/group_mood.py`、`services/quiet_advisor.py`、`services/relationship.py`、`services/persona_traits.py` |
 | 记忆 / 检索 | `services/memory_v2.py`、`services/memdb.py`、`services/scene_auditor.py`、`services/mmr.py` |
-| 人格 / 生成 | `services/persona.py`、`services/prompt_builder.py`、`services/llm.py`、`services/aura_logic.py`、`services/ctx_budget.py`、`services/style_vault.py`、`services/white_moon.py` |
+| 人格 / 生成 | `services/persona.py`、`services/prompt_builder.py`、`services/llm.py`、`services/aura_logic.py`、`services/ctx_budget.py`、`services/style_vault.py`、`services/style_packs.py`、`services/white_moon.py` |
+| 检索词 | `services/rag_query.py`（短关键词；不把整份 prompt 传给 RAG） |
 | 规矩 / 自驱 | `services/chat_switch.py`、`services/referee.py`、`services/group_roster.py`、`services/proactive.py` |
 | 干活的手 | `plugins/draw`、`plugins/song_cover`、`plugins/vision_agent`、`plugins/napcat_tools` |
 | 观测 / 评测 | `services/llm_usage.py`、`services/reply_pipeline.py`、`core/tuning.py`、`scripts/eval_gold.py`、`scripts/build_gold_questions.py` |

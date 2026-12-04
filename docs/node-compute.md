@@ -6,6 +6,9 @@
 > **2026-12-02：node 现在是可选的。** 不搭算力机也能跑：检索/复盘/画图/翻唱/语音
 > 都有本地替代，见 [deploy-local.md](deploy-local.md)。每个能力用
 > `NODE_DRAW/NODE_COVER/NODE_TTS/NODE_REFLECT…` 单独切 1（node）/0（本地）。
+>
+> 2026-12-04：NapCat / SnowLuma、本地 RAG / node RAG、功能矩阵的总表见
+> [deployment-matrix.md](deployment-matrix.md)。
 
 ---
 
@@ -20,7 +23,7 @@ QQ 机器人（服务器 /app）
    ▼
 算力机 node.py
    │  3. 按 task["type"] 分发给 TASK_HANDLERS
-   │     cover / split / audio_separation / rvc / rvc_mix /
+   │     cover / mixed_cover / split / audio_separation / rvc / rvc_mix /
    │     tts / reflection / probe / draw
    ▼
 本地服务：ComfyUI(8188) / RVC / IndexTTS(7860) / ffmpeg / Demucs

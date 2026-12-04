@@ -134,17 +134,94 @@ def draw_card() -> dict:
     }
 
 
-def _name_of(qq: str) -> str:
-    """昵称优先（群名片/档案），拿不到就用 QQ 尾号。"""
+def _name_of(qq: str, gid: str = "") -> str:
+    """名字：群聊现场（群名片）优先 → 档案 → QQ 尾号。
+
+    2026-12-03：以前只查 profiles.nickname（QQ 昵称），和群名片对不上，
+    塔罗卡片上会出现「下个纪元见~喵」而不是群里叫的「白饭团子」。
+
+    2026-12-04：`/塔罗总结` 是命令入口，TOOL_CTX 里没有 event；
+    现在允许调用方显式传 gid，否则总结卡片会全部退回 QQ 昵称。
+    """
+    q = "".join(ch for ch in str(qq or "") if ch.isdigit())
+    # ① 现场里最近用的名字（群名片优先，见 access.display_name）
+    try:
+        from . import llm, group_scene
+        if not gid:
+            ev = llm.TOOL_CTX.get("event")
+            gid = str(getattr(ev, "group_id", "") or "")
+        if gid and q:
+            n = group_scene.name_of(gid, q)
+            if n:
+                return n
+    except Exception:
+        pass
+    # ② 档案里的昵称
     try:
         from . import profiles
-        n = str((profiles.get_profile(str(qq)) or {}).get("nickname") or "").strip()
+        n = str((profiles.get_profile(q) or {}).get("nickname") or "").strip()
         if n:
             return n
     except Exception:
         pass
-    q = str(qq or "")
     return f"…{q[-4:]}" if len(q) > 4 else (q or "?")
+
+
+def _clean_person_query(raw: str) -> str:
+    """把模型常传的几种写法统一成「名字 / 完整 QQ / 尾号」。
+
+    · @名字 / ＠名字
+    · QQ4966 / QQ 4966
+    · 白饭团子(4966) / 白饭团子（4966）
+    · 白饭团子 4966
+    """
+    s = str(raw or "").strip().lstrip("@＠").strip()
+    s = re.sub(r"^QQ\s*(?=\d)", "", s, flags=re.IGNORECASE).strip()
+    s = re.sub(r"[（(]\s*\d{3,12}\s*[)）]\s*$", "", s).strip()
+    s = re.sub(r"\s+\d{3,12}$", "", s).strip()
+    return s
+
+
+async def _resolve_qq(raw: str) -> str:
+    """「完整 QQ / 群名片 / 4 位尾号」→ 完整 QQ；认不出返回空串。
+
+    2026-12-03：模型会把群聊标签里的「名字(4966)」当成 QQ 号传进来，
+    于是 at(4966) 在群里显示成一串号码。这里统一走名册解析；
+    解析不出来就**不抽**，别拿尾号当 QQ。
+
+    2026-12-04：帮别人抽时模型经常传「白饭团子(4966)」或「@白饭团子」；
+    先清洗再查，名册查不到再用 group_scene 缓存兜底。
+    """
+    raw = _clean_person_query(raw)
+    if not raw:
+        return ""
+    m = re.fullmatch(r"(?:QQ)?\s*(\d{5,12})", raw, re.I)
+    if m:
+        return m.group(1)
+    try:
+        from . import llm, group_roster
+        ev = llm.TOOL_CTX.get("event")
+        bot = llm.TOOL_CTX.get("bot")
+        gid = str(getattr(ev, "group_id", 0) or "")
+        if gid and bot:
+            members = await group_roster.members_of(bot, gid)
+            hit = group_roster.find(members, raw, limit=1)
+            if hit:
+                return str(hit[0].get("user_id") or "")
+        # bot/名册不可用时，用群聊现场缓存的「名字 -> QQ」兜底
+        if gid:
+            from . import group_scene
+            nmap = group_scene.names_of(gid, {}) or {}
+            ql = raw.lower()
+            exact = [q for n, q in nmap.items() if str(n).strip().lower() == ql]
+            if len(exact) == 1:
+                return str(exact[0])
+            sub = [q for n, q in nmap.items() if ql and ql in str(n).lower()]
+            if len(sub) == 1:
+                return str(sub[0])
+    except Exception as e:
+        logger.debug(f"[TAROT] 解析 {raw!r} 失败: {type(e).__name__}: {e}")
+    return ""
 
 
 def _luck_short(meaning: str, n: int = 30) -> str:
@@ -155,7 +232,7 @@ def _luck_short(meaning: str, n: int = 30) -> str:
     return s[:n] + ("…" if len(s) > n else "")
 
 
-def today_summary(limit: int = 20) -> dict:
+def today_summary(limit: int = 20, gid: str = "") -> dict:
     """今天谁抽了什么（按抽牌时间排序，不带图）。
 
     返回 {"date": "2026-12-02", "total": N, "rows": [
@@ -176,7 +253,7 @@ def today_summary(limit: int = 20) -> dict:
             upright = bool((rec or {}).get("upright"))
             rows.append({
                 "qq": str(qq),
-                "name": _name_of(str(qq)),
+                "name": _name_of(str(qq), gid=gid),
                 # 只留中文名（「愚者(The Fool)」→「愚者」），一行放得下
                 "card": re.sub(r"\s*\(.*?\)", "", card["name"]).strip(),
                 "position": "正位" if upright else "逆位",
@@ -191,11 +268,32 @@ def _image_of(index: int) -> Path:
     return IMG_DIR / f"{index}.png"
 
 
-async def _send_card_image(bot, ev, index: int) -> str:
+def _pending_meta() -> dict:
+    """本轮「待发塔罗牌」的元信息：图片绝对路径 → 谁/什么牌。
+
+    为什么需要：牌面图只是张画，群里连着几个人抽，图上没名字、她再忘记配字，
+    根本分不清是谁的牌（用户 2026-12-03）。这里记一份，send 工具兜底用。
+    """
+    try:
+        from . import llm
+        m = llm.TOOL_CTX.get("tarot_pending")
+        if not isinstance(m, dict):
+            m = {}
+            llm.TOOL_CTX["tarot_pending"] = m
+        return m
+    except Exception:
+        return {}
+
+
+async def _send_card_image(bot, ev, index: int, *, qq: str = "",
+                           name: str = "", position: str = "",
+                           card: str = "", luck: str = "") -> str:
     """把牌面图交给 bot.send（hold 工具会拦成待发编号）。
 
     2026-12-01：抽牌和「今天已经抽过」两条路径都要发图 —— 以前重复抽直接 return，
     她嘴上说「还是那张正位恶魔」，用户屏幕上什么都没有，看着就像没抽成。
+    2026-12-03：图前先 @ 本人（群聊），并在待发元信息里记下牌名/正逆位/短牌义，
+    这样「谁抽的」和「解说不解说」都不再依赖模型记得。
     """
     img = _image_of(index)
     if not (bot and ev):
@@ -203,11 +301,27 @@ async def _send_card_image(bot, ev, index: int) -> str:
     if not img.exists():
         return "（没有这张牌的图，口述牌名和牌义就好）"
     try:
-        from nonebot.adapters.onebot.v11 import MessageSegment
-        await bot.send(event=ev,
-                       message=MessageSegment.image(f"file://{img.resolve()}"))
-        return ("（牌面图已进待发列表。**必须**用 send(pending=编号, text=你的解读) "
-                "把图和一句解说一起发出去；只发图不配解说，对方会以为没抽成。）")
+        from nonebot.adapters.onebot.v11 import (
+            Message, MessageSegment, GroupMessageEvent)
+        _q = "".join(ch for ch in str(qq or "") if ch.isdigit())
+        msg = Message()
+        # 群里先 @ 本人：QQ 会自己渲染群名片，不会出现「@100000009」。
+        # 只认完整 QQ（≥5 位）：4 位尾号 at 出去就是一串号码。
+        if len(_q) >= 5 and isinstance(ev, GroupMessageEvent):
+            msg += MessageSegment.at(int(_q))
+        msg += MessageSegment.image(f"file://{img.resolve()}")
+        try:
+            _pending_meta()[str(img.resolve())] = {
+                "qq": _q, "name": str(name or ""),
+                "position": str(position or ""), "card": str(card or ""),
+                "luck": str(luck or ""),
+            }
+        except Exception:
+            pass
+        await bot.send(event=ev, message=msg)
+        return ("（牌面图已进待发列表，图前已经自动 @ 了本人，文字里不用再写 @。"
+                "**必须**用 send(pending=编号, text=你的解读) 把图和一句解说一起发出去；"
+                "如果只发图，系统会替你补一句牌义，但最好还是你自己说。）")
     except Exception as e:
         logger.warning(f"[TAROT] 牌面图发送失败: {type(e).__name__}: {e}")
         return "（牌面图没发出去，口述牌名和牌义就好）"
@@ -238,7 +352,10 @@ async def _send_summary_card(data: dict) -> str:
 
 async def today(args: dict) -> str:
     """LLM 工具：今天谁抽了什么（文字给模型，卡片进待发列表）。"""
-    data = today_summary(limit=20)
+    from . import llm
+    ev = llm.TOOL_CTX.get("event")
+    gid = str(getattr(ev, "group_id", "") or "")
+    data = today_summary(limit=20, gid=gid)
     if not data["total"]:
         return "今天还没人抽塔罗牌。"
     lines = [f"今天共 {data['total']} 人抽了塔罗（{data['date']}）："]
@@ -256,11 +373,19 @@ async def draw(args: dict) -> str:
     """抽一张塔罗牌；每人每天一张，重复抽返回当天同一张。"""
     from . import llm
 
-    qq = str((args or {}).get("qq") or llm.TOOL_CTX.get("speaker_qq") or "")
     ev = llm.TOOL_CTX.get("event")
-    if not qq and ev is not None:
-        qq = str(getattr(ev, "user_id", "") or "")
-    qq = "".join(ch for ch in qq if ch.isdigit())
+    raw = str((args or {}).get("qq") or "").strip()
+    speaker = str(llm.TOOL_CTX.get("speaker_qq") or "")
+    if not speaker and ev is not None:
+        speaker = str(getattr(ev, "user_id", "") or "")
+    speaker = "".join(ch for ch in speaker if ch.isdigit())
+    if raw:
+        qq = await _resolve_qq(raw)
+        if not qq:
+            return (f"没认出「{raw}」是谁。qq 要么填**完整 QQ 号**，要么填群里能对上的名字；"
+                    "别填 4 位尾号（那只是群聊标签的缩写）。拿不准就问一句，别猜。")
+    else:
+        qq = speaker
 
     today = _today()
     limits = _load_limits()
@@ -272,6 +397,8 @@ async def draw(args: dict) -> str:
 
     # 每人每天一张：抽过就返回当天同一张，不再随机
     # 2026-12-01：这条路径**也要发图**（见 _send_card_image 的注释）。
+    who = _name_of(qq) if qq else "对方"
+
     if qq and users.get(qq):
         rec = users[qq] or {}
         idx = int(rec.get("card") or 0)
@@ -279,10 +406,13 @@ async def draw(args: dict) -> str:
         card = CARDS[idx]
         pos = "正位" if upright else "逆位"
         meaning = card["upright"] if upright else card["reversed"]
-        note = await _send_card_image(bot, ev, idx)
-        return (f"{qq} 今天已经抽过了（每人每天 {PER_DAY} 张），结果没变：\n"
+        note = await _send_card_image(
+            bot, ev, idx, qq=qq, name=who, position=pos,
+            card=re.sub(r"\s*\(.*?\)", "", card["name"]).strip(),
+            luck=_luck_short(meaning))
+        return (f"{who} 今天已经抽过了（每人每天 {PER_DAY} 张），结果没变：\n"
                 f"{pos}「{card['name']}」\n{meaning}\n"
-                "别再抽一次；把这张牌和牌义用自己的话说给对方，别照抄。" + note)
+                "别再抽一次；把这张牌和牌义用自己的话说给这个人，别照抄。" + note)
 
     card = draw_card()
     if qq:
@@ -290,9 +420,12 @@ async def draw(args: dict) -> str:
                      "ts": int(time.time())}
         _save_limits({"date": today, "users": users})
 
-    note = await _send_card_image(bot, ev, card["index"])
+    note = await _send_card_image(
+        bot, ev, card["index"], qq=qq, name=who, position=card["position"],
+        card=re.sub(r"\s*\(.*?\)", "", card["name"]).strip(),
+        luck=_luck_short(card["meaning"]))
 
-    return (f"抽到了：{card['position']}「{card['name']}」\n"
+    return (f"抽到了（{who}）：{card['position']}「{card['name']}」\n"
             f"牌义：{card['meaning']}\n"
             f"每人每天限 {PER_DAY} 张，今天已经用掉。\n"
-            "用她自己的语气解读这张牌，别照抄牌义。" + note)
+            f"用她自己的语气解读这张牌，说清这是给 {who} 抽的，别照抄牌义。" + note)

@@ -160,8 +160,11 @@ VISION_PROMPT_STRUCT = (
     "看这张图，严格按下面六行输出，不要任何多余内容、不要分点解释：\n"
     "标记：如果画面是成人/擦边/血腥/恶心内容写「NSFW」；否则写「正常」\n"
     "类型：如果是截图/聊天记录/文档/表格/网页这类「以文字为主」的图写「文字图」；否则写「图片」\n"
-    "画面：只写你真正看到的（发色、发型、服装、动作、构图、道具），"
-    "不超过 60 字，不要写作品名或人名\n"
+    "画面：只写你真正看到的（发色、发型、服装、动作、构图、道具、车辆/摊位/货物），"
+    "不超过 100 字，不要写作品名或人名；看到长条形木箱/棺木/棺材必须直接写"
+    "「棺木/棺材」及数量、摆放位置，不要写成「长条状物体」；如果招牌/文字是商品名"
+    "但画面物体明显不是该商品（例如写「腊肉」但实际是棺木），写"
+    "「文字与画面冲突：文字说X，画面实际是Y」，不要按招牌把物体改写成商品。\n"
     + _TEXT_LINE +
     "作品：认得出就写作品名；认不出但能联想到最像的，写「X（猜）」；完全没头绪写「不确定」\n"
     "角色：同上。哪怕只有三成把握也写出来，格式「名字（猜）」；完全没头绪写「不确定」"
@@ -242,6 +245,39 @@ def fingerprint(image_bytes: bytes) -> str:
     return hashlib.sha1(image_bytes).hexdigest()[:16]
 
 
+def phash(image_bytes: bytes) -> str:
+    """感知哈希（dHash 64 位 + aHash 64 位）。
+
+    为什么需要：QQ 转发/另存会把同一张图重新编码，字节变了 → sha1 指纹变 →
+    缓存穿透 → 同一张图被识别两遍（真机：同一张「yue了」表情 6 分钟内识别两次）。
+    这里用「缩到 8x8 灰度后比像素」的视觉指纹，两张 128 位都相同才复用缓存；
+    再叠加文件大小 ±10% 校验，避免把同系列不同表情误当成同一张。
+    """
+    if not image_bytes:
+        return ""
+    try:
+        import io
+        from PIL import Image as _Img
+        im = _Img.open(io.BytesIO(image_bytes)).convert("L")
+        # dHash：9x8，比较相邻像素
+        d = im.resize((9, 8), _Img.Resampling.LANCZOS)
+        px = list(d.getdata())
+        bits = 0
+        for y in range(8):
+            for x in range(8):
+                bits = (bits << 1) | (1 if px[y * 9 + x] > px[y * 9 + x + 1] else 0)
+        # aHash：8x8，与均值比
+        a = im.resize((8, 8), _Img.Resampling.LANCZOS)
+        pxa = list(a.getdata())
+        avg = sum(pxa) / max(1, len(pxa))
+        bits2 = 0
+        for v in pxa:
+            bits2 = (bits2 << 1) | (1 if v > avg else 0)
+        return f"{bits:016x}{bits2:016x}"
+    except Exception:
+        return ""
+
+
 def _load_cache() -> dict:
     if CACHE_FILE.exists():
         try:
@@ -286,6 +322,37 @@ def get_cached(fp: str) -> dict | None:
     cache[fp] = rec
     _save_cache(cache)
     return rec
+
+
+def get_cached_by_ph(ph: str, size: int = 0) -> dict | None:
+    """按感知哈希找同图（不同压缩/转发的同一张图）。
+
+    只在 sha1 指纹没命中时兜底；要求 128 位视觉指纹完全相同，且字节大小相差
+    ≤10%（或 4KB 内），降低「同系列不同表情」误命中。
+    """
+    if not ph:
+        return None
+    cache = _load_cache()
+    for _k, rec in cache.items():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ph") != ph:
+            continue
+        if int(rec.get("v") or 1) != CACHE_VER:
+            continue
+        try:
+            _sz = int(rec.get("bytes") or 0)
+            if size and _sz:
+                _tol = max(4096, int(size * 0.10))
+                if abs(_sz - size) > _tol:
+                    continue
+        except Exception:
+            pass
+        rec["ts"] = time.time()
+        cache[_k] = rec
+        _save_cache(cache)
+        return rec
+    return None
 
 
 def put_cache(fp: str, rec: dict) -> None:
@@ -994,10 +1061,15 @@ GIF_SUMMARY_PROMPT = (
 
 
 def _gif_need_summary(text: str) -> bool:
-    """判断模型是不是还在逐格罗列（≥3 个分句基本就是报菜名了）。"""
+    """判断模型是不是还在逐格罗列。
+
+    2026-12-03：原来 ≥3 个分句就再问一次。但「谁做了什么、结果怎样」本来就
+    常写成 3 个短句（真机：「猫耳少女闭眼甩头发；越甩越猛；风一般凌乱」），
+    于是每张动图都白烧第二次视觉调用。改成 ≥4 句或明显过长才重问。
+    """
     t = _FRAME_ENUM_RE.sub(" ", str(text or ""))
     parts = [p for p in re.split(r"[；;。，,]", t) if p.strip()]
-    return len(parts) >= 3
+    return len(parts) >= 4 or len(t) > 70
 
 
 async def _gif_summary(vl_call) -> str:
@@ -1082,9 +1154,15 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
       sources 各来源原始结果
     """
     fp = fingerprint(image_bytes)
+    # 感知哈希：同一张图被 QQ 重新编码后字节变了，sha1 会穿透 → 用它兜底
+    _ph = phash(vl_bytes or image_bytes)
 
     # ① 缓存命中：不调视觉、不搜索
     cached = get_cached(fp)
+    if not cached and _ph:
+        cached = get_cached_by_ph(_ph, len(vl_bytes or image_bytes))
+        if cached:
+            logger.info(f"[VISION] ♻️ 感知哈希命中（同图不同压缩，{_ph[:8]}）")
     # 老缓存里可能有「desc=正常」这种坏条目（2026-12-02 前写入的）→ 当没缓存，重识别
     if cached and is_marker_only(cached.get("desc")):
         logger.info(f"[VISION] 缓存里的描述是标记词（{cached.get('desc')!r}）→ 忽略缓存重识别")
@@ -1138,7 +1216,11 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
     #    比任何检索都便宜有效。没有附言就不加。
     hint = str(hint or "").strip()
     if hint:
-        prompt += f"\n\n（发送者发这张图时说的话，可能相关也可能无关，仅供线索：{hint[:120]}）"
+        # 2026-12-03：真机「神奇宝贝来了」→ 视觉模型把一张《蓝色星原》的图
+        #    说成宝可梦。发送者的话经常是玩笑/故意误导，必须写清「以画面为准」。
+        prompt += (f"\n\n（发送者发这张图时说的话，可能相关也可能无关，"
+                   f"**也可能是玩笑或故意说错**；只当线索，画面以你看到的为准："
+                   f"{hint[:120]}）")
 
     # 👇 多源搜图和视觉模型**并行**：不额外等，失败也不影响识图
     _extra_task = None
@@ -1357,13 +1439,14 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
             lines.append(
                 f"（角色有 {len(chars)} 个候选，拿不准是谁就别点名，正常说画面就行。）")
     elif weak:
-        # 相似度没到采信线，但候选仍有信息量 —— 给 DeepSeek 当线索，比「啥都没有」强
-        lines.append(
-            "trace.moe：没有可靠命中；最接近的候选："
-            + "、".join(f"《{c['work']}》{c['similarity']:.2f}" for c in weak[:3])
-            + "（相似度偏低，只能当线索：如果你自己看也觉得像，就用「这是X吧」的推测语气，"
-              "**不要当事实**）"
-        )
+        # 2026-12-03：**不把低置信候选写进报告**。
+        # 真机（11:43 动图）：trace.moe 对一张普通动漫表情包给了
+        # 《海贼王》0.67 / 《GTO》0.56 这种随机结果，DeepSeek 看到后容易
+        # 顺着编出「这是XX吧」，准确率反而更低。候选只留在 sources 里排查用。
+        logger.info(f"[VISION] 低置信候选（不写进报告）："
+                    + "、".join(f"《{c['work']}》{c['similarity']:.2f}"
+                               for c in weak[:3]))
+        lines.append("trace.moe：没有可靠命中（相似度太低，不列候选，免得误导）")
     elif TRACE_MOE:
         lines.append("trace.moe：没有可靠命中（不是动漫截图，或结果太分散）")
     if extra:
@@ -1464,6 +1547,9 @@ async def recognize(image_bytes: bytes, vl_call, *, url: str = "", hint: str = "
             f"{_second_name}+qwen" if alt_parsed else "qwen"),
         "episode": anime.get("episode") if trace_ok else None,
         "confidence": anime.get("confidence") if trace_ok else "",
+        # 感知哈希 + 字节数：下次同一张图被重新压缩时用它命中缓存
+        "ph": _ph,
+        "bytes": len(vl_bytes or image_bytes),
     }
     logger.info(f"[VISION] 📋 多源报告：\n{report}")
     put_cache(fp, rec)

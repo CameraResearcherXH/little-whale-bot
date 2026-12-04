@@ -87,3 +87,33 @@ ssh -L 8787:127.0.0.1:8787 admin@服务器
 | 记忆页空白 | `MEMORY_BACKEND=sqlite` 时看 `data/memory.db` 是否存在；JSON 看 `data/memory/index.json` |
 | 表情缩略图 404 | `data/stickers/index.json` 里的路径可能已失效；重新导入/整理表情 |
 | 日志提示未开启 | `WEBUI_ALLOW_DOCKER=1` 启动 WebUI |
+
+## 7. 部署 / 协议端 / RAG 可见性（2026-12-04 审计）
+
+现在 WebUI 已有：
+
+```text
+概览：能力开关矩阵
+模型与开关：NODE_* / 各角色 provider/model / 本地 Ollama / ComfyUI / 翻唱 / TTS
+维护：重启 bot / 上传资源 / 部署体检提示
+```
+
+还**没有**专门展示：
+
+```text
+NapCat / SnowLuma 协议端是否 connected
+反向 WS 地址 / 最后一条事件时间
+本地 RAG：BM25 条数、向量索引条数、最后重建时间
+node RAG：AGENT_BASE_URL 健康、/api/agent/recall 延迟、fallback 次数
+```
+
+建议下一步加一个「部署」页或 `/api/deploy`，只读展示：
+
+```text
+protocol: napcat|snowluma|unknown
+ws_connected: bool
+local_rag: {bm25: n, vector: n, index_at: ts}
+node_rag: {online: bool, latency_ms: n, fallback: n}
+```
+
+不需要在 WebUI 里改协议端配置；协议端登录仍交给 NapCat/SnowLuma 自己的界面。

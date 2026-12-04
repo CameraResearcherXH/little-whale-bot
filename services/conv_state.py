@@ -217,6 +217,7 @@ async def update(key: str, lines, force: bool = False) -> bool:
 
     _LAST_AT[key] = now
     _LAST_SIG[key] = sig
+    _t0 = time.monotonic()
     try:
         async with httpx.AsyncClient(**kwargs) as client:
             try:
@@ -246,6 +247,12 @@ async def update(key: str, lines, force: bool = False) -> bool:
     obj = _parse(content)
     if not isinstance(obj, dict):
         return False
+    try:
+        from . import agent_trace
+        agent_trace.dump("conv_state", key, MODEL, prompt, content,
+                         ms=(time.monotonic() - _t0) * 1000)
+    except Exception:
+        pass
     out = {"_at": time.time()}
     got = 0
     for k in _ORDER:

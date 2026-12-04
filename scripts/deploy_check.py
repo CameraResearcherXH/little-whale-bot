@@ -41,6 +41,7 @@ OK, WARN, BAD, INFO = "✅", "⚠️", "❌", "·"
 rows: list[tuple[str, str, str, str]] = []   # (level, 分类, 项目, 说明)
 blocking: list[str] = []
 NODE_ONLINE = False
+HW_REC: dict = {}
 
 
 def add(level: str, cat: str, item: str, msg: str = "", *, block: bool = False):
@@ -176,7 +177,26 @@ def check_config():
         pass
 
 
-# ================= 3. 三种部署形态 =================
+# ================= 3. 硬件 + 三种部署形态 =================
+def check_hardware():
+    global HW_REC
+    try:
+        from services import hardware
+        prof = hardware.detect(ROOT)
+        HW_REC = hardware.recommend(prof)
+        add(INFO, "硬件", "本机", prof.summary())
+        if HW_REC.get("model"):
+            add(OK, "硬件", "推荐本地模型",
+                f"{HW_REC['model']}（{HW_REC['why']}）")
+        else:
+            add(WARN, "硬件", "推荐本地模型",
+                "不建议跑本地模型；子 agent 走云端或 node")
+        add(INFO, "硬件", "推荐子 agent 超时",
+            f"{float(HW_REC.get('agent_timeout') or 2.5):g}s")
+    except Exception as e:
+        add(WARN, "硬件", "探测失败", f"{type(e).__name__}: {e}")
+
+
 def check_modes():
     global NODE_ONLINE
     try:
@@ -213,10 +233,17 @@ def check_modes():
             except Exception:
                 pass
         add(OK, "本地模型", "Ollama", f"{host}:{port}（{len(models)} 个模型）")
-        want = ev("LOCAL_LLM_MODEL", "qwen2.5:7b")
-        has = any(m == want or m.startswith(want.split(":")[0]) for m in models)
-        add(OK if has else WARN, "本地模型", want,
-            "已拉取" if has else f"没找到（ollama pull {want}）")
+        want = ev("LOCAL_LLM_MODEL") or str(HW_REC.get("model") or "")
+        if want:
+            has = any(m == want or m.startswith(want.split(":")[0]) for m in models)
+            add(OK if has else WARN, "本地模型", want,
+                "已拉取" if has else f"没找到（ollama pull {want}）")
+            agent = ev("LOCAL_AGENT_MODEL") or want
+            has_a = any(m == agent or m.startswith(agent.split(":")[0]) for m in models)
+            add(OK if has_a else WARN, "本地模型", f"子 agent：{agent}",
+                "已拉取" if has_a else f"没找到（ollama pull {agent}）")
+        else:
+            add(INFO, "本地模型", "推荐", "本机不建议跑本地模型")
         emb = ev("LOCAL_EMBED_MODEL", "bge-m3")
         has_e = any(m == emb or m.startswith(emb.split(":")[0]) for m in models)
         add(OK if has_e else WARN, "本地模型", emb,
@@ -319,17 +346,41 @@ def recommend() -> list[str]:
             lines += ["# 注意：AGENT_BASE_URL 填了但连不上，先按本地跑；"
                       "node 起来后再把 NODE_COMPUTE 改回 1"]
     if ollama:
-        lines += [
-            "LOCAL_LLM_URL=http://127.0.0.1:11434/v1/chat/completions",
-            f"LOCAL_LLM_MODEL={ev('LOCAL_LLM_MODEL', 'qwen2.5:7b')}",
-            "LOCAL_RAG_VECTOR=1",
-            "LOCAL_EMBED_MODEL=bge-m3",
-            "LOCAL_REFLECT_PROVIDER=profile",
-            "# 建向量索引：python3 scripts/local_rag_index.py",
-        ]
+        model = ev("LOCAL_LLM_MODEL") or str(HW_REC.get("model") or "")
+        if model:
+            agent = ev("LOCAL_AGENT_MODEL") or model
+            timeout = ev("LOCAL_AGENT_TIMEOUT") or str(
+                HW_REC.get("agent_timeout") or 2.5)
+            lines += [
+                "LOCAL_LLM_URL=http://127.0.0.1:11434/v1/chat/completions",
+                f"LOCAL_LLM_MODEL={model}",
+                f"LOCAL_AGENT_MODEL={agent}",
+                f"LOCAL_AGENT_TIMEOUT={timeout}",
+                f"LOCAL_RAG_VECTOR={1 if HW_REC.get('vector') else 0}",
+                "LOCAL_EMBED_MODEL=bge-m3",
+                "LOCAL_REFLECT_PROVIDER=profile",
+                "# 建向量索引：python3 scripts/local_rag_index.py",
+            ]
+        else:
+            lines += [
+                "# 本机不建议跑本地模型；子 agent 走云端或 node",
+                "LOCAL_RAG_VECTOR=0",
+            ]
     else:
-        lines += ["LOCAL_RAG_VECTOR=0",
-                  "# 没装 Ollama：检索走 BM25；复盘走云端 provider"]
+        model = ev("LOCAL_LLM_MODEL") or str(HW_REC.get("model") or "")
+        if model:
+            lines += [
+                "LOCAL_LLM_URL=http://127.0.0.1:11434/v1/chat/completions",
+                f"LOCAL_LLM_MODEL={model}",
+                f"LOCAL_AGENT_MODEL={ev('LOCAL_AGENT_MODEL') or model}",
+                f"LOCAL_AGENT_TIMEOUT={HW_REC.get('agent_timeout') or 2.5}",
+                f"LOCAL_RAG_VECTOR={1 if HW_REC.get('vector') else 0}",
+                "LOCAL_EMBED_MODEL=bge-m3",
+                f"# 先装 Ollama 并拉模型：ollama pull {model}",
+            ]
+        else:
+            lines += ["LOCAL_RAG_VECTOR=0",
+                      "# 没装 Ollama：检索走 BM25；复盘走云端 provider"]
     lines += ["LLM_QUOTA_DEFAULT=1000000"]
     if not ev("LOCAL_COMFY_URL"):
         lines += ["# LOCAL_COMFY_URL=http://127.0.0.1:8188   # 本机 ComfyUI 画图"]
@@ -356,6 +407,7 @@ def main() -> int:
 
     check_runtime()
     check_config()
+    check_hardware()
     check_modes()
     check_data()
 

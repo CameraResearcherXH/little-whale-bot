@@ -385,6 +385,10 @@ RVC_PYTHON = f"{RVC_DIR}\\runtime\\python.exe"
 RVC_SCRIPT = f"{RVC_DIR}\\my_kkI_rvc.py"
 RVC_MODEL = r"E:\deepseek\RVC20260723Nvidia\RVC20260718Nvidia\assets\weights\kikiv2.pth"
 RVC_INDEX = r"E:\deepseek\RVC20260723Nvidia\RVC20260718Nvidia\assets\weights\kikiv2.index"
+# mixed_cover 默认仍用 kikiv2；这两个 env 只给以后「独立男声模型」留口，
+# 现在不配也完全不影响（默认就是 RVC_MODEL / RVC_INDEX）。
+RVC_MODEL_MALE = os.getenv("RVC_MODEL_MALE", RVC_MODEL)
+RVC_INDEX_MALE = os.getenv("RVC_INDEX_MALE", RVC_INDEX)
 # RVC 变声超时：原来写死 600s，长歌（6 分钟以上）+ rmvpe 会超。
 # 真人实测 4 分钟歌约 1~2 分钟，给 1800 够 8~10 分钟的歌。
 RVC_TIMEOUT = float(os.getenv("RVC_TIMEOUT", "1800"))
@@ -396,7 +400,8 @@ RVC_TIMEOUT = float(os.getenv("RVC_TIMEOUT", "1800"))
 def send_heartbeat() -> bool:
     try:
         r = requests.get(f"{BASE_URL}/api/heartbeat",
-                         params={"secret": API_SECRET, "caps": ",".join(_current_caps())},
+                         params={"caps": ",".join(_current_caps())},
+                         headers={"X-Node-Secret": API_SECRET},
                          timeout=5, proxies=PROXIES)
         return r.status_code == 200
     except Exception:
@@ -519,55 +524,71 @@ def upload_complete(task_id: str, file_path=None, result=None, filename=None,
       - result   ：字典（复盘 JSON / 错误信息）
     失败任务也用 result={"error": ...} 回传，让服务器立刻知道失败，
     而不是让 STATUS 永远停在 processing。
+
+    状态机（2026-11-28）：本地 5xx/网络抖动 → 有限重试（默认 3 次，3/6/9s 退避）；
+    4xx（除 408/429）不重试 —— 404 是服务器确实没这个任务，重试也没用。
+    服务器端对重复回传做幂等（duplicate），所以重试不会让成品发两遍。
     """
     url = f"{BASE_URL}/api/tasks/complete"
-    try:
-        if file_path is not None:
-            fp = Path(file_path)
-            f2 = Path(file2) if file2 else None
-            if f2 and not f2.exists():
-                f2 = None
-            size = fp.stat().st_size if fp.exists() else 0
-            if f2:
-                size += f2.stat().st_size
-            tmo = upload_timeout(size)
-            extra = f" + {f2.name}" if f2 else ""
-            print(f"📤 回传 {fp.name}{extra}（{size / 1048576:.1f} MB），超时 {tmo:.0f}s",
-                  flush=True)
-            with contextlib.ExitStack() as stack:
-                fv = stack.enter_context(open(fp, "rb"))
-                files = {"file": (filename or fp.name, fv, "application/octet-stream")}
+    retries = max(1, int(os.getenv("UPLOAD_RETRIES", "3") or 3))
+    last_err = ""
+    for attempt in range(1, retries + 1):
+        try:
+            if file_path is not None:
+                fp = Path(file_path)
+                f2 = Path(file2) if file2 else None
+                if f2 and not f2.exists():
+                    f2 = None
+                size = fp.stat().st_size if fp.exists() else 0
                 if f2:
-                    fv2 = stack.enter_context(open(f2, "rb"))
-                    files["file2"] = (f2.name, fv2, "application/octet-stream")
-                data = {"task_id": task_id, "secret": API_SECRET}
-                # 👇 允许「文件 + JSON」一起回传（/测歌 A/B 需要：成品 mp3 + 判定数据）
-                #    以前带文件就丢掉 result，服务器只能二选一。
-                if result:
-                    data["result"] = json.dumps(result, ensure_ascii=False)
-                r = requests.post(url, data=data, files=files, proxies=PROXIES, timeout=tmo)
-        else:
-            data = {
-                "task_id": task_id,
-                "secret": API_SECRET,
-                "result": json.dumps(result or {}, ensure_ascii=False),
-            }
-            r = requests.post(url, data=data, proxies=PROXIES, timeout=60)
+                    size += f2.stat().st_size
+                tmo = upload_timeout(size)
+                extra = f" + {f2.name}" if f2 else ""
+                print(f"📤 回传 {fp.name}{extra}（{size / 1048576:.1f} MB），超时 {tmo:.0f}s",
+                      flush=True)
+                with contextlib.ExitStack() as stack:
+                    fv = stack.enter_context(open(fp, "rb"))
+                    files = {"file": (filename or fp.name, fv, "application/octet-stream")}
+                    if f2:
+                        fv2 = stack.enter_context(open(f2, "rb"))
+                        files["file2"] = (f2.name, fv2, "application/octet-stream")
+                    data = {"task_id": task_id, "secret": API_SECRET}
+                    # 👇 允许「文件 + JSON」一起回传（/测歌 A/B 需要：成品 mp3 + 判定数据）
+                    #    以前带文件就丢掉 result，服务器只能二选一。
+                    if result:
+                        data["result"] = json.dumps(result, ensure_ascii=False)
+                    r = requests.post(url, data=data, files=files, proxies=PROXIES, timeout=tmo)
+            else:
+                data = {
+                    "task_id": task_id,
+                    "secret": API_SECRET,
+                    "result": json.dumps(result or {}, ensure_ascii=False),
+                }
+                r = requests.post(url, data=data, proxies=PROXIES, timeout=60)
 
-        if r.status_code == 200:
-            print(f"✅ 任务 {task_id} 回传完成", flush=True)
-            return True
-        print(f"❌ 任务 {task_id} 回传失败 HTTP {r.status_code}: {r.text[:200]}", flush=True)
-        return False
-    except Exception as e:
-        print(f"❌ 任务 {task_id} 回传异常: {type(e).__name__}: {e}", flush=True)
-        return False
+            if r.status_code == 200:
+                print(f"✅ 任务 {task_id} 回传完成", flush=True)
+                return True
+            last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+                print(f"❌ 任务 {task_id} 回传失败 {last_err}", flush=True)
+                return False
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+        if attempt < retries:
+            wait = min(20, 3 * attempt)
+            print(f"⚠️ 任务 {task_id} 回传第 {attempt}/{retries} 次失败"
+                  f"（{last_err}）→ {wait}s 后重试", flush=True)
+            time.sleep(wait)
+    print(f"❌ 任务 {task_id} 回传最终失败（{last_err}）", flush=True)
+    return False
 
 
 def _download_input(task_id: str, out_path, expect_audio: bool = True, label: str = "") -> bool:
     return download_file(
-        f"{BASE_URL}/api/download/{task_id}?secret={API_SECRET}",
+        f"{BASE_URL}/api/download/{task_id}",
         out_path, expect_audio=expect_audio, label=label or task_id,
+        extra_headers={"X-Node-Secret": API_SECRET},
     )
 
 
@@ -617,7 +638,7 @@ def _demucs_separate(input_wav: Path, want_inst: bool = True, stems: int = 2):
         status = st.get("status")
         if status == "failed":
             print("❌ Demucs 分离失败", flush=True)
-            return None, None
+            return None, [], "unknown"
         if status != "completed":
             continue
 
@@ -778,27 +799,39 @@ def process_split_task(task_id: str, task: dict):
 
     # ⚠️ 必须双文件回传：song_cover 靠 output["vocal"] / output["inst"] 取值
     url = f"{BASE_URL}/api/tasks/complete"
-    try:
-        # 两个 wav 加起来 70~90MB，超时必须按体积算（原来写死 180 会 ReadTimeout）
-        total = (vocal_local.stat().st_size if vocal_local.exists() else 0) + \
-                (inst_local.stat().st_size if inst_local.exists() else 0)
-        tmo = upload_timeout(total)
-        print(f"📤 上传人声 + 伴奏（共 {total / 1048576:.1f} MB），超时 {tmo:.0f}s…", flush=True)
-        with open(vocal_local, "rb") as fv, open(inst_local, "rb") as fi:
-            files = {
-                "vocal": ("vocal.wav", fv, "audio/wav"),
-                "inst": ("inst.wav", fi, "audio/wav"),
-            }
-            data = {"task_id": task_id, "secret": API_SECRET}
-            r = requests.post(url, data=data, files=files, proxies=PROXIES, timeout=tmo)
-        print(f"✅ 分离双文件回传: HTTP {r.status_code}", flush=True)
-        if r.status_code != 200:
-            print(f"   服务器返回: {r.text[:200]}", flush=True)
-    except Exception as e:
-        print(f"❌ 分离回传异常: {type(e).__name__}: {e}", flush=True)
-        # 回传失败也要告诉服务器，否则任务永远停在 processing，
+    _last_err = ""
+    _uploaded = False
+    for _attempt in range(1, 4):
+        try:
+            # 两个 wav 加起来 70~90MB，超时必须按体积算（原来写死 180 会 ReadTimeout）
+            total = (vocal_local.stat().st_size if vocal_local.exists() else 0) + \
+                    (inst_local.stat().st_size if inst_local.exists() else 0)
+            tmo = upload_timeout(total)
+            print(f"📤 上传人声 + 伴奏（共 {total / 1048576:.1f} MB），超时 {tmo:.0f}s…", flush=True)
+            with open(vocal_local, "rb") as fv, open(inst_local, "rb") as fi:
+                files = {
+                    "vocal": ("vocal.wav", fv, "audio/wav"),
+                    "inst": ("inst.wav", fi, "audio/wav"),
+                }
+                data = {"task_id": task_id, "secret": API_SECRET}
+                r = requests.post(url, data=data, files=files, proxies=PROXIES, timeout=tmo)
+            print(f"✅ 分离双文件回传: HTTP {r.status_code}", flush=True)
+            if r.status_code == 200:
+                _uploaded = True
+                break
+            _last_err = f"HTTP {r.status_code}: {r.text[:200]}"
+            print(f"   服务器返回: {_last_err}", flush=True)
+            if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+                break
+        except Exception as e:
+            _last_err = f"{type(e).__name__}: {e}"
+            print(f"❌ 分离回传异常（第 {_attempt}/3 次）: {_last_err}", flush=True)
+        if _attempt < 3:
+            time.sleep(3 * _attempt)
+    if not _uploaded:
+        # 回传最终还是失败也要告诉服务器，否则任务永远停在 processing，
         # 服务器侧要傻等到自己的等待上限才报错
-        upload_complete(task_id, result={"error": f"upload failed: {type(e).__name__}: {e}"})
+        upload_complete(task_id, result={"error": f"upload failed: {_last_err}"})
 
     # 分离结果异常时保留文件，方便手动听一下到底是 Demucs 的问题还是混音的问题
     keep = db_i < -55 or (db_v > -900 and db_i > -900 and (db_v - db_i) > 10)
@@ -869,7 +902,7 @@ def process_audio_separation_task(task_id: str, task: dict):
 # ============================================================
 def _run_rvc(in_wav: Path, out_wav: Path, *, pitch, f0_method="rmvpe",
              index_rate=0.5, rms_mix_rate=0.25, protect=0.25,
-             timeout=None, env_extra=None) -> bool:
+             timeout=None, env_extra=None, model=None, index=None) -> bool:
     timeout = float(timeout or RVC_TIMEOUT)
     # 👇 每次变声都打一行，方便从算力机日志直接确认「这次到底用的什么 F0 算法」。
     #    以前不打，只能靠听感猜是 rmvpe 还是 crepe（2026-11-12 用户就在问这个）。
@@ -879,8 +912,8 @@ def _run_rvc(in_wav: Path, out_wav: Path, *, pitch, f0_method="rmvpe",
         RVC_PYTHON, RVC_SCRIPT,
         "--input", str(in_wav.absolute()),
         "--output", str(out_wav.absolute()),
-        "--model", RVC_MODEL,
-        "--index", RVC_INDEX,
+        "--model", str(model or RVC_MODEL),
+        "--index", str(index or RVC_INDEX),
         "--pitch", str(pitch),
         "--f0_method", str(f0_method),
         "--index_rate", str(index_rate),
@@ -947,6 +980,25 @@ def process_rvc_task(task_id: str, task: dict):
         vocal_path = TEMP_DIR / f"{task_id}_vocal.wav"
         if not _download_input(task_id, vocal_path, label="vocal"):
             upload_complete(task_id, result={"error": "no input / download failed"})
+            return
+
+    # 复读也走同一套判断：单独男/单独女 → 老 RVC；男女轮流 → mixed cover。
+    # 注意：这里拿到的是整段音频（可能带 BGM），所以只有真检测到男女都唱才转；
+    # 纯语音/单人翻唱不会多跑 Demucs。
+    if _mixed_bool(task.get("detect_mixed"), True):
+        _segs = _detect_duet_segments(vocal_path)
+        if _segs:
+            print("🎭 [MIXED] RVC 输入检测到男女轮流 → 转 mixed_cover"
+                  "（补 BGM、逐段处理）", flush=True)
+            _t = dict(task or {})
+            _t.update({
+                "input": str(vocal_path),
+                "input_url": "",
+                "source_url": "",
+                "with_inst": True,
+                "mixed": True,
+            })
+            process_cover_full_task(task_id, _t)
             return
 
     eng_in = TEMP_DIR / f"{task_id}_rvc_in.wav"
@@ -2695,9 +2747,9 @@ def process_rvc_mix_task(task_id: str, task: dict):
 
     inst_path = TEMP_DIR / f"{task_id}_inst.wav"
     if with_inst:
-        inst_url = (f"{BASE_URL}/api/download/{task_id}"
-                    f"?secret={API_SECRET}&field=extra_input")
-        if not download_file(inst_url, inst_path, label="inst"):
+        inst_url = f"{BASE_URL}/api/download/{task_id}?field=extra_input"
+        if not download_file(inst_url, inst_path, label="inst",
+                             extra_headers={"X-Node-Secret": API_SECRET}):
             upload_complete(task_id, result={"error": "inst download failed"})
             return
 
@@ -3032,6 +3084,328 @@ def judge_vocal(vocal_path, task_id: str, task: dict) -> dict:
     return out
 
 
+# ============================================================
+# 男女轮流唱（mixed_cover）：仍然只用 kikiv2
+# ============================================================
+# 用户 2026-12-03 定稿：
+#   · 男声段也走 kiki，走「男声→女声」的 pitch 路径，成品还是女声；
+#   · 目标听感是两个女生对唱，不是男女声对唱；
+#   · BGM 以女声段为锚；男声段优先用 ±12 八度对齐，不把 BGM 单独拉跑；
+#   · 同时唱的重叠段不拆，只走女声。
+MIXED_MIN_SEG_SEC = float(os.getenv("MIXED_MIN_SEG_SEC", "0.8"))
+MIXED_MIN_TOTAL_SEC = float(os.getenv("MIXED_MIN_TOTAL_SEC", "2.0"))
+MIXED_MAX_SEGMENTS = int(os.getenv("MIXED_MAX_SEGMENTS", "24"))
+
+
+def _mixed_bool(v, default: bool = False) -> bool:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _detect_duet_segments(vocal_path) -> list:
+    """
+    用 F0 逐帧判男女，返回连续的 [(start,end,gender,p10,p50,p90)]。
+
+    不要求 speaker diarization：这里只需要「这段像男声 / 这段像女声」。
+    判不出 / 间隔太久 / 段太短都合并到邻居；同时唱时 F0 只会给一个主导声部，
+    所以重叠段自然会被并进女声或男声，不做硬拆。
+    """
+    try:
+        a, sr = _load_mono8k(vocal_path, seconds=100000)
+        if not a:
+            return []
+        dur = len(a) / float(sr)
+        frames = _f0_frames(a, sr, 70, 450)
+        if len(frames) < 10:
+            return []
+
+        items = []
+        for t, f in frames:
+            if f <= F0_MALE_MAX:
+                g = "male"
+            elif f >= F0_FEMALE_MIN:
+                g = "female"
+            else:
+                g = ""
+            items.append([float(t), float(f), g])
+
+        # 交界区（155~185Hz）先跟上一帧；开头没有上一帧就找下一帧。
+        last = ""
+        for it in items:
+            if it[2]:
+                last = it[2]
+            elif last:
+                it[2] = last
+        nxt = ""
+        for it in reversed(items):
+            if it[2]:
+                nxt = it[2]
+            elif nxt:
+                it[2] = nxt
+        items = [it for it in items if it[2]]
+        if not items:
+            return []
+
+        # 先按「同性别 + 间隔 ≤0.6s」聚成 run
+        runs = []
+        for t, f, g in items:
+            if runs and runs[-1]["gender"] == g and t - runs[-1]["end"] <= 0.6:
+                runs[-1]["end"] = t + 0.04
+                runs[-1]["f0s"].append(f)
+            else:
+                runs.append({"start": t, "end": t + 0.04,
+                             "gender": g, "f0s": [f]})
+
+        # 补时间轴：第一段从 0 开始，后面每段接到下一段开头，最后接到结尾
+        for i, r in enumerate(runs):
+            if i == 0:
+                r["start"] = 0.0
+            if i + 1 < len(runs):
+                r["end"] = max(r["end"], runs[i + 1]["start"])
+            else:
+                r["end"] = dur
+
+        # 太短的段并进邻居：优先并进同性别，其次并进更长的那段
+        changed = True
+        while changed and len(runs) > 1:
+            changed = False
+            for i, r in enumerate(runs):
+                if r["end"] - r["start"] >= MIXED_MIN_SEG_SEC:
+                    continue
+                cand = []
+                if i > 0:
+                    cand.append(i - 1)
+                if i + 1 < len(runs):
+                    cand.append(i + 1)
+                if not cand:
+                    continue
+                same = [j for j in cand if runs[j]["gender"] == r["gender"]]
+                # ⚠️ 这里必须取 same[0]；以前直接写 `same or ...`，
+                #    same 非空时 j 是整个 list → min(i, j) 报
+                #    “'<' not supported between instances of 'list' and 'int'”。
+                j = (same[0] if same else sorted(
+                    cand, key=lambda x: runs[x]["end"] - runs[x]["start"],
+                    reverse=True)[0])
+                lo, hi = min(i, j), max(i, j)
+                merged = {
+                    "start": runs[lo]["start"],
+                    "end": runs[hi]["end"],
+                    "gender": runs[j]["gender"],
+                    "f0s": runs[lo]["f0s"] + runs[hi]["f0s"],
+                }
+                runs[lo:hi + 1] = [merged]
+                changed = True
+                break
+
+        # 相邻同性别再并一次
+        merged = []
+        for r in runs:
+            if merged and merged[-1]["gender"] == r["gender"]:
+                merged[-1]["end"] = r["end"]
+                merged[-1]["f0s"].extend(r["f0s"])
+            else:
+                merged.append(r)
+        runs = merged
+
+        for r in runs:
+            f0s = sorted(r["f0s"])
+            n = len(f0s)
+            r["p10"] = f0s[max(0, int(n * 0.10))]
+            r["p50"] = statistics.median(f0s)
+            r["p90"] = f0s[min(n - 1, int(n * 0.90))]
+            r.pop("f0s", None)
+
+        male = [r for r in runs if r["gender"] == "male"]
+        female = [r for r in runs if r["gender"] == "female"]
+        male_sec = sum(r["end"] - r["start"] for r in male)
+        female_sec = sum(r["end"] - r["start"] for r in female)
+        print(f"🎭 [MIXED] F0 分段：{len(runs)} 段｜男 {len(male)} 段/"
+              f"{male_sec:.1f}s｜女 {len(female)} 段/{female_sec:.1f}s", flush=True)
+        if not male or not female:
+            return []
+        if male_sec < MIXED_MIN_TOTAL_SEC or female_sec < MIXED_MIN_TOTAL_SEC:
+            print("🎭 [MIXED] 男女任一声部不足 "
+                  f"{MIXED_MIN_TOTAL_SEC:.0f}s → 回退单音色", flush=True)
+            return []
+        if len(runs) > MIXED_MAX_SEGMENTS:
+            print(f"🎭 [MIXED] 分段 {len(runs)} 超过上限 "
+                  f"{MIXED_MAX_SEGMENTS} → 回退单音色（避免 RVC 调用过多）",
+                  flush=True)
+            return []
+        return runs
+    except Exception as e:
+        print(f"⚠️ [MIXED] 分段失败: {type(e).__name__}: {e}", flush=True)
+        return []
+
+
+def _plan_mixed_cover(vocal_path) -> dict:
+    """
+    女声段走女声处理，男声段走男声处理；BGM 跟女声段的升降走。
+    男声段不是去对齐女声的旋律，而是拿 BGM 的调做基准，找跟 BGM 同调的
+    ±12 八度落点，避免和 BGM 一起响的时候离调。
+    """
+    segs = _detect_duet_segments(vocal_path)
+    if not segs:
+        return {}
+
+    male = [r for r in segs if r["gender"] == "male"]
+    female = [r for r in segs if r["gender"] == "female"]
+    female_p50 = statistics.median([r["p50"] for r in female])
+    male_p50 = statistics.median([r["p50"] for r in male])
+    female_p10 = min(r["p10"] for r in female)
+    female_p90 = max(r["p90"] for r in female)
+    male_p10 = min(r["p10"] for r in male)
+    male_p90 = max(r["p90"] for r in male)
+
+    # 女声段：走女声处理；它抬/降多少，BGM 就跟着抬/降多少。
+    female_shift, female_why = pitch_for_range(
+        female_p10, female_p90, lift_floor=VOICE_F0_FEMALE_FLOOR,
+        src_female=True, mid=female_p50,
+    )
+    bgm_shift = int(female_shift)
+
+    # 男声段：走男声处理，先得到「把男声抬进女声区」需要的原始半音数。
+    male_raw, male_why = pitch_for_range(
+        male_p10, male_p90, lift_floor=VOICE_F0_MIN,
+        src_female=False, mid=male_p50,
+    )
+
+    # 关键：以 BGM 为基准，男声只能落在 bgm_shift + 12*n（同调的不同八度）。
+    # 不能直接取 male_raw：比如 +9 是六度、+6 是四度，单独听没问题，
+    # 和 BGM 一起就是离调。这里在候选八度里挑最接近男声原始落点、
+    # 且成品确实进入女声区的那一个。
+    cands = [bgm_shift + 12 * n for n in range(-2, 3)]
+    cands = [c for c in cands if RVC_PITCH_MIN <= c <= RVC_PITCH_MAX]
+    if not cands:
+        cands = [bgm_shift]
+    male_shift = min(cands, key=lambda c: abs(c - male_raw))
+    # 最接近的八度如果还没把男声抬出男声区，就往更高的八度走。
+    if male_p50 * (2 ** (male_shift / 12.0)) < F0_FEMALE_MIN:
+        higher = [c for c in cands if c > male_shift]
+        if higher:
+            male_shift = min(higher)
+    male_shift = max(RVC_PITCH_MIN, min(RVC_PITCH_MAX, male_shift))
+
+    print(f"🎭 [MIXED] 女声段处理 → BGM {bgm_shift:+d} 半音（{female_why}）",
+          flush=True)
+    print(f"🎭 [MIXED] 男声段处理原始 {male_raw:+d}；跟 BGM {bgm_shift:+d} 对调，"
+          f"取 {male_shift:+d}（相对 BGM {male_shift - bgm_shift:+d}，同调八度）"
+          f"（{male_why}）", flush=True)
+
+    for r in segs:
+        r["pitch"] = bgm_shift if r["gender"] == "female" else male_shift
+        print(f"   · {r['start']:6.1f}-{r['end']:6.1f}s "
+              f"{r['gender']:<6} p50={r['p50']:.0f}Hz pitch={r['pitch']:+d}",
+              flush=True)
+    return {"segments": segs, "bgm_shift": bgm_shift,
+            "female_p50": female_p50, "male_p50": male_p50,
+            "female_shift": female_shift, "male_shift": male_shift}
+
+
+def _slice_wav(src, dst: Path, start: float, dur: float) -> bool:
+    try:
+        cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, start):.3f}",
+               "-i", str(src), "-t", f"{max(0.05, dur):.3f}",
+               "-vn", "-ac", "2", "-ar", "44100", str(dst)]
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           creationflags=CREATE_NO_WINDOW, timeout=300)
+        if r.returncode != 0 or not Path(dst).exists():
+            print(f"❌ [MIXED] 切片失败 {start:.1f}+{dur:.1f}s: "
+                  f"{(r.stderr or '')[-300:]}", flush=True)
+            return False
+        return True
+    except Exception as e:
+        print(f"❌ [MIXED] 切片异常: {type(e).__name__}: {e}", flush=True)
+        return False
+
+
+def _concat_wavs(paths, out: Path) -> bool:
+    if not paths:
+        return False
+    list_path = Path(out).with_suffix(".concat.txt")
+    try:
+        lines = []
+        for p in paths:
+            s = str(Path(p).absolute()).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{s}'")
+        list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        for codec in ("copy", "pcm_s16le"):
+            cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                   "-i", str(list_path), "-c:a", codec, str(out)]
+            if codec == "copy":
+                cmd = ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                       "-i", str(list_path), "-c", "copy", str(out)]
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               creationflags=CREATE_NO_WINDOW, timeout=600)
+            if r.returncode == 0 and Path(out).exists():
+                return True
+            print(f"⚠️ [MIXED] 拼接 {codec} 失败: {(r.stderr or '')[-300:]}",
+                  flush=True)
+        return False
+    except Exception as e:
+        print(f"❌ [MIXED] 拼接异常: {type(e).__name__}: {e}", flush=True)
+        return False
+    finally:
+        try:
+            list_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _rvc_mixed_vocal(vocal_path, out_path: Path, plan: dict, task_id: str,
+                     task: dict) -> bool:
+    """逐段跑 kiki；男声段只是 pitch 不同，模型仍是同一个。"""
+    parts = []
+    try:
+        for i, seg in enumerate(plan.get("segments") or []):
+            start = float(seg["start"])
+            dur = float(seg["end"]) - start
+            if dur < 0.05:
+                continue
+            seg_in = TEMP_DIR / f"{task_id}_mix_in_{i}.wav"
+            seg_out = TEMP_DIR / f"{task_id}_mix_out_{i}.wav"
+            if not _slice_wav(vocal_path, seg_in, start, dur):
+                return False
+            print(f"🎤 [MIXED] 第 {i + 1}/{len(plan['segments'])} 段 "
+                  f"{start:.1f}-{seg['end']:.1f}s {seg['gender']} "
+                  f"pitch={seg['pitch']:+d}", flush=True)
+            if not _run_rvc(
+                seg_in, seg_out,
+                pitch=int(seg["pitch"]),
+                f0_method=task.get("f0_method", "rmvpe"),
+                index_rate=task.get("index_rate", 0.5),
+                rms_mix_rate=task.get("rms_mix_rate", 0.25),
+                protect=task.get("protect", 0.25),
+                env_extra=task.get("rvc_env"),
+            ):
+                return False
+            parts.append(seg_out)
+        if not parts:
+            return False
+        return _concat_wavs(parts, out_path)
+    finally:
+        for p in parts:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
+        for p in TEMP_DIR.glob(f"{task_id}_mix_in_*.wav"):
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def process_mixed_cover_task(task_id: str, task: dict):
+    """mixed_cover 任务入口：复用 cover 的下载/分离/混音，只把 RVC 换成逐段。"""
+    t = dict(task or {})
+    t["mixed"] = True
+    process_cover_full_task(task_id, t)
+
+
 def process_cover_full_task(task_id: str, task: dict):
     """
     单段式翻唱：一次跑完 下载 → 分离 → 测音高 → RVC → 混音 → 回传 mp3。
@@ -3050,8 +3424,13 @@ def process_cover_full_task(task_id: str, task: dict):
       voice / f0_method / index_rate / rms_mix_rate / protect / bitrate
     """
     with_inst = bool(task.get("with_inst", True))
+    # cover 默认自动判「单独男 / 单独女 / 男女轮流」：
+    # 只有检测到男女都唱才走 mixed；否则还是原来的单音色 cover。
+    # 服务器仍可显式传 mixed=false 强制走老方案。
+    mixed = _mixed_bool(task.get("mixed"), True)
     print(f"\n{'=' * 50}", flush=True)
-    print(f"🎤 【单段式{'翻唱' if with_inst else '清唱'}】任务 {task_id}", flush=True)
+    print(f"🎤 【单段式{'翻唱' if with_inst else '清唱'}"
+          f"{'·男女轮流' if mixed else ''}】任务 {task_id}", flush=True)
 
     input_raw = TEMP_DIR / f"{task_id}_song.src"
     # ⚠️ 优先直连源站（网易云 CDN）下载：
@@ -3061,7 +3440,16 @@ def process_cover_full_task(task_id: str, task: dict):
     #    直连失败（防盗链/链接过期）再回退到从服务器下载。
     source_url = str(task.get("source_url") or "").strip()
     got = False
-    if source_url:
+    # 本地输入（rvc 检测到男女轮流后转 cover 时，文件已经在算力机 TEMP_DIR）
+    _local_input = str(task.get("input") or "").strip()
+    if _local_input and Path(_local_input).is_file():
+        try:
+            shutil.copy(_local_input, input_raw)
+            got = True
+            print(f"📁 使用算力机本地输入：{_local_input}", flush=True)
+        except Exception as e:
+            print(f"⚠️ 本地输入复制失败: {type(e).__name__}: {e}", flush=True)
+    if not got and source_url:
         print("🌐 优先直连源站下载（不占服务器上行带宽）…", flush=True)
         got = download_file(
             source_url, input_raw, label="song-direct", retries=2,
@@ -3171,13 +3559,13 @@ def process_cover_full_task(task_id: str, task: dict):
         _hi = float(_j.get("hi") or 0)
         _lift_floor = float(_j.get("lift_floor") or VOICE_F0_MIN)
         _src_female = bool(_j.get("src_female"))
-        if _j.get("use_exact"):
+        if _j.get("use_exact") and not mixed:
             # 精确模式：先用浮点预变调，再让 RVC pitch=0
             _ex = float(_j.get("exact") or 0.0)
             if abs(_ex) > 0.05:
-                _shifted = str(Path(vocal_path).with_name("vocal_shifted.wav"))
-                if shift_vocal(vocal_path, _shifted, _ex):
-                    vocal_path = _shifted
+                _shifted = str(Path(vocal_local).with_name("vocal_shifted.wav"))
+                if shift_vocal(vocal_local, _shifted, _ex):
+                    vocal_local = Path(_shifted)
                     _shift = _ex
                     print(f"🎛️ [PITCH] 精确模式：人声已预变调 {_ex:+.2f} 半音，"
                           f"RVC pitch=0", flush=True)
@@ -3186,16 +3574,35 @@ def process_cover_full_task(task_id: str, task: dict):
             pitch = int(_j.get("pitch") or 0)
             _shift = float(pitch)
             # pre 模式：先对人声轨整体变调，再让 RVC pitch=0
-            if COVER_PITCH_MODE == "pre" and pitch:
-                _shifted = str(Path(vocal_path).with_name("vocal_shifted.wav"))
-                if shift_vocal(vocal_path, _shifted, pitch):
-                    vocal_path = _shifted
+            if COVER_PITCH_MODE == "pre" and pitch and not mixed:
+                _shifted = str(Path(vocal_local).with_name("vocal_shifted.wav"))
+                if shift_vocal(vocal_local, _shifted, pitch):
+                    vocal_local = Path(_shifted)
                     print(f"🎛️ [PITCH] pre 模式：人声已预变调 {pitch:+d} 半音，"
                           f"RVC pitch 归 0", flush=True)
                     pitch = 0
     # 实际施加到人声上的半音数（pre/精确模式已经移过，pitch 归 0，这里补回来）
     if not _shift:
         _shift = float(pitch)
+
+    # ---------- 2.4 男女轮流唱：逐段定 pitch ----------
+    # 只替换 RVC 这一步：女声段走原调，男声段仍用 kiki，只把 pitch 抬到女声区。
+    # BGM 跟女声段走；男声段按 ±12 八度对齐，避免 +6 四度离调。
+    _mixed_plan = {}
+    if mixed and pitch_override is None:
+        _mixed_plan = _plan_mixed_cover(vocal_local)
+        if _mixed_plan:
+            _shift = float(_mixed_plan["bgm_shift"])
+            pitch = 0
+            _p50_src = float(_mixed_plan["female_p50"])
+            print(f"🎭 [MIXED] 启用逐段 RVC：BGM {_shift:+.0f} 半音，"
+                  f"女声 {_mixed_plan['female_shift']:+d}，"
+                  f"男声 {_mixed_plan['male_shift']:+d}", flush=True)
+        else:
+            print("🎭 [MIXED] 没检测到稳定的男女轮流段 → 回退单音色 cover",
+                  flush=True)
+    elif mixed:
+        print("🎭 [MIXED] 指定了 pitch_override → 跳过逐段，走单音色", flush=True)
 
     # ---------- 2.5 伴奏准备（和 RVC 并行跑） ----------
     # 伴奏移调跑 ffmpeg（rubberband 吃 CPU），RVC 吃 GPU —— 并行不抢资源，
@@ -3241,20 +3648,26 @@ def process_cover_full_task(task_id: str, task: dict):
               f"（策略：{'分轨' if _stems else '整体'}｜{_shift:+.2f} 半音）", flush=True)
 
     # ---------- 3. RVC 变声 ----------
-    eng_in = TEMP_DIR / f"{task_id}_rvc_in.wav"
+    eng_in = None
     eng_out = TEMP_DIR / f"{task_id}_rvc_out.wav"
-    shutil.copy(vocal_local, eng_in)
-    if not _run_rvc(
-        eng_in, eng_out,
-        pitch=pitch,
-        f0_method=task.get("f0_method", "rmvpe"),
-        index_rate=task.get("index_rate", 0.5),
-        rms_mix_rate=task.get("rms_mix_rate", 0.25),
-        protect=task.get("protect", 0.25),
-        env_extra=task.get("rvc_env"),
-    ):
-        upload_complete(task_id, result={"error": "rvc failed"})
-        return
+    if _mixed_plan:
+        if not _rvc_mixed_vocal(vocal_local, eng_out, _mixed_plan, task_id, task):
+            upload_complete(task_id, result={"error": "mixed rvc failed"})
+            return
+    else:
+        eng_in = TEMP_DIR / f"{task_id}_rvc_in.wav"
+        shutil.copy(vocal_local, eng_in)
+        if not _run_rvc(
+            eng_in, eng_out,
+            pitch=pitch,
+            f0_method=task.get("f0_method", "rmvpe"),
+            index_rate=task.get("index_rate", 0.5),
+            rms_mix_rate=task.get("rms_mix_rate", 0.25),
+            protect=task.get("protect", 0.25),
+            env_extra=task.get("rvc_env"),
+        ):
+            upload_complete(task_id, result={"error": "rvc failed"})
+            return
 
     # ---------- 4. 混音 / 转 mp3 ----------
     bitrate = str(task.get("bitrate") or "192k")
@@ -3372,8 +3785,8 @@ def process_cover_full_task(task_id: str, task: dict):
         file2=out_mp3 if trimmed else None,
     )
 
-    for p in (input_raw, input_wav, vocal_local, inst_local, eng_in, eng_out,
-              out_mp3, short_mp3, *_stems.values()):
+    for p in (input_raw, input_wav, vocal_local, TEMP_DIR / f"{task_id}_vocal.wav",
+              inst_local, eng_in, eng_out, out_mp3, short_mp3, *_stems.values()):
         if p:
             p.unlink(missing_ok=True)
 
@@ -4264,8 +4677,17 @@ def process_draw_task(task_id: str, task: dict):
             ref_path.unlink(missing_ok=True)
         return
 
+    # mode 模板缺失时 _sd_load_workflow 用 txt2img 兜底，参考图实际没进 workflow。
+    # 不能假装按姿势/景深/画风出图成功 → 如实回报降级（2026-11-28 审计）。
+    _degraded = mode != "txt2img" and not (SD_WORKFLOW_DIR / f"{mode}.json").exists()
+    _res = {"mode": "txt2img" if _degraded else mode,
+            "prompt": str(task.get("prompt") or "")[:200]}
+    if _degraded:
+        _res["requested_mode"] = mode
+        _res["note"] = f"「{mode}」workflow 模板缺失，已降级为文生图（参考图未生效）"
+        print(f"⚠️ 画图降级：{mode}.json 缺失 → txt2img 兜底，参考图未生效", flush=True)
     upload_complete(task_id, file_path=png, filename=f"{task_id}_draw.png",
-                    result={"mode": mode, "prompt": str(task.get("prompt") or "")[:200]})
+                    result=_res)
     png.unlink(missing_ok=True)
     if ref_path:
         ref_path.unlink(missing_ok=True)
@@ -4286,6 +4708,7 @@ def clean_temp_dir():
 
 TASK_HANDLERS = {
     "cover":             process_cover_full_task,     # 单段式翻唱：分离+RVC+混音一次到底
+    "mixed_cover":       process_mixed_cover_task,    # 男女轮流唱：逐段 RVC，仍用 kikiv2
     "split":             process_split_task,          # 翻唱：双文件（旧两段式，保留兼容）
     "audio_separation":  process_audio_separation_task,  # 手动分离：单文件
     "rvc":               process_rvc_task,            # 只变声（清唱走这条）
@@ -4327,7 +4750,7 @@ def check_services() -> bool:
         return u.rsplit(marker, 1)[0] if marker in u else u
 
     http_items = [
-        ("服务器 API", f"{BASE_URL}/api/heartbeat?secret={API_SECRET}"),
+        ("服务器 API", f"{BASE_URL}/api/heartbeat"),
         ("Demucs 分离", "http://127.0.0.1:8005/"),
         ("IndexTTS2", _base(TTS_URL, "/api/")),
         ("Ollama 复盘", _base(LLM_URL, "/v1/") + "/api/tags"),
@@ -4403,7 +4826,7 @@ def check_server_conn() -> bool:
     print(f"🔍 2/2 测 HTTP {BASE_URL}/api/heartbeat …", flush=True)
     try:
         r = requests.get(f"{BASE_URL}/api/heartbeat",
-                         params={"secret": API_SECRET}, timeout=10, proxies=PROXIES)
+                         headers={"X-Node-Secret": API_SECRET}, timeout=10, proxies=PROXIES)
         print(f"  ✅ HTTP {r.status_code}  {r.text[:120]}", flush=True)
         if r.status_code == 403:
             print("     → secret 不一致：对一下 node.env 和服务器 .env 的 API_SECRET", flush=True)
@@ -4414,6 +4837,28 @@ def check_server_conn() -> bool:
 
 
 def main():
+    # python node.py --mixed-probe xxx.wav → 只跑 F0 分段/定调，不 RVC、不混音
+    if "--mixed-probe" in sys.argv:
+        i = sys.argv.index("--mixed-probe")
+        if i + 1 >= len(sys.argv):
+            print("用法：python node.py --mixed-probe 人声.wav", flush=True)
+            return
+        p = Path(sys.argv[i + 1])
+        if not p.exists():
+            print(f"❌ 找不到文件：{p}", flush=True)
+            return
+        plan = _plan_mixed_cover(p)
+        if not plan:
+            print("🎭 没检测到稳定的男女轮流段（会回退单音色）", flush=True)
+            return
+        print(json.dumps({k: v for k, v in plan.items() if k != "segments"},
+                         ensure_ascii=False, indent=2), flush=True)
+        for s in plan["segments"]:
+            print(f"{s['start']:.2f}-{s['end']:.2f}s "
+                  f"{s['gender']} p50={s['p50']:.1f}Hz "
+                  f"pitch={s['pitch']:+d}", flush=True)
+        return
+
     # python node.py --check → 只做依赖自检，不进入轮询
     if "--check" in sys.argv or "check" in sys.argv[1:]:
         check_services()
@@ -4442,42 +4887,53 @@ def main():
     check_services()
     clean_temp_dir()
 
-    ok_streak = 0
-    fail_streak = 0
+    # 心跳放独立守护线程：任务 handler 同步跑在主循环（翻唱/TTS 可能几分钟），
+    # 心跳若也在主循环发，重活期间就停摆 → 服务器判离线（2026-11-28 实测 70s 缺口）。
+    hb = {"ok": False, "fail": 0, "ok_streak": 0}
+    hb_wake = threading.Event()
+
+    def _heartbeat_loop():
+        last = 0.0
+        while True:
+            now = time.time()
+            if now - last >= HEARTBEAT_INTERVAL or last == 0.0:
+                ok = send_heartbeat()
+                last = time.time()
+                hb["ok"] = ok
+                if ok:
+                    hb["fail"] = 0
+                    hb["ok_streak"] += 1
+                    if hb["ok_streak"] == 1 or hb["ok_streak"] % 20 == 0:
+                        print(f"[{time.strftime('%H:%M:%S')}] 💓 心跳正常"
+                              f"（已连续 {hb['ok_streak']} 次）", flush=True)
+                else:
+                    hb["ok_streak"] = 0
+                    hb["fail"] += 1
+                    print(f"⚠️ 心跳失败（连续 {hb['fail']} 次）", flush=True)
+            wait = HEARTBEAT_INTERVAL - (time.time() - last)
+            if not hb["ok"]:
+                wait = min(wait, 10 if hb["fail"] >= 10 else 3)
+            hb_wake.wait(max(0.5, wait))
+            hb_wake.clear()
+
+    threading.Thread(target=_heartbeat_loop, daemon=True, name="heartbeat").start()
+
     loop_err_streak = 0
     empty_polls = 0        # 连续空轮询次数（没任务时静默，但别让人以为卡死了）
-    last_hb = 0.0
-    hb_ok = False
 
     while True:
         try:
-            now = time.time()
-
-            # 👇 心跳每 HEARTBEAT_INTERVAL 秒一次（原来每次循环都发，日志被刷爆）
-            if now - last_hb >= HEARTBEAT_INTERVAL or last_hb == 0:
-                hb_ok = send_heartbeat()
-                last_hb = now
-                if not hb_ok:
-                    fail_streak += 1
-                    print(f"⚠️ 心跳失败（连续 {fail_streak} 次）", flush=True)
-                    time.sleep(10 if fail_streak >= 10 else 3)
-                    continue
-                ok_streak += 1
-                fail_streak = 0
-                if loop_err_streak:
-                    print(f"♻️ 连接已恢复（之前连续异常 {loop_err_streak} 次）", flush=True)
-                loop_err_streak = 0
-                if ok_streak == 1 or ok_streak % 20 == 0:
-                    print(f"[{time.strftime('%H:%M:%S')}] 💓 心跳正常（已连续 {ok_streak} 次）", flush=True)
-
-            if not hb_ok:
+            if not hb["ok"]:
                 time.sleep(POLL_INTERVAL)
                 continue
 
             r = requests.get(f"{BASE_URL}/api/tasks/pull",
-                             params={"secret": API_SECRET},
+                             headers={"X-Node-Secret": API_SECRET},
                              timeout=15, proxies=PROXIES)
             data = r.json()
+            if loop_err_streak:
+                print(f"♻️ 连接已恢复（之前连续异常 {loop_err_streak} 次）", flush=True)
+                loop_err_streak = 0
             if not data.get("has_task"):
                 # 没任务时原来完全静默 → 看起来像「卡住了」。
                 # 改成第一次 + 每 12 次（约 1 分钟）报一次，证明轮询在跑。
@@ -4515,12 +4971,12 @@ def main():
             print("\n👋 手动结束", flush=True)
             break
         except Exception as e:
-            # ⚠️ 关键：连接被服务器 RST（容器重启/重建）之后，hb_ok 必须失效、
-            #    last_hb 必须清零，否则会一直用旧状态去 pull，心跳要等满
-            #    HEARTBEAT_INTERVAL 才重发，中间这段时间服务器会认为算力机离线。
+            # ⚠️ 关键：连接被服务器 RST（容器重启/重建）之后，心跳必须立即重发，
+            #    否则要等满 HEARTBEAT_INTERVAL，中间这段时间服务器会认为算力机离线。
+            #    置 ok=False 并唤醒心跳线程，让它马上重探。
             loop_err_streak += 1
-            hb_ok = False
-            last_hb = 0.0
+            hb["ok"] = False
+            hb_wake.set()
             wait = min(30, 2 * loop_err_streak)
             hint = ""
             if isinstance(e, (ConnectionError, OSError)):

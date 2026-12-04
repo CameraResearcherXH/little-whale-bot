@@ -63,6 +63,17 @@ KEEP_MSGS = 24
 # 新消息没 @ 时，并进「最近 MERGE_GAP 条消息内还有人说话」的线程
 MERGE_GAP = 6
 
+# ==================== 话题刷新 ====================
+# 2026-12-03 真机：100000016 的线程 t2 从 21:33 建线，topic 一直是
+# 「鱼宝，下一题。为什么恐怖片里往往都有钢琴」。线程按条数保留（不按时间），
+# 于是一条线活了十几个小时，topic 还停在第一句 → 模型把几小时前的题当成
+# 现在在聊，隔一阵就「钢琴那题我补答」，用户：「都没人提了，它一直重复」。
+# 解决：topic 不是建线时写死，而是**跟着最新的人类发言走**——
+#   ① 距上次刷新 >= TOPIC_TTL 秒；② 或这条线又攒了 TOPIC_REFRESH_N 条。
+# 刷新只用群友的话（她自己的回复不配当话题），占位消息（[图片]）跳过。
+TOPIC_TTL = tuning.f("SCENE_TOPIC_TTL")          # 30 分钟
+TOPIC_REFRESH_N = tuning.i("SCENE_TOPIC_REFRESH_N")  # 12 条
+
 # ==================== 重启后从对话日志补现场 ====================
 # 用户 2026-11-19 实测：
 #   群里 5 句（小强→土豆→鱼），中间重启过一次，之后 `/测函数 现场` 只有
@@ -132,6 +143,21 @@ def _now() -> float:
     return time.time()
 
 
+# 话题里不该出现 [图片]/[表情]/[转发消息] 这种占位；它们当 topic 等于没话题
+_TOPIC_PLACEHOLDER_RE = re.compile(
+    r"\[(?:图片|视频|语音|表情|动画表情|转发消息|卡片消息|文件|回复消息)[^\]]*\]")
+
+
+def _topic_text(text: str) -> str:
+    """把一条消息压成 24 字以内的话题标签；纯占位/空白返回空串。"""
+    s = str(text or "")
+    # 引用块（〔引用 xxx 的消息…〕）不是话题本身，留着只会把「〔引用 大肥鱼」当话题
+    s = re.sub(r"〔[^〕]{0,160}〕", " ", s)
+    s = _TOPIC_PLACEHOLDER_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:24]
+
+
 def _new_thread(gid: str, ts: float) -> dict:
     global _SEQ
     _SEQ += 1
@@ -141,6 +167,8 @@ def _new_thread(gid: str, ts: float) -> dict:
         "last": ts,
         "participants": {},   # qq -> name
         "topic": "",
+        "topic_ts": ts,       # 上次刷新话题的时间
+        "topic_n": 0,         # 刷新话题后又攒了几条
         "msgs": [],
         "bot_spoke": False,
     }
@@ -275,6 +303,33 @@ def _best_thread_by_topic(gid: str, text: str):
         if s > score:
             best, score = t, s
     return best if score >= 0.12 else None
+
+
+def name_of(gid: str, qq: str) -> str:
+    """这个 QQ 在群聊现场里最近用的名字（群名片优先）。
+
+    2026-12-03：塔罗卡片/今日运势以前只查 profiles.nickname —— 那是 QQ 昵称，
+    和群名片经常对不上（白饭团子被显示成「下个纪元见~喵」、甚至「QQ4966」）。
+    """
+    qq = str(qq or "").strip()
+    gid = str(gid or "").strip()
+    if not qq or not gid:
+        return ""
+    best, best_ts = "", -1.0
+    for t in (_THREADS.get(gid) or []):
+        for m in (t.get("msgs") or []):
+            if str(m.get("qq") or "") != qq:
+                continue
+            nm = str(m.get("name") or "").strip()
+            ts = float(m.get("ts") or 0)
+            if nm and ts >= best_ts:
+                best, best_ts = nm, ts
+    if not best:
+        for t in (_THREADS.get(gid) or []):
+            nm = str((t.get("participants") or {}).get(qq) or "").strip()
+            if nm:
+                return nm
+    return best
 
 
 def names_of(gid: str, mapping: dict, ttl: float = 90.0) -> dict:
@@ -459,17 +514,20 @@ def _infer_addressee(gid: str, qq: str, text: str, prev: dict,
         return {"to_qq": nq, "to_name": nn, "to_kind": "person",
                 "to_conf": ADDR_NAME, "to_reason": "name"}
 
-    # ③ 引用：引用了谁，不等于在跟谁说话；但 QQ 里「引用回复」通常还是
-    #    冲被引用的人说的，所以没人叫她就按引用推定，交给审核 LLM 再纠错。
+    # ③ 引用：引用了谁，不等于在跟谁说话。
+    #    2026-12-03 真机「恭喜出场」：引用了小菌子几十条前的旧消息，
+    #    旧逻辑直接把它当收件人 → 写成「￴ → 小菌子」，
+    #    模型就顺着这个错标签把话安到小菌子身上。
+    #    现在：quote_me 仍可当「在回她」的弱信号；quote_other 只当话头，
+    #    不再给收件人，交给 @ / 称呼 / 审核 LLM。
     _qq = str(quote_qq or "")
+    if _qq and _is_bot_qq(_qq, bot_qq):
+        return {"to_qq": _self_id() or _qq, "to_name": "你",
+                "to_kind": "bot", "to_conf": ADDR_QUOTE,
+                "to_reason": "quote_me"}
     if _qq:
-        if _is_bot_qq(_qq, bot_qq):
-            return {"to_qq": _self_id() or _qq, "to_name": "你",
-                    "to_kind": "bot", "to_conf": ADDR_QUOTE,
-                    "to_reason": "quote_me"}
-        return {"to_qq": _qq, "to_name": str(quote_name or ""),
-                "to_kind": "person", "to_conf": ADDR_QUOTE,
-                "to_reason": "quote_other"}
+        return {"to_qq": "", "to_name": "", "to_kind": "unknown",
+                "to_conf": 0.0, "to_reason": "quote_other"}
 
     # ④ 相邻轮次：上一句是别人说的，且时间很近
     if prev and str(prev.get("qq") or "") != str(qq):
@@ -638,7 +696,7 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
             quote_qq=quote_qq, quote_name=quote_name,
         )
         if str(strong.get("to_reason") or "") in (
-                "at", "reply", "vocative", "name", "quote_me", "quote_other"):
+                "at", "reply", "vocative", "name", "quote_me"):
             inf = strong
             t = _pick_thread(gid, qq, str(inf.get("to_qq") or ""), reply_mid)
         else:
@@ -758,8 +816,25 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
         parts.setdefault(to_qq, to_name or to_qq)
     if is_bot:
         t["bot_spoke"] = True
+    # 话题：建线时写一次，之后跟着最新的人类发言刷新。
+    # 不刷新的话，一条活了十几小时的线会一直挂着几小时前的第一句，
+    # 模型就会把旧题当成现在在聊（真机：钢琴那题被反复「补答」）。
+    _tnew = _topic_text(text)
     if not t.get("topic"):
-        t["topic"] = text[:24] or "（没说话）"
+        t["topic"] = _tnew or "（没说话）"
+        t["topic_ts"] = ts
+        t["topic_n"] = 0
+    elif _tnew:
+        t["topic_n"] = int(t.get("topic_n") or 0) + 1
+        try:
+            _topic_age = ts - float(t.get("topic_ts") or 0)
+        except Exception:
+            _topic_age = 0.0
+        if not is_bot and (_topic_age >= TOPIC_TTL
+                           or t["topic_n"] >= TOPIC_REFRESH_N):
+            t["topic"] = _tnew
+            t["topic_ts"] = ts
+            t["topic_n"] = 0
 
     t.setdefault("msgs", []).append({
         "mid": str(mid or ""),
@@ -1031,11 +1106,27 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
                     "text": body[:90],
                     "ago": _ago(m.get("ts") or 0),
                 })
+        # 兜底：老现场（升级前建的线程没有 topic_ts / 或者一直没等到新消息）
+        # 话题可能已经比这条线的最新发言旧很多 → 渲染时临时换成最新的人类发言。
+        _topic = str(t.get("topic") or "")
+        try:
+            _t_age = float(t.get("last") or 0) - float(t.get("topic_ts") or 0)
+        except Exception:
+            _t_age = 0.0
+        if _topic and _t_age >= TOPIC_TTL:
+            _fresh = ""
+            for _m in reversed(t.get("msgs") or []):
+                if not _m.get("is_bot"):
+                    _fresh = _topic_text(_m.get("text") or "")
+                    if _fresh:
+                        break
+            if _fresh:
+                _topic = _fresh
         out_threads.append({
             "id": t.get("id"),
             "ago": _ago(t.get("last") or 0),
             "participants": parts,
-            "topic": t.get("topic") or "",
+            "topic": _topic,
             "lines": lines,
         })
 

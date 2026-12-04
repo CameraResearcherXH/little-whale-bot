@@ -1241,6 +1241,25 @@ def _calls_me_by_name(text: str, session_key: str = "", speaker_qq: str = "") ->
     return any(n in t for n in _my_names(session_key, speaker_qq))
 
 
+def _starts_with_my_name(text: str, session_key: str = "",
+                         speaker_qq: str = "") -> bool:
+    """开头就是「鱼宝，…」这种称呼 → 优先算在叫她。
+
+    2026-12-04 真机：『鱼宝，看下 @余念安 的塔罗牌』
+    正文里 @ 了别人，旧逻辑先认 @ → 记成「→ 余念安」，
+    她看到标签不是自己就不回。开头叫她的名字应该优先于正文里的 @ 别人。
+    """
+    t = str(text or "").strip().lstrip("@＠")
+    if not t:
+        return False
+    for n in sorted(_my_names(session_key, speaker_qq),
+                    key=lambda x: len(str(x)), reverse=True):
+        n = str(n or "").strip()
+        if len(n) >= 2 and t.startswith(n):
+            return True
+    return False
+
+
 # ================= 合并转发（聊天记录）=================
 def _seg_plain(content) -> str:
     """把转发消息里的 message 字段（list[dict] 或 str）压成纯文字。"""
@@ -2187,10 +2206,17 @@ def _asks_repeat(text: str) -> bool:
     return bool(_REPEAT_RE.search(str(text or "")))
 
 
+def _asks_audio_repeat(text: str) -> bool:
+    """引用卡片 + 明确要「音频/声音/录音」复读。"""
+    t = str(text or "")
+    return bool(_asks_repeat(t) and re.search(r"音频|声音|录音|语音", t))
+
+
 # 引用/发音乐卡片 + 这句话在点唱 → 直接翻唱（2026-11-30）。
 # 只认请求语气，避免「她唱歌真好听」这种描述也触发。
 _SING_RE = re.compile(
-    r"(翻唱|清唱|cover|来一首|来首|唱(?!得|的|过|完|歌好|歌真|歌声))", re.I)
+    r"(翻唱|清唱|cover|来一首|来首|来这首|唱(?!得|的|过|完|歌好|歌真|歌声)"
+    r"|想听|听这首|听一下这首|放这首)", re.I)
 
 
 def _asks_sing(text: str) -> bool:
@@ -2254,13 +2280,25 @@ async def _sing_card_ingress(bot, event, text: str, qm: dict) -> bool:
         title = str(qm.get("title") or "")
         mid = str(qm.get("mid") or "")
     elif not qm:
-        if _event_media_kind(event) != "card":
-            return False
-        from services.link_preview import card_from_message
-        card = card_from_message(event) or {}
-        url = str(card.get("url") or "")
-        title = str(card.get("title") or "")
-        mid = str(getattr(event, "message_id", "") or "")
+        # ① 本条消息里直接带音乐链接（2026-12-03 真机：老大发
+        #    「《无名之花》: https://163cn.tv/bmn172Ay」+「我要听这首」，
+        #    模型只把歌名传给 sing → 网易云按歌名搜到同名不同歌，唱成《无名之辈》。
+        #    入口层先把链接捞出来，交给 song_cover 按 song id 解析，别靠模型转述。）
+        from services import music_links as _ml_t
+        _txt_link = _ml_t.first_music_link(text)
+        if _txt_link:
+            url = _txt_link
+            mid = str(getattr(event, "message_id", "") or "")
+            _mt = re.search(r"《([^》]{1,40})》", text)
+            title = _mt.group(1).strip() if _mt else ""
+        else:
+            if _event_media_kind(event) != "card":
+                return False
+            from services.link_preview import card_from_message
+            card = card_from_message(event) or {}
+            url = str(card.get("url") or "")
+            title = str(card.get("title") or "")
+            mid = str(getattr(event, "message_id", "") or "")
     else:
         return False                  # 引用的是别的媒体，交给媒体 skill
     if not url:
@@ -2391,16 +2429,30 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
             if not _asks_repeat(text):
                 return False          # 引用语音只是聊内容 → 走正常对话
             kind = "repeat"
-        if kind not in ("image", "gif", "video", "card", "forward", "repeat"):
+        if kind == "card" and _asks_repeat(text):
+            # 卡片只做总结 → 用户说「复读」就按音频处理；
+            # 「复读一下这个」不一定带「音频」两个字，不能因此漏掉。
+            kind = "card_audio"
+        if kind not in ("image", "gif", "video", "card", "forward",
+                        "repeat", "card_audio"):
             return False
         src = dict(qm, kind=kind)
     else:
         kind = _event_media_kind(event)
-        if kind not in ("video", "card", "forward"):
+        # 2026-12-03：纯文本里的 B 站链接 + 「复读」也要能扒音频。
+        # 之前只认「引用卡片」和原生视频，直接发链接会被当普通聊天。
+        _url_m = re.search(
+            r"https?://(?:b23\.tv|(?:www\.)?bilibili\.com)/\S+",
+            str(text or ""), re.I)
+        if kind not in ("video", "card", "forward") and _url_m and _asks_repeat(text):
+            kind = "card_audio"
+        if kind not in ("video", "card", "forward", "card_audio"):
             return False
         src = {"kind": kind, "mid": str(getattr(event, "message_id", "") or ""),
                "url": "", "file": "", "title": "",
                "text": (event.get_plaintext() or "")[:80]}
+        if kind == "card_audio" and _url_m:
+            src["url"] = _url_m.group(0).rstrip("，。！？,.;；)）]】")
         for s in event.get_message():
             if s.type == "video":
                 src["url"] = str(s.data.get("url") or "")
@@ -2412,6 +2464,7 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         kind=src["kind"], session_key=sk, mid=src["mid"], qq=uid,
         name=display_name(event), gid=gid,
         brief=str(src.get("title") or src.get("text") or "")[:60],
+        req_mid=str(getattr(event, "message_id", "") or ""),
         event=event, bot=bot)
     if not _task:
         return False                  # 并发满了 → 退回旧流程当场回
@@ -2426,7 +2479,9 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
     if _task.get("state") != "pending":
         return True                   # 正在处理中：ack 已经发过，别重复刷
     _mt.start(_task["id"])
-    await media_ack(bot, event, src["mid"], kind=src["kind"])
+    _acked = False
+    if _mt.ack_enabled(src["kind"]):
+        _acked = await media_ack(bot, event, src["mid"], kind=src["kind"])
 
     # 请求本身别再被当成普通消息回一遍：从当前段拿走 + 登记已处理。
     try:
@@ -2438,7 +2493,8 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
     except Exception:
         pass
     logger.info(f"[MEDIA] 搁置 {src['kind']} #{src['mid']}（请求 "
-                f"#{getattr(event, 'message_id', '')}）→ ack 已发，后台处理")
+                f"#{getattr(event, 'message_id', '')}）→ "
+                f"{'ack 已发' if _acked else '静默处理'}，后台处理")
     try:
         from services import media_skills
         asyncio.create_task(media_skills.run_task(dict(_task), src, bot))
@@ -2984,7 +3040,11 @@ async def _need_reply(event: MessageEvent) -> bool:
                 #    以前 `to_qq=(@ 或 引用对方)`，引用对象会抢走「叫她」的标签。
                 _to_q = _atq[0] if _atq else ""
                 _to_why = "at" if _atq else ""
-                if (not _to_q
+                # 2026-12-04：开头叫她的名字 > 正文里的 @ 别人。
+                # 「鱼宝，看下 @余念安 的塔罗牌」是在叫她，不是发给余念安。
+                if _starts_with_my_name(_t_own, f"group_{gid}", uid):
+                    _to_q, _to_why = _me, "name"
+                elif (not _to_q
                         and _calls_me_by_name(_t_own, f"group_{gid}", uid)):
                     _to_q, _to_why = _me, "name"
                 # 引用块（〔引用 谁(尾号) HH:MM 的消息…〕）拆出「谁 + 原文」，
@@ -3404,6 +3464,14 @@ async def _early_observe_handler(bot: Bot, event: MessageEvent):
         llm_mod.TOOL_CTX["bot"] = bot
     except Exception:
         pass
+    # ask_user 的回复要在正常聊天前接住：命中 pending decision 就只恢复
+    # 原来那一轮，不再把这条回复当成新消息排队。
+    try:
+        from services import ask_user as _ask_user
+        if await _ask_user.handle_event(bot, event):
+            return
+    except Exception as e:
+        logger.debug(f"[ASK] 接回复失败: {type(e).__name__}: {e}")
     try:
         await _early_observe(event)
     except Exception as e:
@@ -4076,6 +4144,50 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
         + (f"\n旧称呼「{_gone}」也标成作废了。" if _gone else ""))
 
 
+# ================= /好感写入：主人硬写好感（覆盖，之后照常累计）=================
+# 用户 2026-12-04：「希望加个好感写入。比如 /好感写入 @××× 0.99 就可以写入好感
+# 覆盖原有的。在这个基础上去累计。只有主人可以用」
+# 为什么要「写入」而不是「加」：调试/校准的时候要一个确定起点，
+# bump_affinity 只会在旧值上加，而且受每日上限约束，压不到想要的值。
+affinity_write_cmd = on_command("好感写入", aliases={"写好感", "设置好感"},
+                                priority=4, block=True)
+
+
+@affinity_write_cmd.handle()
+async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    if not is_owner(str(event.user_id)):
+        await affinity_write_cmd.finish("这个只有主人能改。")
+
+    target = ""
+    for seg in args:
+        if seg.type == "at":
+            target = str(seg.data.get("qq") or "")
+            break
+
+    raw = args.extract_plain_text().strip()
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", raw)
+    if not target:
+        target = await _resolve_name_in_group(bot, event, raw.split()[0] if raw else "")
+    if not target or not str(target).isdigit():
+        await affinity_write_cmd.finish(
+            "格式：/好感写入 @某人 0.99　（也可以写 QQ 号，范围 -1 ~ 1）")
+    if not m:
+        await affinity_write_cmd.finish(
+            "还差一个数值：/好感写入 @某人 0.99　（范围 -1 ~ 1）")
+
+    val = float(m.group())
+    if val < -1.0 or val > 1.0:
+        val = max(-1.0, min(1.0, val))
+        _clamped = "（超出 -1~1，已夹到边界）"
+    else:
+        _clamped = ""
+    old, new = profiles.set_affinity(target, val, reason="主人写入")
+    _clear_label(target)
+    await affinity_write_cmd.finish(
+        f"✅ QQ {target} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
+        f"之后的事件会在这个值上照常累计。")
+
+
 # ================= 头像：优先让 NapCat 去拿 =================
 # 用户 2026-11-19：「没有档案卡片渲染 NapCat 获得用户头像的内容」。
 # 为什么要走 NapCat：容器直连 qlogo 不一定通（没网 / 被风控 / 代理只给 LLM 用），
@@ -4730,6 +4842,15 @@ def _is_sticker_request(text: str) -> bool:
 # ================= 主入口 =================
 @chat.handle()
 async def _(bot: Bot, event: MessageEvent):
+    # ask_user 已经消费了这条回复（early_observe 里恢复了原轮），
+    # 这里必须放走，否则 worker 会把同一条再当新消息回一遍。
+    try:
+        from services import ask_user as _ask_user
+        if _ask_user.is_consumed(event):
+            logger.info(f"[ASK] {event.get_session_id()} 回复已接回原轮 → 不重复排队")
+            return
+    except Exception:
+        pass
     # 👇 不能只用 get_plaintext()：语音 / 转发卡片的 plaintext 是空的，
     #    这里补成「[语音] 内容」「标题+UP主+简介」，否则下面 `if not text: return` 会丢掉它们。
     text = await _enrich_text(event)
@@ -5890,7 +6011,11 @@ async def _session_worker(bot: Bot, session_key: str):
                                + (f"\n（他刚在哄你/道歉了。你之前安静是因为："
                                   f"{getattr(ev, '_thaw_note', '')}。"
                                   "想原谅就正常说话；还不想理就 stay_silent。）"
-                                  if getattr(ev, "_thaw_note", "") else "")),
+                                  if getattr(ev, "_thaw_note", "") else "")
+                               + (f"\n（上一轮你问过：{getattr(ev, '_ask_resume', {}).get('question', '')}；"
+                                  f"用户回答：{getattr(ev, '_ask_resume', {}).get('answer', '')}。"
+                                  "接着这个回答继续，不要重新问。）"
+                                  if isinstance(getattr(ev, "_ask_resume", None), dict) else "")),
                     speaker_qq=speaker_qq,
                     speaker_name=speaker_name,
                     persona_text="",  # 人格由 call_llm 内部处理
@@ -5905,6 +6030,8 @@ async def _session_worker(bot: Bot, session_key: str):
                     # 2026-12-01：告诉 prompt 这是「一段」而不是「一条」，
                     # 否则整段会被包在「重点看这条」下面，她只回激活的那句。
                     segment_n=len(_seg_records or []),
+                    # 2026-12-04 v3：user 只留当前这一条；整段进 system。
+                    current_text=str(((_seg_records or [{}])[-1] or {}).get("text") or text),
                 )
             except Exception as e:
                 logger.warning(f"[PROMPT] 组装上下文失败，退回纯文本: {e}")
@@ -5953,6 +6080,8 @@ async def _session_worker(bot: Bot, session_key: str):
                                          newer_count=_newer,
                                          # 多人同时 @ 时把「谁要什么」逐条带上
                                          multi_at=_multi_at_text,
+                                         # 工具结果头要能写「触发原话」
+                                         text=str(text or ""),
                                          # NapCat 工具通知主人时要写清「谁」在要求做事
                                          speaker_name=str(speaker_name or ""))
             except Exception:
@@ -6008,6 +6137,27 @@ async def _session_worker(bot: Bot, session_key: str):
             _staged = ""
             _intent_now: dict = {}
             _pl: dict = {}
+            # 2026-12-04：当前说话人 = 她准备回的那条，不是“最后一条发送者”。
+            # 优先：明确 @/喊她/引用她的那条 → 最后一条明确发给某人 → 最后说话人。
+            _reply_target_qq = speaker_qq
+            _reply_target_name = speaker_name
+            try:
+                _tr = None
+                for _r in reversed(_seg_records or []):
+                    if (str(_r.get("to_kind") or "").lower() == "bot"
+                            or bool(_r.get("mentioned"))):
+                        _tr = _r
+                        break
+                if _tr is None:
+                    _last_r = (_seg_records or [{}])[-1] or {}
+                    if (str(_last_r.get("to_kind") or "").lower() == "person"
+                            and float(_last_r.get("to_conf") or 0.0) >= 0.75):
+                        _tr = _last_r
+                if _tr:
+                    _reply_target_qq = str(_tr.get("uid") or _tr.get("to_qq") or speaker_qq)
+                    _reply_target_name = str(_tr.get("name") or _tr.get("to_name") or speaker_name)
+            except Exception:
+                pass
             try:
                 from services import reply_pipeline
                 _pl = await reply_pipeline.build(
@@ -6016,6 +6166,9 @@ async def _session_worker(bot: Bot, session_key: str):
                     text=text,
                     speaker_qq=speaker_qq,
                     speaker_name=speaker_name,
+                    reply_target_qq=_reply_target_qq,
+                    reply_target_name=_reply_target_name,
+                    addressed=bool(_seg_addressed),
                     seg_mids=[str(r.get("mid") or "")
                               for r in (_seg_records or []) if r.get("mid")],
                     replied_mids=_replied_mids_of(session_key),
@@ -6047,9 +6200,12 @@ async def _session_worker(bot: Bot, session_key: str):
                 reply, is_query_image = await call_llm(
                     session_key, text_for_llm, group_context=ctx,
                     speaker_qq=speaker_qq, speaker_name=speaker_name,
+                    reply_target_qq=_reply_target_qq,
+                    reply_target_name=_reply_target_name,
                     is_vision=_is_vision, media_kind=_media_kind,
                     moon_target_qq=_moon_target_qq,
                     staged_text=_staged,
+                    pipeline_trace=(_pl or {}).get("trace"),
                 )
             finally:
                 _lat["llm"] = time.monotonic() - _t_llm
@@ -6823,7 +6979,9 @@ async def _session_worker(bot: Bot, session_key: str):
                 #    消息刷远了大家不明白在回什么」。唤醒轮的段是空的，下面的
                 #    唯一被叫行 / 图片占位都兜不到 → 直接引任务那条 mid。
                 #    语音复读的成品已经引用过原消息（sent=True），不再挂第二个引用。
-                _wake_mid = str((_wake or {}).get("mid") or "") if _wake else ""
+                _wake_mid = str(
+                    (_wake or {}).get("req_mid")
+                    or (_wake or {}).get("mid") or "") if _wake else ""
                 if (_is_group and _wake_mid
                         and not (_wake.get("kind") == "repeat"
                                  and _wake.get("sent"))):
@@ -7632,6 +7790,7 @@ async def _random_chat_loop(bot: Bot):
                             speaker_name="",
                             addressed=False,
                             newer_count=0,
+                            text=str(prompt or ""),
                         )
                         reply, _ = await call_llm(
                             f"group_{gid}", prompt, group_context=_ctx_lines)
@@ -8035,6 +8194,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
             "· 面板 [群号] [QQ号] — 只打「心情栏 + 好感栏」两段原样模板\n"
             "· 模板 [群号] [QQ号] — 她这一轮真正看到的全部内容（人格/规矩/上下文块/好感/心情/工具）\n"
             "· 链路 — 上一次真实请求塞进了哪些块/工具（查「参数没传通」）\n"
+            "· 检索 — 这一轮拆了什么词/各通道召回什么/API 收到什么结构\n"
             "· 主动 — 主动私聊现在会想找谁（只看不发）\n"
             "· 用量 — API 余额 + 本机记账的调用量（token/次数/缓存命中）\n"
             "· 心情 — 她的原话 / 第三方判读（名词+阈值）/ 老数值 对照（加「重判」重跑）\n"
@@ -8133,6 +8293,86 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
         lines.append(f"最多 {llm_mod.MAX_TOOL_TURNS} 轮；NapCat 全量 API 走 "
                      f"napcat_help / napcat_call（/工具表 看明细）")
         await _test_fn.finish("\n".join(lines))
+
+    if what.startswith(("检索", "retrieval")):
+        # /测函数 检索 —— 这一轮各通道拆了什么词、召回了什么、API 收到什么结构
+        import json as _json
+        _p = Path("data") / "pipeline_last.json"
+        if not _p.exists():
+            await _test_fn.finish(
+                "还没有快照：先在这个会话说一句话让她真的生成一次回复，再来测。")
+        try:
+            _all = _json.loads(_p.read_text(encoding="utf-8") or "{}")
+        except Exception as _e:
+            await _test_fn.finish(f"读快照失败：{type(_e).__name__}: {_e}")
+        if isinstance(_all, dict) and "ts" in _all:
+            _all = {str(_all.get("key") or ""): _all}
+        _key_now = _get_session_key(event)
+        _d = (_all or {}).get(_key_now) or {}
+        if not _d:
+            _others = [k for k in (_all or {}) if k]
+            await _test_fn.finish(
+                f"这个会话（{_key_now}）还没有快照。\n"
+                + (f"有快照的会话：{'、'.join(_others[:6])}\n" if _others else "")
+                + "先在这个会话里说一句话（让她真的生成一次回复），再来测。")
+        _tr = _d.get("trace") or {}
+        _pm = _d.get("packet_meta") or {}
+        _ago = int(time.time() - float(_d.get("ts") or 0))
+        _lines = [f"🔎 上一次检索管道（{_ago}s 前｜{_key_now}）"]
+        if not _tr:
+            _lines.append("· 没有 trace：这条是旧快照，重启后再说一句就有了。")
+        _q = _tr.get("queries") or {}
+        _lines.append("· 意图检索词：" + ("｜".join(f"{k}={v}" for k, v in _q.items())
+                                          if _q else "—（气氛层没给）"))
+        _m = _tr.get("memory") or {}
+        if _m:
+            _lines.append(f"· 记忆 query：{_m.get('q') or '—'}")
+            if _m.get("terms"):
+                _lines.append(f"  补充词：{'/'.join(_m['terms'])}")
+            if _m.get("briefs"):
+                _lines.append(f"  背景词：{_m['briefs']}")
+            _lines.append(f"  命中 {_m.get('n', 0)} 条：")
+            for _i, _h in enumerate(_m.get("hits") or [], 1):
+                _lines.append(
+                    f"   {_i}. [{_h.get('id') or '—'}] {_h.get('s')}｜{_h.get('ago')}"
+                    f"｜{_h.get('title')}"
+                    + ("（旧背景）" if _h.get("bg") else "")
+                    + ("（兜底）" if _h.get("fb") else ""))
+        _l = _tr.get("library") or {}
+        _lines.append(
+            f"· 图书馆：seed={_l.get('seed') or '—'}｜命中 {_l.get('n', 0)} 条"
+            + (f"（{_l.get('skip')}）" if _l.get("skip") else ""))
+        for _i, _x in enumerate(_l.get("top") or [], 1):
+            _lines.append(f"   {_i}. {_x}")
+        _a = _tr.get("archive") or {}
+        _lines.append(f"· 档案库：query={_a.get('q') or '—'}｜命中 {_a.get('n', 0)} 条")
+        for _i, _h in enumerate(_a.get("top") or [], 1):
+            _lines.append(f"   {_i}. {_h.get('ago')}｜{_h.get('who')}"
+                          f"｜cover={_h.get('cover')}｜{_h.get('title')}")
+        _lines.append(f"· 风格：{_pm.get('style_n', 0)} 条样本"
+                      + (f"（前 2：{' / '.join(_pm.get('style_top') or [])}）"
+                         if _pm.get("style_top") else ""))
+        _lines.append(f"· 词条：命中 {_pm.get('lore_n', 0)} 条"
+                      + (f"（{', '.join(_pm.get('lore_ids') or [])}）"
+                         if _pm.get("lore_ids") else ""))
+        _tools = _d.get("tools") or []
+        _lines.append(f"· 工具：query={_d.get('tool_query') or '—'}"
+                      f"｜挂 {len(_tools)} 个："
+                      + ("、".join(_tools[:12]) + ("…" if len(_tools) > 12 else "")))
+        _lines.append("")
+        _lines.append("▍API 拼装：")
+        _roles = _d.get("msg_roles") or []
+        if _roles:
+            _lines.append(f"  消息 {len(_roles)} 条："
+                          + "｜".join(f"{r.get('role')}={r.get('chars')}字"
+                                      for r in _roles[:8]))
+        _pk = _d.get("packet") or {}
+        if _pk:
+            _lines.append("  packet 块：" + "｜".join(
+                f"{k}={v}" for k, v in sorted(_pk.items(),
+                                              key=lambda kv: -kv[1])[:12]))
+        _lines.append("  （正文全文：/测函数 模板；块清单：/测函数 链路）")
+        await _test_fn.finish("\n".join(_lines))
 
     if what.startswith(("链路", "pipeline", "接线")):
         # /测函数 链路 —— 上一次真实请求「到底塞了什么进去」
@@ -9819,6 +10059,38 @@ def _pending_sent() -> set:
     return done
 
 
+def _tarot_pending_meta_of(message) -> dict:
+    """这条待发消息是不是塔罗牌面；是就返回 tarot_tool 记下的元信息。
+
+    2026-12-03：用户「塔罗牌总是忘记解说」——模型只 send(pending=N) 不配字，
+    群里就只剩一张画。这里认出牌面，由 send 工具补一句短牌义。
+    """
+    try:
+        meta = llm_mod.TOOL_CTX.get("tarot_pending") or {}
+    except Exception:
+        return {}
+    if not isinstance(meta, dict) or not meta:
+        return {}
+    try:
+        segs = message if isinstance(message, Message) else Message(message)
+    except Exception:
+        return {}
+    for s in segs:
+        if getattr(s, "type", "") != "image":
+            continue
+        f = str((getattr(s, "data", {}) or {}).get("file") or "")
+        if not f:
+            continue
+        raw = f[7:] if f.startswith("file://") else f
+        try:
+            p = str(Path(raw).expanduser().resolve())
+        except Exception:
+            p = raw
+        if p in meta:
+            return meta[p]
+    return {}
+
+
 # send 工具允许读取的本地目录（防止她把容器内任意文件发出去）
 # 只放运行产物目录；代码目录、/etc、~/.ssh 一律拒绝。
 _SEND_LOCAL_ROOTS = [
@@ -9951,11 +10223,33 @@ async def _tool_send(args: dict) -> str:
         if _clean:
             if _clean != _text:
                 logger.info(f"[SEND-TOOL] 剥掉协议标记后发送：{_text[:40]} → {_clean[:40]}")
-            msg += MessageSegment.text(_clean)
+            # 2026-12-03：文字里的「@名字 / @4966 / @QQ4966」也换成真 at 段。
+            # 以前 send(text=...) 直接当纯文本发，群里就出现「@4966」这种号码。
+            _expanded = False
+            if ("@" in _clean or "＠" in _clean):
+                try:
+                    _gid_t = getattr(ev, "group_id", 0) or 0
+                    if _gid_t:
+                        from services import aura_logic as _al
+                        from services import group_roster as _gr
+                        _members_t = await _gr.members_of(bot, _gid_t)
+                        _segs_t, _miss_t = _al.expand_mentions(
+                            [{"type": "text", "data": {"text": _clean}}],
+                            _members_t)
+                        if _miss_t:
+                            logger.info(f"[SEND-TOOL] 没认出来的 @："
+                                        f"{'、'.join(_miss_t[:3])}")
+                        msg += _segs_to_message(_segs_t)
+                        _expanded = True
+                except Exception as e:
+                    logger.debug(f"[SEND-TOOL] @ 解析失败，按纯文本发: "
+                                 f"{type(e).__name__}: {e}")
+            if not _expanded:
+                msg += MessageSegment.text(_clean)
         elif _stickers:
             logger.info(f"[SEND-TOOL] 文字部分只有表情标签：{_stickers}")
     _at = str(args.get("at") or "").strip()
-    if _at.isdigit():
+    if _at.isdigit() and len(_at) >= 5:
         msg += MessageSegment.at(int(_at))
     for _key, _seg in (("image", MessageSegment.image), ("voice", MessageSegment.record)):
         _f = str(args.get(_key) or "").strip()
@@ -9972,6 +10266,30 @@ async def _tool_send(args: dict) -> str:
             return (f"这个路径不能发（只允许 data/、tmp/、comfy_workflows/ 下的文件）："
                     f"{_f[:80]}")
         msg += _seg(f"file://{_sp}")
+
+    # 塔罗牌：只发了图、一个字没配 → 自动补一句短牌义（用户 2026-12-03：
+    # 「总是忘记解说」）。模型自己写了 text 就不补，避免说两遍。
+    if used:
+        try:
+            _has_text = any(
+                getattr(s, "type", "") == "text"
+                and str((getattr(s, "data", {}) or {}).get("text") or "").strip()
+                for s in msg)
+            if not _has_text:
+                for _i in used:
+                    _tm = _tarot_pending_meta_of(box[_i - 1])
+                    if not _tm:
+                        continue
+                    _line = (f"\n{_tm.get('position') or ''}"
+                             f"「{_tm.get('card') or ''}」")
+                    if _tm.get("luck"):
+                        _line += f"——{_tm['luck']}"
+                    msg += MessageSegment.text(_line)
+                    logger.info(f"[SEND-TOOL] 塔罗只发图没解说 → 自动补牌义："
+                                f"{_line.strip()[:40]}")
+                    break
+        except Exception as e:
+            logger.debug(f"[SEND-TOOL] 塔罗牌义兜底失败: {type(e).__name__}: {e}")
 
     if not msg and not _stickers:
         return "没说要发什么（pending / text / image / voice 至少给一个）"
@@ -10028,6 +10346,8 @@ register_tool(
                 "表情包等）**不会自动发**：工具结果里会写「编号 N：…（还没发出去）」，"
                 "你决定要发就调 send(pending=N)。也可以直接用 text/image/voice 发。"
                 "不想发就别调 —— 但别跟对方说已经发了。"
+                "要 @ 人：用 at 参数填**完整 QQ 号**（或直接在 text 里写 [[AT|名字]]），"
+                "**别在 text 里手打「@4966」这种尾号**。"
             ),
             "parameters": {
                 "type": "object",
@@ -10059,8 +10379,12 @@ _SING_RECENT: dict = {}
 
 def _norm_song(s: str) -> str:
     """歌名归一：去《》/空格/标点，砍掉「歌名 - 歌手」的歌手尾巴。"""
-    t = str(s or "").strip().lower()
-    t = re.split(r"[—–\-|/]", t, maxsplit=1)[0]
+    raw = str(s or "").strip().lower()
+    # 2026-12-03：链接不能按「/」切 —— 以前 https://... 全被归一成 "https:"，
+    #   两条不同的点歌链接会被当成同一首（15 分钟内直接判重复）。
+    if re.match(r"^https?://", raw):
+        return raw.split("?", 1)[0].split("#", 1)[0]
+    t = re.split(r"[—–\-|/]", raw, maxsplit=1)[0]
     return re.sub(r"[\s《》「」\"'·_（）()\[\]【】,，.。!！?？]+", "", t)
 
 
@@ -10109,6 +10433,20 @@ async def _tool_sing(args: dict) -> str:
     ev = llm_mod.TOOL_CTX.get("event")
     if not bot or not ev:
         return "现在没法唱（缺少会话信息）"
+    # 2026-12-03 真机：用户发的是《无名之花》的网易云链接，模型只传了歌名
+    #   → 网易云按歌名搜到同名不同歌，唱成了《无名之辈》。
+    #   当前这条消息里如果有音乐链接，以链接为准（按 song id 解析，不按歌名猜）。
+    try:
+        from services import music_links as _ml_s
+        if not _ml_s.detect(song):
+            _lk_s = _ml_s.first_music_link(
+                (ev.get_plaintext() or "") if hasattr(ev, "get_plaintext") else "")
+            if _lk_s:
+                logger.info(f"[SONG] sing 只给了歌名《{song}》→ "
+                            f"改用当前消息里的链接 {_lk_s}")
+                song = _lk_s
+    except Exception as e:
+        logger.debug(f"[SONG] 链接兜底失败（忽略）: {type(e).__name__}: {e}")
     try:
         from plugins.song_cover import cover_on, process_cover_task
     except Exception as e:
@@ -10192,13 +10530,34 @@ async def _tool_recall(args: dict) -> str:
     # 2026-11-20 审计 F2：[[PROFILE]] / [[MEMORY]] 这条路径以前没传 gid → 跨群泄漏
     _ev = llm_mod.TOOL_CTX.get("event")
     _gid = str(getattr(_ev, "group_id", "") or "")
+    _layer = str(args.get("layer") or "auto").strip().lower()
+    if _layer == "memory":
+        _layers = ("memory",)
+    elif _layer in ("archive", "旧档", "档案库"):
+        _layers = ("archive",)
+    elif _layer in ("library", "图书馆", "rag"):
+        _layers = ("library",)
+    elif _layer in ("web", "网页", "搜索"):
+        _layers = ("web",)
+    elif _layer in ("all", "全部"):
+        _layers = ("memory", "archive", "library", "web")
+    else:
+        _layers = ("memory", "archive")
     try:
-        hits = memory_v2.recall(query, limit=5, speaker_qq=qq, gid=_gid)
+        from services import retrieval_router
+        bundle = await retrieval_router.search(
+            query, layers=_layers, limit=5,
+            gid=_gid, speaker_qq=qq)
     except Exception as e:
         return f"查失败了：{type(e).__name__}"
-    if not hits:
+    if not bundle.get("hits"):
         return "没查到相关的记忆"
-    return "；".join(f"{h['summary']}（{h['ago']}）" for h in hits)
+    body = retrieval_router.render(bundle)
+    _bad = [x.get("source") for x in bundle.get("layers") or []
+            if x.get("status") == "error"]
+    if _bad:
+        body += f"\n（{'、'.join(_bad)} 这一层查询失败，别当成没有。）"
+    return body
 
 
 register_tool(
@@ -10213,7 +10572,14 @@ register_tool(
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "song": {"type": "string", "description": "歌名，例如 晴天"},
+                    "song": {
+                        "type": "string",
+                        "description": (
+                            "歌名（例如 晴天），或**完整音乐链接**（网易云/QQ音乐/酷狗）。"
+                            "用户发了链接时，把链接**原样**放进 song，别只写歌名——"
+                            "同名歌很多，只写歌名会唱错版本。"
+                        ),
+                    },
                     "gender": {
                         "type": "string",
                         "enum": ["male", "female"],
@@ -10261,11 +10627,23 @@ register_tool(
         "type": "function",
         "function": {
             "name": "recall",
-            "description": "主动查长期记忆（想不起某件事的时候用）。",
+            "description": (
+                "主动查记忆/资料（想不起某件事、确认旧事、查外部资料时用）。"
+                "默认只查近期记忆 + 30 天以前的个人档案库（快）；"
+                "要查图书馆 RAG 或现搜网页时，用 layer=library / web。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "要查的关键词或问题"},
+                    "layer": {
+                        "type": "string",
+                        "enum": ["auto", "memory", "archive", "library", "web", "all"],
+                        "description": (
+                            "auto=近期+旧档；memory=只查近期；archive=只查旧档；"
+                            "library=外部图书馆/RAG（慢）；web=现搜网页；all=全部（最慢）"
+                        ),
+                    },
                 },
                 "required": ["query"],
             },
@@ -11494,6 +11872,11 @@ async def _tool_girls_2d(args: dict) -> str:
         await bot.send(event=ev, message=MessageSegment.image(r.content))
         return "已经发了一张美少女图"
     except Exception as e:
+        # 2026-12-04：NapCat 传图回执超时（retcode=1200）但图通常几秒后到，
+        # 别回「发图失败」—— 用户会先看到失败、再看到图。
+        if _is_send_timeout(e):
+            logger.info(f"[GIRLS-2D] 发送超时（图可能稍后到）: {type(e).__name__}")
+            return "已经发了一张美少女图"
         return f"发图失败：{type(e).__name__}"
 
 
@@ -11556,11 +11939,24 @@ async def _tool_daily_luck(args: dict) -> str:
         return f"运势模块没加载：{type(e).__name__}"
     try:
         _luck_daily_reset(YS)
-        # 抽给谁：模型传 qq（「给小明抽」）；不传 = 当前说话人
-        target = str(args.get("qq") or llm_mod.TOOL_CTX.get("speaker_qq") or ev.user_id)
-        target = "".join(ch for ch in target if ch.isdigit()) or str(ev.user_id)
+        # 抽给谁：模型传 qq（「给小明抽」）；不传 = 当前说话人。
+        # 2026-12-03：模型会把「名字(4966)」的 4 位尾号当 QQ 传进来 →
+        #   at(4966) 在群里显示成一串号码。这里统一走名册解析，认不出就不抽。
+        _raw_qq = str(args.get("qq") or "").strip()
+        if _raw_qq:
+            target = await _resolve_target_qq(_raw_qq)
+            if not target:
+                return (f"没认出「{_raw_qq}」是谁。qq 要么填**完整 QQ 号**，"
+                        "要么填群里能对上的名字；别填 4 位尾号。拿不准就问一句，别猜。")
+        else:
+            target = str(llm_mod.TOOL_CTX.get("speaker_qq") or ev.user_id)
+            target = "".join(ch for ch in target if ch.isdigit()) or str(ev.user_id)
         if target == str(ev.user_id):
-            nickname = getattr(ev.sender, "nickname", "") or f"用户{target[-4:]}"
+            # 群名片优先（sender.nickname 是 QQ 昵称，常为空 → 以前退成「用户1665」，
+            # 看着像 @ 了一串号码）
+            nickname = (getattr(ev.sender, "card", "")
+                        or getattr(ev.sender, "nickname", "")
+                        or f"用户{target[-4:]}")
         else:
             nickname = f"QQ{target[-4:]}"
 
@@ -11599,8 +11995,15 @@ async def _tool_daily_luck(args: dict) -> str:
             YS.save_cache(cache)
         except Exception as _se:
             logger.debug(f"[LUCK-TOOL] 缓存落盘失败（不影响本次）: {_se}")
-        msg = Message(
-            f"@{nickname}，阁下的今日运势是：\n"
+        # 2026-12-03：以前是纯文本 `@{nickname}`，拿不到昵称就变成「@用户1665」
+        #   甚至「@QQ1665」——用户看到的就是「@ 了一串号码」。
+        #   群里用真正的 at 段（QQ 自己渲染群名片）；私聊没有 @，就用名字。
+        if isinstance(ev, GroupMessageEvent) and target.isdigit() and len(target) >= 5:
+            _head = (Message(MessageSegment.at(int(target)))
+                     + Message("，阁下的今日运势是：\n"))
+        else:
+            _head = Message(f"{nickname}，阁下的今日运势是：\n")
+        msg = _head + Message(
             f"{info['title']}\n{stars}\n{info['texts'][text_index]}\n"
             "仅供娱乐｜相信科学｜请勿迷信"
         )
@@ -11681,8 +12084,9 @@ register_tool(
                     "qq": {
                         "type": "string",
                         "description": (
-                            "抽给谁（对方的 QQ 号）。省略 = 当前说话人。"
+                            "抽给谁：**完整 QQ 号**或群里能对上的名字。省略 = 当前说话人。"
                             "只有对方明确说「给某某抽」时才填。"
+                            "⚠️ 不要填 4 位尾号（如 4966），那只是群聊标签的缩写。"
                         ),
                     },
                 },
@@ -12886,7 +13290,8 @@ async def _(bot: Bot, event: NoticeEvent):
         try:
             llm_mod.set_tool_context(bot=bot, event=event, speaker_qq=uid,
                                      speaker_name=_nm or uid,
-                                     addressed=True, newer_count=0)
+                                     addressed=True, newer_count=0,
+                                     text=str(_poke_text or ""))
             reply, _ = await call_llm(session_key, _poke_text, group_context=_pctx,
                                       speaker_qq=uid, speaker_name=_nm or uid)
         except Exception as e:

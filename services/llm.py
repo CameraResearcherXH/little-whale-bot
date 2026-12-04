@@ -28,6 +28,10 @@ from .web_search import fetch_web_search
 # prompt_builder 拼出来的两条分隔线。图片消息要按它把「背景」和「当前消息」拆开。
 _BG_SEP = "----------- 以下是背景（供你理解情况，不必逐条回应）-----------"
 _CUR_SEP = "----------- 以下是当前要回复的消息（重点看这条，别答非所问）-----------"
+# 2026-12-04 v3：当前段进 system，user 只留当前这一条。
+_CUR_SEP_V3 = "----------- 以下是当前消息（只回这一条）-----------"
+PROMPT_V3 = os.getenv("PROMPT_V3", "1").strip().lower() not in (
+    "0", "false", "off", "no", "关")
 
 # 视觉消息标记：plugins/vision_agent 产生，llm 消费。
 # 以前两边各写一遍字面量，改一处忘一处就静默失效 —— 统一到这里。
@@ -164,6 +168,9 @@ def _split_prompt(text: str) -> tuple:
     拆开之后 system 放背景、user 放「图片 + 附带文字」。
     """
     t = str(text or "")
+    if _CUR_SEP_V3 in t:
+        head, cur = t.split(_CUR_SEP_V3, 1)
+        return head.replace(_BG_SEP, "").strip(), cur.strip()
     if _CUR_SEP in t:
         head, cur = t.split(_CUR_SEP, 1)
         return head.replace(_BG_SEP, "").strip(), cur.strip()
@@ -178,6 +185,8 @@ def _split_prompt(text: str) -> tuple:
 # ⚠️ 只在私聊启用：群聊每轮都挂工具会多耗 token，而且容易乱调。
 TOOL_HANDLERS: dict = {}
 TOOLS_SPEC: list = []
+# ToolManifest（plugin.toml v2）按工具名索引；供检索/诊断/未来 Gateway 使用。
+TOOL_MANIFESTS: dict = {}
 
 # 算力机（node.py）专属工具：NODE_COMPUTE=0 时不注册，让 plugins/third 的本机插件接管
 _NODE_ONLY_TOOLS = {
@@ -303,6 +312,11 @@ class _ToolContext(dict):
 
 TOOL_CTX = _ToolContext()
 
+# 当前 on-hybrid 轮的 ReplySession；ask_user 落快照时用。
+# ContextVar 保证并发会话不串。
+_REPLY_SESSION: contextvars.ContextVar = contextvars.ContextVar(
+    "reply_session", default=None)
+
 # 最近一次真正发给 DeepSeek 的完整 messages（key → list[dict]）
 # `/看模板` 直接打这个，保证和线上跑的完全一致（不是重新拼的近似版）。
 _LAST_MSGS: dict = {}
@@ -388,7 +402,8 @@ def _skill_ok(name: str) -> bool:
         return True
 
 
-def register_tool(spec: dict, handler, scope=("private",), hold=False) -> None:
+def register_tool(spec: dict, handler, scope=("private",), hold=False,
+                  manifest=None) -> None:
     """
     注册一个可被 DeepSeek 调用的工具（同名覆盖）。
 
@@ -398,11 +413,25 @@ def register_tool(spec: dict, handler, scope=("private",), hold=False) -> None:
     hold：True = **工具不许自己发**。执行期间它调 bot.send 的内容会被拦下来，
           存成「待发内容」还给模型，由模型决定要不要调 send 工具发出去
           （用户 2026-11-18：工具先不主动 send，她拿到内容自己选）。
+
+    manifest：plugin.toml v2 的声明。带上后会把 aliases/keywords/examples
+              写进 spec 的 `_alias` / `_keywords` / `_examples`，
+              现有 tool_index 直接就能检索到，不需要改调用方。
     """
     try:
         name = spec["function"]["name"]
     except Exception:
         return
+    if manifest is not None:
+        TOOL_MANIFESTS[name] = manifest
+        if manifest.aliases:
+            spec["_alias"] = " ".join(manifest.aliases)
+        if manifest.keywords:
+            spec["_keywords"] = " ".join(manifest.keywords)
+        if manifest.examples:
+            spec["_examples"] = " ".join(manifest.examples)
+        spec["_lane"] = manifest.lane
+        spec["_side_effect"] = bool(manifest.side_effect)
     # 算力机专属工具：走本地时，看本地实现是否就绪（画图/翻唱要配好本地后端）
     if name in _NODE_ONLY_TOOLS:
         try:
@@ -443,7 +472,16 @@ GROUP_TOOL_DENY = {x.strip() for x in os.getenv("GROUP_TOOL_DENY", "").split(","
 #   全挂 20+ 个工具既费 token 又容易乱挑；按「这句消息」和工具描述的重合度取前 N。
 #   send / stay_silent 是协议工具，永远保留；RET_TOOLS_TOP<=0 = 回滚成「全挂」。
 RET_TOOLS_TOP = tuning.i("RET_TOOLS_TOP")
-_TOOL_CORE = {"send", "stay_silent"}
+# 2026-12-03：web_fetch 永远挂。做题/提交/看分这类链接任务，
+# 它一排不进 top6 模型就会说「我没浏览器 / 你自己拼链接」。
+# 2026-12-04：tarot_draw 永远保留。群友反馈「抽不了塔罗牌」，
+# 真机日志里 tarot_draw 有时没进 top6，模型就说「我不会抽塔罗」。
+# tarot_today 同理：用户问「塔罗总结/今日塔罗」时它不能消失。
+# 2026-12-04：核心只留协议工具（发消息/沉默/问用户）。
+# web_fetch / tarot_draw / tarot_today 之前被塞进 core，6 个 core 正好吃满
+# RET_TOOLS_TOP=6，动态检索一个都挂不上 —— 检索形同虚设。
+# 它们改为“高分候选 + 主 LLM 选择”，不再硬占槽位。
+_TOOL_CORE = {"send", "stay_silent", "ask_user"}
 # 2026-11-30：动态工具集每轮都变（同会话连续两轮实测 89.5% 变），而 tools 在
 # prompt 最前面，一变就把人格/协议/历史的前缀缓存全打掉。按会话钉住一轮选择：
 # 只有这句明显在点工具（别名/触发词命中）时才重选。
@@ -526,6 +564,10 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
     n = int(RET_TOOLS_TOP or 0)
     if n <= 0 or len(out) <= n:
         _TOOL_PIN.pop(key, None)
+        try:
+            TOOL_CTX.pop("tool_candidates", None)
+        except Exception:
+            pass
         diag.emit("tools", key=key, q=_tool_query_of(query), k=kind,
                   total=len(out), n=len(out),
                   names=[(s.get("function") or {}).get("name") for s in out])
@@ -535,11 +577,60 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
         name = (s.get("function") or {}).get("name")
         (core if name in _TOOL_CORE else rest).append((i, s))
     _q = _tool_query_of(query)
-    ranked, _src = _tool_index.search(rest, _q, kind, corpus=TOOLS_SPEC)
+    try:
+        from .tooling.registry import registry as _tool_registry
+        ranked, _src = _tool_registry.rank_candidates(
+            rest, _q, kind, corpus=TOOLS_SPEC)
+    except Exception as _re:
+        # 注册表异常不许影响聊天：退回旧索引。
+        logger.debug(f"[TOOLS] registry 排序失败，退回 tool_index: "
+                     f"{type(_re).__name__}: {_re}")
+        ranked, _src = _tool_index.search_scored(
+            rest, _q, kind, corpus=TOOLS_SPEC)
     keep_n = max(0, n - len(core))
-    picked = core + [(i, spec) for i, spec, _ in ranked[:keep_n]]
+    # 只挂有正分的动态候选，不拿零分工具填满槽位；没有命中就只挂协议核心。
+    _pos = [(i, spec) for i, spec, sc, _ in ranked
+            if float(sc) > 0][:keep_n]
+    picked = core + _pos
     picked.sort(key=lambda it: it[0])
     result = [s for _, s in picked]
+
+    # 候选分只做“解释/提示”，不改变 picked 的语义选择：
+    # picked 是 function calling 的挂载预算，最终用哪个仍由主 LLM 决定。
+    try:
+        _max_sc = max((float(sc) for _, _, sc, _ in ranked), default=0.0)
+        _cands = []
+        for _i, _s, _sc, _d in ranked[:12]:
+            _nm = str((_s.get("function") or {}).get("name") or "")
+            _why = []
+            if float(_d.get("trigger") or 0) > 0:
+                _why.append("触发词")
+            if int(_d.get("desc") or 0) > 0:
+                _why.append("描述词")
+            if float(_d.get("idf") or 0) > 0:
+                _why.append("IDF")
+            if float(_d.get("kind_boost") or 0) > 0:
+                _why.append("意图")
+            _cands.append({
+                "name": _nm,
+                "prior": round(float(_sc) / _max_sc, 3) if _max_sc > 0 else 0.0,
+                "raw": round(float(_sc), 3),
+                "detail": dict(_d),
+                "why": _why,
+            })
+        for _i, _s in core:
+            _nm = str((_s.get("function") or {}).get("name") or "")
+            _cands.append({
+                "name": _nm,
+                "prior": 0.0,
+                "raw": 0.0,
+                "detail": {"core": True},
+                "why": ["常驻"],
+                "core": True,
+            })
+        TOOL_CTX["tool_candidates"] = _cands
+    except Exception:
+        pass
 
     # 前缀缓存：同一会话的 tools 列表尽量不变。只有这句**明确在点工具**
     # 只有明确点到工具（别名/触发词命中）才重选，普通闲聊和识图轮继续用上一轮那套。
@@ -547,10 +638,22 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
     _pin = _TOOL_PIN.get(key)
     _pinned = False
     if pin and _pin and _now - float(_pin[0]) < _TOOL_PIN_TTL:
-        _trigger = max((_tool_index.trigger_score(_q, s) for _, s, _ in ranked),
+        _trigger = max((_tool_index.trigger_score(_q, s) for _, s, _, _ in ranked),
                        default=0.0)
         _want = set(_pin[1])
-        if _trigger < 4.0:
+        # 2026-12-04：钉住集合只保护前缀缓存，**不能把用户点名要的工具挡在外面**。
+        # 以前只有触发分 ≥4（= 命中 2 个触发词）才重选；「给我抽个小猪」只命中
+        # 「猪」=2，于是继续用上一轮那套（send/web_fetch/pixiv_search），rollpig
+        # 根本没挂上 —— 她只能嘴上说「抽了个赛博粉猪」，用户看到的是一句话。
+        # 现在：最强触发命中的工具**不在**钉住集合里，就直接重选。
+        _best_trig, _best_nm = 0.0, ""
+        for _i, _s, _sc, _d in ranked:
+            _t = _tool_index.trigger_score(_q, _s)
+            if _t > _best_trig:
+                _best_trig = _t
+                _best_nm = str((_s.get("function") or {}).get("name") or "")
+        _miss = bool(_best_nm) and _best_nm not in _want and _best_trig >= 2.0
+        if _trigger < 4.0 and not _miss:
             _picked = [s for s in out
                        if (s.get("function") or {}).get("name") in _want]
             if _picked:
@@ -568,6 +671,13 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
             _cut = _now - _TOOL_PIN_TTL * 2
             for _k in [k for k, (t, _) in _TOOL_PIN.items() if t < _cut]:
                 _TOOL_PIN.pop(_k, None)
+    # 2026-12-04：核心工具不能被 pin 掉。tarot_draw 之前就是这样消失的：
+    # 旧 pin 里没有它，模型这轮就说「我不会抽塔罗」。
+    _core_specs = [s for s in out
+                   if (s.get("function") or {}).get("name") in _TOOL_CORE]
+    for _cs in reversed(_core_specs):
+        if _cs not in result:
+            result.insert(0, _cs)
     try:
         logger.info(f"[TOOLS] {key} 挂 {len(result)}/{len(out)} 个"
                     f"（top{RET_TOOLS_TOP}，kind={kind or '-'}，src={_src}，"
@@ -578,8 +688,30 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
               names=[(s.get("function") or {}).get("name") for s in result],
               src=_src, pin=_pinned,
               top=[((s.get("function") or {}).get("name"), round(sc, 1))
-                   for _, s, sc in ranked[:3]])
+                   for _, s, sc, _ in ranked[:3]])
     return result
+
+
+def tool_candidates_block(cands=None, limit: int = 8) -> str:
+    """把工具先验分摆给主 LLM；只解释候选，不替它选。"""
+    _all = list(cands or [])
+    _scored = [c for c in _all
+               if not c.get("core") and float(c.get("prior") or 0) > 0]
+    if not _scored:
+        return ""
+    _core = [c for c in _all if c.get("core")][:3]
+    rows = _scored[:max(1, int(limit) - len(_core))] + _core
+    lines = ["▍工具候选（只给分，不替你选）"]
+    for i, c in enumerate(rows[:max(1, int(limit))], 1):
+        _why = "、".join(str(x) for x in (c.get("why") or [])) or "弱相关"
+        _score = ("常驻" if c.get("core")
+                  else f"{float(c.get('prior') or 0):.2f}")
+        lines.append(f"{i}. {c.get('name') or '?'} {_score}｜{_why}")
+    lines.append(
+        "分数只是先验，不是命令；不要因为分高就硬用。"
+        "如果都不对，[[TOOLS|搜:关键词]] 再找。"
+    )
+    return "\n".join(lines)
 
 
 TOOL_RESULT_MAX = tuning.i("TOOL_RESULT_MAX")
@@ -607,6 +739,31 @@ def _msg_brief(message) -> str:
         segs = message if isinstance(message, Message) else Message(message)
     except Exception:
         return str(message)[:80]
+    # 2026-12-03：塔罗牌面要带上「谁 / 什么牌」。以前 @ 段直接渲染成
+    #   「@100000009」，模型很容易把这串号当成人名写进回复里。
+    _tarot = {}
+    try:
+        _tp = TOOL_CTX.get("tarot_pending") or {}
+        if isinstance(_tp, dict):
+            _tarot = _tp
+    except Exception:
+        _tarot = {}
+    _tinfo = {}
+    if _tarot:
+        for s in segs:
+            if getattr(s, "type", "") != "image":
+                continue
+            _f = str((getattr(s, "data", {}) or {}).get("file") or "")
+            _raw = _f[7:] if _f.startswith("file://") else _f
+            if not _raw:
+                continue
+            try:
+                _p = str(Path(_raw).expanduser().resolve())
+            except Exception:
+                _p = _raw
+            _tinfo = _tarot.get(_p) or _tarot.get(_raw) or {}
+            if _tinfo:
+                break
     parts = []
     for s in segs:
         t = getattr(s, "type", "")
@@ -616,13 +773,24 @@ def _msg_brief(message) -> str:
             if txt:
                 parts.append(txt)
         elif t in ("image", "mface"):
-            parts.append("[图片]")
+            if _tinfo:
+                _nm = str(_tinfo.get("name") or "")
+                _ps = str(_tinfo.get("position") or "")
+                _cd = str(_tinfo.get("card") or "")
+                parts.append((f"[图片·{_nm}{_ps}「{_cd}」]"
+                              if (_nm or _cd) else "[图片]"))
+            else:
+                parts.append("[图片]")
         elif t == "record":
             parts.append("[语音]")
         elif t == "video":
             parts.append("[视频]")
         elif t == "at":
-            parts.append("@" + str(d.get("qq") or ""))
+            _qq = str(d.get("qq") or "")
+            if _tinfo and _qq and _qq == str(_tinfo.get("qq") or ""):
+                parts.append("@" + str(_tinfo.get("name") or "本人"))
+            else:
+                parts.append("@" + _qq)
         elif t in ("json", "xml"):
             parts.append("[卡片]")
     return " ".join(p for p in parts if p).strip()[:150]
@@ -666,6 +834,154 @@ def _install_send_capture() -> None:
         logger.warning(f"[TOOL] 捕获工具发送失败（不影响聊天）: {type(e).__name__}: {e}")
 
 
+def _one_line(text, limit: int = 60) -> str:
+    """取第一段非空文本，压成一行（工具结果概要用）。"""
+    for line in str(text or "").splitlines():
+        s = " ".join(line.split()).strip()
+        if s:
+            return s[:limit]
+    return ""
+
+
+def _tool_args_brief(args) -> str:
+    """工具参数压成一行：key=value，最多 4 个。"""
+    if not isinstance(args, dict):
+        return ""
+    parts = []
+    for k, v in list(args.items())[:4]:
+        s = " ".join(str(v).replace("\n", " ").split()).strip()
+        if s:
+            parts.append(f"{k}={s[:30]}")
+    return "，".join(parts)[:90]
+
+
+def _tool_result_header(name: str, args, result) -> str:
+    """工具结果前的「这件事」锚点。
+
+    2026-12-03 用户：不管工具还是 RAG，召回内容上面都要有一份这件事的概要，
+    否则结果一长，模型只接最后一句，话题就断了。
+    """
+    trig = str(TOOL_CTX.get("text") or "").strip()
+    who = str(TOOL_CTX.get("speaker_name") or "").strip()
+    ab = _tool_args_brief(args)
+    concl = _one_line(result, 60)
+    lines = [f"【工具结果｜{name or '工具'}】"]
+    if trig:
+        lines.append(f"· 触发：{who + ' 说' if who else '这条消息'}"
+                     f"「{trig[:40]}」")
+    if ab:
+        lines.append(f"· 调用：{name or '工具'}（{ab}）")
+    if concl:
+        lines.append(f"· 结论：{concl}")
+    lines.append("· 用法：先回答触发它的那条消息；结果和当前话题无关就当背景，别硬接。")
+    return "\n".join(lines) + "\n\n"
+
+
+def _tool_exec_mode() -> str:
+    """legacy=旧 handler；registry=有 manifest 的插件走 ToolRegistry/gateway。"""
+    try:
+        return (tuning.raw("TOOL_EXEC_MODE") or "legacy").strip().lower()
+    except Exception:
+        v = os.getenv("TOOL_EXEC_MODE")
+        if v is None or not str(v).strip():
+            try:
+                import nonebot
+                v = getattr(nonebot.get_driver().config, "tool_exec_mode", None)
+            except Exception:
+                v = None
+        return (str(v) if v is not None and str(v).strip() else "legacy").strip().lower()
+
+
+async def _registry_call(name: str, args: dict):
+    """把当前 TOOL_CTX 转成新 ToolContext，交给 ToolRegistry 执行。"""
+    from .tooling.registry import registry
+    if registry.get(name) is None:
+        return None
+    from .contracts import ToolContext
+    ev = TOOL_CTX.get("event")
+    gid = str(getattr(ev, "group_id", "") or "")
+    uid = str(TOOL_CTX.get("speaker_qq") or "")
+    ctx = ToolContext(
+        session_id=(f"group_{gid}" if gid else f"private_{uid}"),
+        speaker_id=uid,
+        speaker_name=str(TOOL_CTX.get("speaker_name") or ""),
+        message_id=str(getattr(ev, "message_id", "") or ""),
+        chat_type=("group" if gid else "private"),
+        extras={
+            "bot": TOOL_CTX.get("bot"),
+            "event": ev,
+            "text": TOOL_CTX.get("text") or "",
+            "turn_id": TOOL_CTX.get("turn_id") or "",
+            "addressed": TOOL_CTX.get("addressed", True),
+        },
+    )
+    return await registry.call(name, args, ctx)
+
+
+async def _tool_permission(name: str, args: dict) -> tuple[bool, str]:
+    """ToolManifest.permission 的强制执行点。
+
+    safe    → 直接执行
+    owner   → 只有主人
+    confirm → 走 ask_user，用户同意才执行
+    未知值  → 拒绝（默认安全）
+    """
+    m = TOOL_MANIFESTS.get(name)
+    if m is None:
+        return True, ""
+    perm = str(getattr(m, "permission", "safe") or "safe").strip().lower()
+    if perm == "safe":
+        return True, ""
+    if perm == "owner":
+        try:
+            from . import access
+            if access.is_owner(str(TOOL_CTX.get("speaker_qq") or "")):
+                return True, ""
+        except Exception:
+            pass
+        return False, f"「{name}」需要主人权限"
+    if perm == "confirm":
+        try:
+            from .ask_user import manager
+            from .contracts import DecisionOption
+            bot = TOOL_CTX.get("bot")
+            ev = TOOL_CTX.get("event")
+            if bot is None or ev is None:
+                return False, f"「{name}」需要确认，但当前没有会话"
+            ans = await manager.ask(
+                question=f"允许我执行「{name}」吗？",
+                options=[DecisionOption(id="yes", label="允许"),
+                         DecisionOption(id="no", label="拒绝")],
+                timeout_sec=60.0,
+                kind="confirm",
+                target_user_id=str(TOOL_CTX.get("speaker_qq") or ""),
+                context_summary=f"工具 {name} 需要确认",
+                bot=bot,
+                event=ev,
+                session_id=str(TOOL_CTX.get("session_id") or ""),
+                reply_session_id=str(TOOL_CTX.get("turn_id") or ""),
+            )
+            if "yes" in ans or "允许" in ans or "同意" in ans:
+                return True, ""
+            return False, f"用户拒绝了「{name}」"
+        except Exception as e:
+            return False, f"「{name}」确认失败：{type(e).__name__}"
+    return False, f"「{name}」的 permission={perm} 未授权"
+
+
+def _take_tool_slot() -> bool:
+    """本轮工具调用次数上限（含 send/检索/媒体）。"""
+    try:
+        limit = max(1, tuning.i("TOOL_MAX_CALLS_PER_TURN"))
+    except Exception:
+        limit = 6
+    used = int(TOOL_CTX.get("tool_calls_this_turn") or 0)
+    if used >= limit:
+        return False
+    TOOL_CTX["tool_calls_this_turn"] = used + 1
+    return True
+
+
 async def _run_tool_calls(calls: list) -> list:
     """执行模型请求的工具，返回 [{"role":"tool", ...}] 供回填。"""
     out = []
@@ -690,6 +1006,11 @@ async def _run_tool_calls(calls: list) -> list:
             # 2026-11-20：非核心能力被 /技能 关掉 → 直接告诉模型，别让它反复重试
             outcome = "off"
             result = f"「{name}」这个能力被主人关掉了。用别的方式回答，不要重复调用。"
+        elif not _take_tool_slot():
+            outcome = "limit"
+            result = (f"【工具未执行】本轮工具调用次数已达上限"
+                      f"（{tuning.i('TOOL_MAX_CALLS_PER_TURN')} 次）。"
+                      f"不要再调工具，直接用已有信息回复。")
         else:
             _install_send_capture()
             _tok = _TOOL_SENT.set([])
@@ -699,7 +1020,27 @@ async def _run_tool_calls(calls: list) -> list:
                 _hold = {"task": asyncio.current_task(), "box": []}
                 _htok = _TOOL_HOLD.set(_hold)
             try:
-                result = await handler(args)
+                _tr = None
+                if _tool_exec_mode() == "registry" and name in TOOL_MANIFESTS:
+                    _tr = await _registry_call(name, args)
+                if _tr is None:
+                    result = await handler(args)
+                elif _tr.status in ("failed", "timeout", "rejected"):
+                    outcome = "fail"
+                    _FAILED_TURN.add(name)
+                    result = (f"【工具失败】{name} 没跑起来"
+                              f"（{_tr.error or _tr.status}）。"
+                              f"这一轮不要再调它；也不要跟对方说已经做好了 —— "
+                              f"要么换个办法，要么直说没弄成。")
+                else:
+                    result = str(_tr.summary or "（工具没有返回内容）")
+                    if getattr(_tr, "evidence", None):
+                        try:
+                            _ev = list(TOOL_CTX.get("tool_evidence") or [])
+                            _ev.extend(str(x) for x in _tr.evidence)
+                            TOOL_CTX["tool_evidence"] = _ev[-30:]
+                        except Exception:
+                            pass
             except Exception as e:
                 # 2026-11-27：失败要「说清 + 别重试 + 别把调用写法发出去」。
                 # 以前只回一句 `工具 X 执行失败：...`，模型会继续尝试，
@@ -735,10 +1076,34 @@ async def _run_tool_calls(calls: list) -> list:
                 result = (f"{result}\n"
                           f"（你刚才已经通过工具把这些内容发出去了："
                           f"{'；'.join(_uniq)[:300]}）")
+        if result is None:
+            result = "（没有返回内容）"
+        # 给工具结果加「这件事」锚点：触发原话 + 调用参数 + 一句话结论。
+        # 已经带过头的（媒体唤醒等）不重复加。
+        if not str(result).startswith("【工具结果｜"):
+            result = _tool_result_header(name, args, result) + str(result)
         logger.info(f"[TOOL] {name}({args}) → {str(result)[:80]}")
         diag.emit("tool", name=name,
                   args=list(args)[:8] if isinstance(args, dict) else [],
                   outcome=outcome, out_len=len(str(result)))
+        try:
+            _cand = next(
+                (c for c in (TOOL_CTX.get("tool_candidates") or [])
+                 if str(c.get("name") or "") == name), {})
+            _outcomes = list(TOOL_CTX.get("tool_outcomes") or [])
+            _outcomes.append({
+                "name": name,
+                "outcome": outcome,
+                "prior": _cand.get("prior"),
+                "args": list(args)[:8] if isinstance(args, dict) else [],
+                "out_len": len(str(result)),
+            })
+            TOOL_CTX["tool_outcomes"] = _outcomes[-30:]
+            _used = list(TOOL_CTX.get("tools_used") or [])
+            _used.append(name)
+            TOOL_CTX["tools_used"] = _used[-30:]
+        except Exception:
+            pass
         out.append({
             "role": "tool",
             "tool_call_id": c.get("id") or name,
@@ -788,6 +1153,8 @@ TOOL_CATALOG = {
         "  本地字典能解常见短语（如「我爱你」）和 4 位数字；查不到就直说哈希不可逆。\n"
         "· web_fetch —— 打开一个 http/https 链接并读正文；做题/填表后把答案拼进提交 URL，\n"
         "  再调它打开，返回的正文里通常有分数/提交结果。\n"
+        "  用户给做题/自测链接并说「看看多少分/提交一下」时，**必须自己构造提交 URL 并调用它**；\n"
+        "  不要回「我没有浏览器」「你自己拼链接」「你点一下」—— 它就是浏览器 GET。\n"
         "· video_understand —— 看 B 站视频：转 B 站卡片/链接时，标题简介封面看不出内容（尤其没字幕），\n"
         "  就调它下载视频抽帧看画面，再总结视频讲了什么。\n"
         "  可以直接 tool call 调；也可以写 [[video_understand|B站链接]] 文本标记，系统都会帮你排队看\n"
@@ -1943,7 +2310,7 @@ async def _fulfill_requests(reply: str, msgs: list, client, headers: dict) -> st
         src = "本地agent知识库图书馆内容"
         try:
             data = await fetch_agent_recall(q, speaker_qq="")
-            got = _recall_block(data)
+            got = _recall_block(data, query=q, trigger=q)
         except Exception as e:
             logger.warning(f"[REQ] 图书馆失败: {type(e).__name__}: {e}")
     if not str(got).strip():
@@ -1961,7 +2328,9 @@ async def _fulfill_requests(reply: str, msgs: list, client, headers: dict) -> st
     #    （2026-11-17 审计：10 条目录通常 >400 字，正好落进压缩分支）。
     #    只有搜索结果 / 图书馆这类「散文资料」才值得压。
     if raw_len > 400 and kind not in (
-        "HISTORY", "TOOLS", "MEMORY", "PROFILE", "WHO", "STICKER"
+        "HISTORY", "TOOLS", "MEMORY", "PROFILE", "WHO", "STICKER",
+        # 2026-12-03：搜索结果/图书馆带「事件时间/抓取时间」，压成摘要会丢时间
+        "SEARCH", "LIBRARY",
     ):
         try:
             compact = await summarize_by_local_qwen(got[:1500])
@@ -2110,6 +2479,8 @@ FOCUS_PROTOCOL = """
 # 群聊里她能真的 @ 人（走 NapCat 的 at 段），也能查「小强是谁」。
 GROUP_AT_PROTOCOL = """
 @ 人写 [[AT|名字]]；不确定先 [[WHO|名字]]。查不到就说找不到，别编。
+⚠️ 不要自己写「@4966」「@QQ4966」这种**尾号**当 @ —— 那不是 QQ 号，
+发出去会变成一串数字。要 @ 就写 [[AT|群名片/名字]]，或者用 send 工具的 at 参数。
 """
 
 
@@ -2184,12 +2555,29 @@ _NOT_INTERJECT = (
     "send(quote=那条消息号)，不想回就不吭声。"
 )
 
+# 2026-12-04：私聊没有「→你 / ⭐」这些群标签，套群规则会让模型误以为「默认沉默」，
+# 于是被问「在吗」也走 stay_silent，最后只能靠 AT-MISS 兜底发「我在听」。
+_PRIVATE_CHAT_RULE = (
+    "这是私聊：对方每一句都是对你说的，默认要接，不需要 ⭐/→你 才开口。\n"
+    "只有你明确不想说、或对方让你安静时才 stay_silent；被问「在吗 / 看看这个」要正常回。\n"
+    "多条用一条答完；带〔已回〕的消息不再接。"
+)
+
 # 2026-12-01 用户拍板（鱼八股 L1-3）：只禁「承诺式收尾」这一条。
 # 11-30 的 140 条长句里 15 条是「我答应你 / 我会记住 / 以后我 / 别担心」——
 # 说了也做不到（记不记得靠记忆系统），还一股客服味。
 _NO_PROMISE = (
     "说完就停，别用「我答应你 / 我会记住 / 以后我 / 别担心 / 我一直都在」收尾。\n"
     "下次做不做靠记忆和心情，不靠嘴上保证；要表态就一句「嗯，记下了」「行，等你」。"
+)
+
+# 2026-12-04 私聊定稿：把「女人，」当鱼八股探针。
+# 不是让她真加女人，而是开口前用这个读法自检：像霸总命令/恩准/施舍就改。
+_NO_BAGU = (
+    "开口前自检：把句子前面加「女人，」读一遍。\n"
+    "如果像霸总在命令、恩准、施舍、划清界限、居高临下 → 改短、改平等，别端架子。\n"
+    "短句也算：别用「行，我记下了」「出题，我答」「这锅我背」这种恩准/宣判句；"
+    "答应就「行」「好」「嗯」，不用把普通答应写成仪式。"
 )
 
 _SEARCH_PROTOCOL = (
@@ -2214,6 +2602,8 @@ def _tool_menu_head() -> str:
     return (
         "工具：[[...]] 是文本标记；function 工具直接调，别写成 [[rollpig]]。\n"
         f"先查 [[TOOLS|分类]] 或 [[TOOLS|搜:词]]；分类：{_tool_catalog_names()}。\n"
+        "工具不是只有当前挂出来的这些：[[TOOLS|搜:词]] 会从全量工具目录里检索；"
+        "找到后按说明用，别因为没挂就说不会。\n"
         "不写标记就正常说话；干不了的实事用 self_tool_write；"
         "标记建议三括号，如 [[[MEMORY|xx]]]。\n"
         f"**不用急着回**；【想久一点】写 [[[DEEP|理由]]]（默认快速档 {THINK_BUDGET_FAST:.0f} 秒）。"
@@ -2360,10 +2750,16 @@ def _post_rules(key: str, speaker_qq: str = "", gid: str = "") -> str:
     # 她回成「白饭团子在家学也挺好」——把 A 说的话安到了 B 头上。
     lines.append("· 群聊现场里没指向你的行只是背景：说「某某说…」之前先核对那行开头是谁，"
                  "别把 A 说的话安到 B 头上；拿不准就用名字问一句，别猜。")
+    lines.append("· 段里 `→ 别人` 的行只当背景；外号/引用指代先看前面是谁说的、"
+                 "引用了谁，不要默认指你或当前说话人；拿不准就问「你说的是谁」。")
     # 2026-12-02 真机：谐音梗题问了 5 次都答错，记忆里明明有正确答案。
     lines.append("· 被问「之前说过什么 / 答案是什么 / 还记得吗 / 上次那个」→ 先 "
                  "`[[MEMORY|2~4 字关键词]]` 翻记忆再答，别凭印象；"
                  "翻到互相矛盾的记录（一个说 A、一个说 B）时，以**后说的 / 被纠正的**为准。")
+    # 2026-12-03 真机：晗雨落发「㊗️」，其实是「祝=猪」拿她开玩笑，她一本正经当祝福收下。
+    lines.append("· 群友用同音字/表情暗指你（㊗️/祝=猪、鲸=惊…）时，先看语气："
+                 "互怼/起哄就是拿你开玩笑，按梗接住（可以装傻或反怼），"
+                 "别一本正经当祝福；真在祝福（生日/考试/发财）就别硬拆。")
     # 2026-12-02 真机：15 分钟前的「发烧」被当成「他刚说」，她对着戳一戳关心发烧。
     lines.append("· 「他刚说」只指最近 1~2 条；现场行首有 [几分钟前]，超过 5 分钟的别翻出来"
                  "当新话题，除非当前这条明确提到。")
@@ -2371,13 +2767,19 @@ def _post_rules(key: str, speaker_qq: str = "", gid: str = "") -> str:
     lines.append("· 对方说「静静躺着 / 安静点 / 别说话 / 歇着」= 让你**别接话**"
                  "（调 stay_silent），不是让你描述自己的姿势、也不是新话题。")
     lines.append("· 数字/单位按字面理解，别自己补成关卡/等级；拿不准就问。")
+    lines.append("· 金额按原文读：V我50 是五十块，不是五块；59.9 是五十九块九。")
     lines.append("· 有【链接内容】就直接用，别说点不开。")
+    lines.append("· 用户给做题/自测链接并要分数：自己把答案拼进提交 URL，"
+                 "调 `web_fetch` 提交后把分数告诉她；不许回「你点一下 / 你自己拼 / 我没有浏览器」。")
     if is_group:
         lines.append("· 多条 ⭐/@：**同一件事**可以一条答完；**不同人/不同事**就分气泡"
                      "（用 |||），每个气泡用 <reply:消息号> 引自己回的那条，别把两件事塞进一个引用里。")
         lines.append("· 被 @ 不许沉默；别点评对话本身。")
         if str(TOOL_CTX.get("multi_at") or "").strip():
             lines.append("· 多人同时 @：每个请求对应到人，点赞/画图别串。")
+    else:
+        lines.append("· 这是私聊：对方每句都是对你说的，默认要接；"
+                     "只有明确不想说才 stay_silent，别拿群聊的「默认沉默」套私聊。")
     if call:
         lines.append(f"· 称呼他：{call}。")
     try:
@@ -2537,7 +2939,7 @@ def _off_prompt(why: str, force: bool) -> str:
             "chat_switch(action=\"off\", target=\"这个人\") —— 他的 @ 和图片也不接。")
 
 
-def _dynamic_sections(key: str, *, is_group: bool) -> list:
+def _dynamic_sections(key: str, *, is_group: bool, include_where: bool = True) -> list:
     """
     「每轮都可能变」的规矩：当前群号/消息号、暂存表情、上次 @ 失败。
 
@@ -2546,10 +2948,10 @@ def _dynamic_sections(key: str, *, is_group: bool) -> list:
     现在统一放到最后一条 system，固定区就能稳定命中缓存。
     """
     secs = []
-    _where = _where_section(is_group)
+    _where = _where_section(is_group) if include_where else ""
     if _where:
         secs.append(("00b 你在哪（填参数用）", _where))
-    _terr = _territory_section(is_group)
+    _terr = _territory_section(is_group) if include_where else ""
     if _terr:
         secs.append(("00c 你的地盘", _terr))
     _sw = chat_switch.render()
@@ -2559,7 +2961,7 @@ def _dynamic_sections(key: str, *, is_group: bool) -> list:
     if _pend:
         secs.append(("08b 暂存表情", _pend.strip()))
     _reply = _reply_protocol(is_group)
-    if _reply:
+    if _reply and not PROMPT_V3:
         _reply = ctx_budget.observe("anchor", _reply, source=key)
         secs.append(("12 引用回复", _reply.strip()))
     _multi = str(TOOL_CTX.get("multi_at") or "").strip()
@@ -2572,8 +2974,9 @@ def _dynamic_sections(key: str, *, is_group: bool) -> list:
     return secs
 
 
-def _dynamic_protocol(key: str, *, is_group: bool = False) -> str:
-    secs = _dynamic_sections(key, is_group=is_group)
+def _dynamic_protocol(key: str, *, is_group: bool = False,
+                      include_where: bool = True) -> str:
+    secs = _dynamic_sections(key, is_group=is_group, include_where=include_where)
     if not secs:
         return ""
     return "\n\n".join(f"▍{t}\n{b}" for t, b in secs)
@@ -2581,7 +2984,7 @@ def _dynamic_protocol(key: str, *, is_group: bool = False) -> str:
 
 def _behaviour_protocol(key: str, *, is_group: bool = False,
                         has_ctx: bool = False, addressed: bool = True,
-                        dynamic: bool = True) -> str:
+                        dynamic: bool = True, include_where: bool = True) -> str:
     """
     把「菜单 / 字数 / 该不该接 / 查资料 / @人 / 称呼 / 记忆 / 关注 / 表情 / 别学坏」
     合成**一条** system 消息，按 ▍编号分节。
@@ -2602,8 +3005,9 @@ def _behaviour_protocol(key: str, *, is_group: bool = False,
     secs = [
         ("00 工具", _menu),
         ("01 长度", _length_rule(key)),
-        ("02 接话", _NOT_INTERJECT),
+        ("02 接话", _NOT_INTERJECT if is_group else _PRIVATE_CHAT_RULE),
         ("02b 不承诺", _NO_PROMISE),
+        ("02c 不八股", _NO_BAGU),
         ("03 查", _SEARCH_PROTOCOL),
     ]
     if is_group:
@@ -2630,7 +3034,8 @@ def _behaviour_protocol(key: str, *, is_group: bool = False,
     # 于是「每轮必须遵守的规矩」被静默裁掉（回归测试 `dynamic=True 仍可合并` 抓到的）。
     _dyn_body = ""
     if dynamic:
-        _dyn = [(t, b) for t, b in _dynamic_sections(key, is_group=is_group)
+        _dyn = [(t, b) for t, b in _dynamic_sections(
+            key, is_group=is_group, include_where=include_where)
                 if str(b or "").strip()]
         _dyn_body = "\n\n".join(f"▍{t}\n{b}" for t, b in _dyn)
 
@@ -2846,41 +3251,326 @@ async def fetch_agent_recall(
     return data
 
 
-def _recall_block(data: dict) -> str:
+def _recall_header(query: str = "", trigger: str = "") -> str:
+    """RAG 召回前的「这件事」锚点：这次查的是什么、因为哪句话查。"""
+    q = " ".join(str(query or "").split()).strip()[:50]
+    t = " ".join(str(trigger or "").split()).strip()[:50]
+    lines = []
+    if q:
+        lines.append(f"【这次查的是｜{q}】")
+    if t:
+        lines.append(f"· 触发：{t}")
+    lines.append("· 时间：没标事件时间的旧事/资料，不要当成现在发生；"
+                 "有事件时间以事件时间为准。")
+    lines.append("· 用法：下面是旧记忆/档案里的参考，不是现在发生的事；"
+                 "只挑和当前话题接得上的用，接不上就忽略。")
+    return "\n".join(lines)
+
+
+def _recall_block(data: dict, *, query: str = "", trigger: str = "") -> str:
     """把 recall 的结构化结果拼成给 DeepSeek 看的 system 块。"""
     if not data:
         return ""
-    parts = []
+    body = []
     if data.get("facts"):
-        parts.append("【记忆里的相关事实】\n" + "\n".join(data["facts"][:4]))
+        body.append("【记忆里的相关事实】\n" + "\n".join(data["facts"][:4]))
     if data.get("events"):
-        parts.append("【我最近亲身经历的】\n" + "\n".join(data["events"][:4]))
+        body.append("【我最近亲身经历的】\n" + "\n".join(data["events"][:4]))
     if data.get("emotions"):
-        parts.append("【这些事我当时的心情】\n" + "\n".join(data["emotions"][:4]))
+        body.append("【这些事我当时的心情】\n" + "\n".join(data["emotions"][:4]))
     if data.get("self_state"):
-        parts.append(f"【我此刻的自我状态】{data['self_state']}")
-    return "\n\n".join(parts)
+        body.append(f"【我此刻的自我状态】{data['self_state']}")
+    if not body:
+        return ""
+    return _recall_header(query=query, trigger=trigger) + "\n\n" + "\n\n".join(body)
 
 
 # ================= 2. 核心对话生成逻辑 =================
 # （原 fetch_local_knowledge / _memory_block / check_intent_by_llm 已删：
 #   接线审计确认三处都是死代码，长期记忆现在走 ▍相关记忆 和 [[MEMORY]] 工具）
-async def call_llm(
+def _fix_amount_misread(reply: str, text: str) -> str:
+    """「V我50」被读成「五块」的确定性兜底（2026-12-03 用户）。
+
+    模型偶尔把 50 读成 5；只改当前句明确带 V我50 的回复，别影响别的金额。
+    """
+    if not re.search(r"[Vv]\s*我\s*50", str(text or "")):
+        return reply
+    out = str(reply or "")
+    for a, b in (("五块钱", "五十块钱"), ("5块钱", "50块钱"),
+                 ("五块", "五十块"), ("5块", "50块"),
+                 ("五元", "五十元"), ("5元", "50元")):
+        out = out.replace(a, b)
+    if out != str(reply or ""):
+        logger.info("[AMOUNT] 修正 V我50 被读成 5 块")
+    return out
+
+
+def _strip_agent_markers(reply: str, key: str = "") -> str:
+    """剥掉 [[STYLE|S1]] / [[MEME|梗|use]]，只记日志，绝不发给用户。
+
+    这两个标记是「模型自己声明用了哪个候选」的可选协议；
+    模型不写也完全正常，写了就必须在出站前清掉。
+    """
+    if not isinstance(reply, str):
+        return reply
+    try:
+        from .context.style import parse_style_choice
+        from .context.meme import parse_meme_choice
+        out, style = parse_style_choice(reply)
+        out, meme = parse_meme_choice(out)
+        if style:
+            logger.info(f"[STYLE-CHOICE] {key} → {style}")
+        if meme:
+            logger.info(f"[MEME-CHOICE] {key} → "
+                        f"{meme.get('title') or '?'} / {meme.get('action') or '?'}")
+        return out
+    except Exception as e:
+        logger.debug(f"[STYLE-CHOICE] 解析跳过: {type(e).__name__}: {e}")
+        return reply
+
+
+async def _style_polish(reply: str, msgs: list, *, key: str, text: str,
+                        persona: str, gid: str, speaker_qq: str) -> str:
+    """草稿 → 向量检索最贴的语气 → 二次加工（2026-12-03 用户）。
+
+    只对「吐槽/接梗/心情低」的短文本回复生效；失败/不贴就保留草稿。
+    目的：不是替她写，而是让她先按自己的话说，再拿最像的那条语气改一遍。
+    """
+    if not tuning.i("STYLE_POLISH"):
+        return reply
+    try:
+        from .aura_logic import parse_think
+        from . import style_packs as _sp
+        from .prompt_builder import _scene_of
+
+        body, think = parse_think(reply)
+        body = str(body or "").strip()
+        if not body or body.startswith("("):
+            return reply
+        # 只改第一个气泡的文字；`|||` 后面的气泡和 <sticker:...> 原样保留
+        parts = body.split("|||")
+        head = str(parts[0] or "").strip()
+        if not head or head.startswith("("):
+            return reply
+        if len(head) < 4 or len(head) > tuning.i("STYLE_POLISH_MAX_CHARS"):
+            return reply
+        # 带协议/表情/引用的草稿不动，避免二次加工把 <reply:...> 弄坏
+        if any(x in head for x in ("<", ">", "[[", "]]", "▍")):
+            return reply
+        # 工具轮/媒体轮不二次加工：上下文里已经有 tool/vision 结果，改语气容易丢事实
+        if any(str(m.get("role")) == "tool" for m in msgs):
+            return reply
+        if "[图片识别结果]" in str(text) or "[视频解析结果]" in str(text):
+            return reply
+        scene = _scene_of(text)
+        try:
+            mv = float(mood.get_mood(key).get("value") or 0.0) / 100.0
+        except Exception:
+            mv = 0.0
+        if scene not in ("吐槽", "接梗") and mv >= -0.15:
+            return reply
+        picks = _sp.polish(head, scene=scene, persona=persona,
+                           gid=gid, mood=mv, limit=2)
+        logger.debug(f"[STYLE-POLISH] scene={scene} mv={mv:.2f} "
+                     f"head={head[:30]} picks={len(picks)}")
+        if not picks:
+            return reply
+        ref = "\n".join(
+            f"· [{r.get('style')}·{r.get('tone')}] {r.get('t')}"
+            for r in picks[:2])
+        block = (
+            "▍二次加工（只输出最终正文，不要解释、不要写 [[THINK]]/[[MEMO]]）\n"
+            f"你刚才的草稿：{head}\n"
+            f"语义最接近的语料：\n{ref}\n"
+            "规则：\n"
+            "- 草稿的态度/立场不能变软、不能变礼貌、不能加解释；\n"
+            f"- 只允许更直接、更冲、更阴阳、更像参考语料；\n"
+            f"- 如果参考语料比草稿更{scene}，就按参考语料的方向改；"
+            "否则保留草稿；\n"
+            "- 保留原意和事实；不要照抄。"
+        )
+        kwargs = {"timeout": max(3.0, tuning.f("STYLE_POLISH_TIMEOUT")),
+                  "trust_env": False}
+        if PROXY:
+            kwargs["proxy"] = PROXY
+        headers = {"Authorization": f"Bearer {ROLEPLAY_API_KEY}",
+                   "Content-Type": "application/json"}
+        payload = {
+            "model": ROLEPLAY_MODEL,
+            "messages": list(msgs) + [{"role": "system", "content": block}],
+            "temperature": 0.9,
+            ROLEPLAY_MAX_TOKENS_FIELD: min(400, ROLEPLAY_MAX_TOKENS),
+        }
+        payload.update(_reasoning_payload())
+        async with httpx.AsyncClient(**kwargs) as c:
+            r = await c.post(f"{ROLEPLAY_BASE_URL}/chat/completions",
+                             headers=headers, json=payload)
+            r.raise_for_status()
+            content = ((r.json().get("choices") or [{}])[0]
+                       .get("message", {}).get("content") or "")
+        new_head, _ = parse_think(content)
+        new_head = str(new_head or "").strip()
+        if not new_head:
+            return reply
+        if len(new_head) > max(40, len(head) * 2 + 30):
+            return reply
+        if any(x in new_head for x in ("[[", "]]", "<", ">", "|||")):
+            return reply
+        new_body = new_head + (("|||" + "|||".join(parts[1:]))
+                               if len(parts) > 1 else "")
+        out = new_body + (f"\n[[THINK|{think}]]" if think else "")
+        logger.info(f"[STYLE-POLISH] {scene}｜{picks[0].get('style')}｜"
+                    f"{head[:20]} → {new_head[:30]}")
+        diag.emit("style_polish", key=key, scene=scene,
+                  style=str(picks[0].get("style") or ""),
+                  before=head[:40], after=new_head[:40])
+        return out
+    except Exception as e:
+        logger.debug(f"[STYLE-POLISH] 跳过: {type(e).__name__}: {e}")
+        return reply
+
+
+_BAGU_FALLBACK = {
+    "行，我记下了": "行，听你的",
+    "行，我记下了。": "行，听你的。",
+    "行，我记下了！": "行，听你的！",
+    "行，我记下了~": "行，听你的~",
+    "这锅我背，不怪你规则": "行，怪我，规则没问题",
+    "这锅我背，不怪你规则。": "行，怪我，规则没问题。",
+    "出题？行，你出，我答。答不上来我认罚": "行，你出吧",
+    "出题？行，你出，我答": "行，你出吧",
+}
+
+
+async def _rewrite_bagu(reply: str, msgs: list, *, key: str, text: str,
+                        score: dict) -> str:
+    """Qwen 判到鱼八股后，让主 LLM 重新组织一次（只改文风，不改事实）。"""
+    try:
+        from .aura_logic import parse_think
+        body, think = parse_think(reply)
+        body = str(body or "").strip()
+        if not body or body.startswith("("):
+            return reply
+        # 表情标签先摘出来，改写完再挂回去；其他协议/多气泡不返工。
+        _stickers = re.findall(r"<sticker:[^>\n]{1,80}>", body)
+        body = re.sub(r"<sticker:[^>\n]{1,80}>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        if not body or "|||" in body or any(
+                x in body for x in ("<", ">", "[[", "]]")):
+            return reply
+        # 长回复里常带事实，返工容易丢信息；默认只返工短句，长句仍只打分。
+        if len(body) > max(20, int(
+                os.getenv("BAGU_REWRITE_MAX_CHARS", "80") or 80)):
+            return reply
+        _r = str(score.get("reason") or "")[:40]
+        block = (
+            "把下面这句鱼宝的回复重新组织一遍，只改文风，不改事实。\n"
+            f"Qwen 检测：score={score.get('score')}，boss={score.get('boss')}，"
+            f"bagu={score.get('bagu')}，原因：{_r}\n"
+            f"原回复：{body}\n\n"
+            "要求：\n"
+            "- 保留原意、事实、称呼和情绪；不要变礼貌、不要变客服、不要解释；\n"
+            "- 短、具体、平等，像群友说话；\n"
+            "- 不要命令、恩准、施舍、划清界限，不要「我记下了 / 我答应你 / 以后我」；\n"
+            "- 短句答应就「行」「好」「嗯」，不要把普通答应写成仪式；\n"
+            "- 不要照抄原句：不得保留原句连续 5 个字；"
+            "「记下了 / 我答应 / 这锅我背」必须换掉；\n"
+            "- 不要提「八股 / 检测 / 重写」。\n\n"
+            "示例（只学改写方向）：\n"
+            "原：行，我记下了\n"
+            "改：行，听你的\n"
+            "原：出题？行，你出，我答\n"
+            "改：行，你出吧\n"
+            "原：这锅我背，不怪你规则\n"
+            "改：行，怪我，规则没问题\n\n"
+            "只输出改写后的正文。"
+        )
+        kwargs = {"timeout": max(4.0, float(
+            os.getenv("BAGU_REWRITE_TIMEOUT", "10") or 10)),
+            "trust_env": False}
+        if PROXY:
+            kwargs["proxy"] = PROXY
+        headers = {"Authorization": f"Bearer {ROLEPLAY_API_KEY}",
+                   "Content-Type": "application/json"}
+
+        async def _ask(_prompt: str) -> str:
+            payload = {
+                "model": ROLEPLAY_MODEL,
+                "messages": [
+                    {"role": "system", "content":
+                     "你是鱼宝的文风返工器。只输出改写后的正文，不要解释，"
+                     "不要写 [[THINK]]/[[MEMO]]，不要用客服腔。"},
+                    {"role": "user", "content": _prompt},
+                ],
+                "temperature": 1.0,
+                "presence_penalty": 1.0,
+                "frequency_penalty": 0.5,
+                ROLEPLAY_MAX_TOKENS_FIELD: min(220, ROLEPLAY_MAX_TOKENS),
+            }
+            payload.update(_reasoning_payload())
+            async with httpx.AsyncClient(**kwargs) as c:
+                r = await c.post(f"{ROLEPLAY_BASE_URL}/chat/completions",
+                                 headers=headers, json=payload)
+                r.raise_for_status()
+                content = ((r.json().get("choices") or [{}])[0]
+                           .get("message", {}).get("content") or "")
+            _body, _ = parse_think(content)
+            return str(_body or "").strip()
+
+        new_body = await _ask(block)
+        if not new_body or new_body == body:
+            # 第一次照抄了：再明确要求换句式，只给一次重试机会。
+            new_body = await _ask(
+                "你上一次直接照抄了原句，不算改写。\n"
+                f"原回复：{body}\n"
+                "必须换一种说法，不能和原回复相同；保留意思，"
+                "短、具体、平等，只输出一句正文。"
+            )
+        if not new_body or new_body == body:
+            new_body = _BAGU_FALLBACK.get(body, "")
+        if not new_body or new_body == body:
+            return reply
+        if len(new_body) > max(40, len(body) * 2 + 30):
+            return reply
+        if any(x in new_body for x in ("[[", "]]", "<", ">", "|||")):
+            return reply
+        if _stickers:
+            new_body = (new_body + " " + " ".join(_stickers)).strip()
+        out = new_body + (f"\n[[THINK|{think}]]" if think else "")
+        logger.info(f"[BAGU] 返工 {key}｜{body[:24]} → {new_body[:24]}")
+        diag.emit("bagu_rewrite", key=str(key or ""),
+                  before=body[:40], after=new_body[:40],
+                  score=score.get("score"), boss=score.get("boss"))
+        return out
+    except Exception as e:
+        logger.debug(f"[BAGU] 返工跳过: {type(e).__name__}: {e}")
+        return reply
+
+
+async def _call_llm_legacy(
     key: str,
     text: str,
     group_context: list = None,
     speaker_qq: str = "",
     speaker_name: str = "",
+    reply_target_qq: str = "",
+    reply_target_name: str = "",
     is_vision: bool | None = None,
     media_kind: str = "",
     no_tools: bool = False,
     no_library: bool = False,
     moon_target_qq: str = "",
     staged_text: str = "",
+    pipeline_trace: dict | None = None,
 ) -> tuple:
     logger.info(f"[LLM] 开始生成回复 key={key}")
     _FAILED_TURN.clear()        # 新的一轮：失败过的工具重新允许尝试
     TOOL_CTX["wake_text"] = ""  # 清掉上一轮残留的唤醒指令
+    TOOL_CTX["tool_calls_this_turn"] = 0
+    TOOL_CTX["tools_used"] = []
+    TOOL_CTX["tool_evidence"] = []
+    TOOL_CTX["tool_candidates"] = []
+    TOOL_CTX["tool_outcomes"] = []
     # ================= 日预算刹车（2026-11-27） =================
     # 用户：「每日告警 200w token，接近超过的时候她就提前说今天休息啦，
     #        然后后续就暂时不消耗了。」
@@ -3000,8 +3690,10 @@ async def call_llm(
         addressed=True,
         # 每轮变化的部分（消息号/暂存表情/@失败）不放固定区，保护前缀缓存
         dynamic=False,
+        include_where=not PROMPT_V3,
     )
-    _dyn_proto = _dynamic_protocol(key, is_group=_is_group)
+    _dyn_proto = _dynamic_protocol(
+        key, is_group=_is_group, include_where=not PROMPT_V3)
     if _is_group and not _addressed and _play_section(True, False):
         _dyn_proto = (_dyn_proto + "\n\n" + _play_section(True, False)).strip()
 
@@ -3032,10 +3724,27 @@ async def call_llm(
     #      ② **真正的当前消息被埋在最末尾**，实测 user 块 930 字里前 900 字
     #         全是背景，「当前消息」直接被截断看不见 → 答非所问的根源之一。
     _bg_text, _cur_text = _split_prompt(text)
-    if _cur_text and _cur_text != str(text or ""):
+    _seg_system = ""
+    if PROMPT_V3 and _cur_text and _cur_text != str(text or ""):
+        # v3：背景 + 当前段整块进 system；user 只留当前这一条。
+        _seg_system = _bg_text.strip()
+        _bg_text = ""
+        text = _cur_text
+    elif _cur_text and _cur_text != str(text or ""):
         text = _cur_text
 
-    msgs = [
+    _front = []
+    if PROMPT_V3:
+        try:
+            _w = _where_section(_is_group)
+            if _w:
+                _front.append({"role": "system", "content": "▍00b 你在哪\n" + _w})
+            _t = _territory_section(_is_group)
+            if _t:
+                _front.append({"role": "system", "content": "▍00c 你的地盘\n" + _t})
+        except Exception:
+            _front = []
+    msgs = _front + [
         {"role": "system", "content": sys_prompt},
         {"role": "system", "content": _proto},
     ]
@@ -3078,7 +3787,7 @@ async def call_llm(
                     )
 
         recall_data = await fetch_agent_recall(agent_query, speaker_qq=speaker_qq, recent_ctx=group_context)
-        local_kb = _recall_block(recall_data)
+        local_kb = _recall_block(recall_data, query=agent_query, trigger=text)
 
         # 👇 把「背景」和「当前这条消息」拆开：
         #    真机踩过 —— 原来把整段 text（含背景/记忆/人称/历史对话）全塞进一个
@@ -3206,7 +3915,10 @@ async def call_llm(
             f"⚠️【背景：群友发了{_dem}】图/视频只用来理解语境，**不是必须回应的对象**。"
             "不要复述画面、不要写「【图片】…」这种格式、不要报颜色/姿势/表情/背景细节。"
             "图里是题目/截图/文字时，可以直接回答里面的问题，但别念题干。"
-            "没有文字时：能接梗就轻接一句，没什么可说就 stay_silent，别硬编。"
+            "图里没出现的游戏名/版本名/活动名/专有名词，不要猜；不确定就用通用说法。"
+            "表情包/动图只当气氛：没叫你 → 默认 stay_silent；"
+            "只有图里明显在问你/有题目，或你确实有一句具体的话要说才接，"
+            "接也只说「这反应/这表情包」，不要点出图里的角色/动物/动作。"
         )})
         msgs.append({"role": "user", "content":
                      f"【背景：群友发了{'段视频' if _is_video else '张图片'}】\n"
@@ -3234,6 +3946,9 @@ async def call_llm(
         # ⚠️ 先取 _gid：下面 recall_hits 万一抛异常，后面 expression.render(_gid)
         #    会变成 NameError 被 except 吞掉 → 表达学习静默失效（很难发现）。
         _gid = str(getattr(TOOL_CTX.get("event"), "group_id", "") or "")
+        # 2026-12-04：状态/档案/记忆都跟「准备回的那个人」走，不跟最后说话人。
+        _pkt_qq = str(reply_target_qq or speaker_qq or "")
+        _pkt_name = str(reply_target_name or speaker_name or "")
         # 先只查一次记忆，拿到「到底搜到几条」再决定要不要问图书馆。
         # ⚠️ 以前这里用 bool(packet["memory_index"]) 判断 —— 那个块里只要有一行
         #    「当前说话人」就非空，于是「本地没搜到 → 问图书馆」几乎永远走不到。
@@ -3266,8 +3981,8 @@ async def call_llm(
         packet = build_packet(
             session_key=key,
             user_text=text,
-            speaker_qq=speaker_qq,
-            speaker_name=speaker_name,
+            speaker_qq=_pkt_qq,
+            speaker_name=_pkt_name,
             max_age_days=_max_age,
             hits=_hits,
             memory_limit=(LONG_DOC_EVIDENCE if _long_doc
@@ -3297,7 +4012,8 @@ async def call_llm(
                 recall_data = await fetch_agent_recall(
                     text, speaker_qq=speaker_qq, recent_ctx=group_context
                 )
-                library_text = _recall_block(recall_data)
+                library_text = _recall_block(recall_data, query=text,
+                                             trigger=text)
             except Exception as e:
                 logger.warning(f"[LLM] 图书馆查询失败（忽略）: {type(e).__name__}: {e}")
             _last_library_at[key] = time.time()
@@ -3309,8 +4025,8 @@ async def call_llm(
                 packet = build_packet(
                     session_key=key,
                     user_text=text,
-                    speaker_qq=speaker_qq,
-                    speaker_name=speaker_name,
+                    speaker_qq=_pkt_qq,
+                    speaker_name=_pkt_name,
                     library_text=library_text,
                     max_age_days=_max_age,
                     hits=_hits,
@@ -3334,23 +4050,27 @@ async def call_llm(
         #    build_packet 产出了，但这个注入清单里漏了它。
         #    心情/好感也不再放在这个「早期背景区」：它们对语气影响最大，
         #    挪到历史之后、当前消息之前（depth 区），注意力更集中。
+        _v3_skip = {"profiles", "memory_index", "revisit", "library", "quiet"}
         for _key in ("yesterday", "lore", "profiles", "memory_index", "revisit",
                      "library", "quiet"):
+            if PROMPT_V3 and _key in _v3_skip:
+                continue
             if packet.get(_key):
                 _dyn_after.append({"role": "system", "content": packet[_key]})
 
-        if speaker_qq and not packet.get("profiles") and not TOOL_CTX.get("proactive"):
+        if _pkt_qq and not packet.get("profiles") and not TOOL_CTX.get("proactive") \
+                and not PROMPT_V3:
             # 称呼优先（用户 2026-11-18）：档案里约定过的 call_name 优先，
             # 没有才用群名片/昵称。这里以前直接写 speaker_name（群名片），
             # 于是她回复时也照着群名片叫 —— 上下文和回复的称呼就分叉了。
             # proactive（她主动开口）时跳过：target 并没说话，不该标成「当前说话人」。
             try:
-                _call = profiles.call_of(speaker_qq, speaker_name, _gid)
+                _call = profiles.call_of(_pkt_qq, _pkt_name, _gid)
             except Exception:
-                _call = speaker_name
-            _line = f"【当前说话人】{_call or '群友'}（QQ {speaker_qq}）"
-            if _call and speaker_name and _call != speaker_name:
-                _line += f"｜群名片是「{speaker_name}」，回复时用「{_call}」称呼他"
+                _call = _pkt_name
+            _line = f"【准备回复】{_call or '群友'}（QQ {_pkt_qq}）"
+            if _call and _pkt_name and _call != _pkt_name:
+                _line += f"｜群名片是「{_pkt_name}」，回复时用「{_call}」称呼他"
             _dyn_after.append({"role": "system", "content": _line})
 
         if group_context:
@@ -3361,8 +4081,10 @@ async def call_llm(
             marked = [f"{i + 1}. {ln}" for i, ln in enumerate(lines)]
             ctx_block = "\n".join(marked)
             if str(key).startswith("group"):
+                _hist_head = "▍历史群聊\n" if PROMPT_V3 else ""
                 _hist_note = (
-                    f"【历史对话】共 {len(lines)} 条（由旧到新，**全是已经发生过的**，"
+                    _hist_head
+                    + f"【历史对话】共 {len(lines)} 条（由旧到新，**全是已经发生过的**，"
                     f"只作背景，不要复述、不要顺着它们继续聊）：\n"
                     + ctx_block
                     + "\n\n注意四点：\n"
@@ -3380,6 +4102,9 @@ async def call_llm(
                     + (f"⚠️ 上面只有最近 {len(lines)} 条，更早的已被折叠："
                        "如果当前这条接不上，先 `[[[HISTORY|20]]]` 翻上文，别硬答。"
                        if len(lines) >= 8 else "")
+                    + ("\n· 这里默认只放最近 8 条；需要更多就 `[[HISTORY|20]]` 往上翻"
+                       "（最多 20 条）。先看最近 8 条，接不上再翻，不要一上来全翻。"
+                       if PROMPT_V3 else "")
                 )
             else:
                 # 私聊：历史是「和同一个人的连续对话」，当前消息常常是上一句的
@@ -3400,6 +4125,13 @@ async def call_llm(
             #    放在历史块**前面**：越靠前越像"背景"，不会抢当前消息的注意力。
             #    和原有设计不冲突：最近 N 条原文照旧、词条照旧、每日总结照旧，这只是一层补充。
             _state_block = conv_state.render(key)
+            if PROMPT_V3 and _state_block:
+                _state_block = _state_block.replace(
+                    "▍这段对话之前的状态", "▍之前大家在聊", 1)
+                _state_block += (
+                    "\n· 这里只是压缩背景；具体是谁说的、事情怎么发生的，"
+                    "看「历史群聊」和「当前段」，不够再 [[HISTORY|20]] 翻更久。"
+                    "别把话题安到错的人身上。")
             if _state_block:
                 _dyn_after.append({"role": "system", "content": _state_block})
             msgs.append({"role": "system", "content": _hist_note})
@@ -3417,7 +4149,7 @@ async def call_llm(
         # ADR-020：动态流水线已经带了「档案」块，这里再注入 brief 卡就是同一件事说两遍。
         if _staged:
             logger.info("[PROMPT] staged=1 → 跳过 focus/白月光重复注入（ADR-020）")
-        if _focus and not _staged:
+        if _focus and not _staged and not PROMPT_V3:
             # ⚠️ 不要再套一层「▍这一条在跟你说话的人」：brief 卡自己就带
             #    `▍名字（QQ…）` 标题，套两层会出现两个同级标题（用户 2026-11-22：
             #    「模板有很多重复的」）。
@@ -3425,7 +4157,7 @@ async def call_llm(
         # 👇 表达学习：这个群 / 这个人怎么说话（学语气，不是知识）。
         #    放在 depth 区（离当前消息最近），但排在人物卡之后 —— 先认人，再调语气。
         try:
-            _expr = expression.render(_gid, speaker_qq)
+            _expr = "" if PROMPT_V3 else expression.render(_gid, speaker_qq)
             if _expr:
                 msgs.append({"role": "system", "content": _expr})
         except Exception:
@@ -3434,7 +4166,7 @@ async def call_llm(
         #    排在通用表达学习之后（更具体、recency 更高）。
         try:
             from . import white_moon
-            _moon_tq = "" if _staged else str(moon_target_qq or "").strip()
+            _moon_tq = "" if (_staged or PROMPT_V3) else str(moon_target_qq or "").strip()
             _moon_tn = ""
             if _moon_tq:
                 try:
@@ -3459,18 +4191,49 @@ async def call_llm(
         if _dyn_proto:
             msgs.append({"role": "system", "content": _dyn_proto})
 
+        # 👇 2026-12-03：语气候选 + 浅思考，放在当前消息前（recency 高）。
+        #    ⚠️ 以前 `style_cand` 只由 build_packet 产出，但注入清单漏了它 ——
+        #    两池语料根本没到模型眼前，她当然只会用默认语气。
+        if packet.get("tone_think") and not PROMPT_V3:
+            msgs.append({"role": "system", "content": packet["tone_think"]})
+        if packet.get("style_cand") and not PROMPT_V3:
+            msgs.append({"role": "system", "content": packet["style_cand"]})
+
         # 👇 2026-11-24 动态流水线：它按「这句消息」取的心情/档案/好感/记忆/图书馆/
         #    已回标记/白月光，全在这一个块里，放在最靠后的位置（recency 最高）。
         #    有它就不再注入静态的 relation / mood（避免同一件事说两遍）。
+        if _seg_system:
+            msgs.append({"role": "system", "content": _seg_system})
+            _seg_system = ""
         if _staged:
             msgs.append({"role": "system", "content": _staged})
-        else:
+        elif not PROMPT_V3:
             # 👇 心情 / 好感放到 depth 区最靠后的位置（2026-11-23 用户：
             #    「心情和好感并没有关注太多」）。relation = 长期底色，mood = 此刻状态；
             #    mood 放最后，紧挨 post_rules 和当前消息，recency 最高。
             for _key in ("relation", "mood"):
                 if packet.get(_key):
                     msgs.append({"role": "system", "content": packet[_key]})
+
+        # 2026-12-03：后台媒体任务还在跑时，明确告诉模型「没完成」，
+        # 否则它看到原请求 + ack 会自己说「复读完了」。
+        try:
+            from . import media_tasks as _mt
+            _pend = (_mt.pending_lines(key)
+                     if os.getenv("MEDIA_PENDING_GUARD", "1").strip().lower()
+                     not in ("0", "false", "off", "no", "关") else [])
+            if _pend:
+                msgs.append({
+                    "role": "system",
+                    "content": (
+                        "▍还在处理（未完成，别声称完成）\n"
+                        + "\n".join(_pend)
+                        + "\n· 别说到「复读完了 / 看完了 / 弄好了」；"
+                          "最多说还在弄，等成品出来再回。"
+                    ),
+                })
+        except Exception:
+            pass
 
         # 👇 long_doc：用户明确要长答时，给一条「放开写」的硬提醒。
         #    注意：只放开**这一轮**的输出与证据；人设/协议/前缀块不变（ADR-039）。
@@ -3500,6 +4263,50 @@ async def call_llm(
             pass
 
         msgs.append({"role": "user", "content": text})
+
+    # Agent Flow v4 影子运行：只构建 ReplySession + 风格/梗候选，记日志，
+    # 不影响下面真正发给模型的 msgs。默认 AGENT_FLOW_MODE=off。
+    try:
+        from . import agent_flow_shadow as _afs
+        if _afs.enabled():
+            from .prompt_builder import _scene_of as _scene_fn
+            _shadow_gid = str(getattr(TOOL_CTX.get("event"), "group_id", "") or "")
+            try:
+                _shadow_mood = float(mood.get_mood(key).get("value") or 0.0) / 100.0
+            except Exception:
+                _shadow_mood = 0.0
+            # prompt_builder 已经查过风格候选；影子复用，别再花 1~6s 查一遍。
+            _shadow_style = str(TOOL_CTX.get("style_context_text") or "")
+            TOOL_CTX["style_context_text"] = ""
+            _afs.maybe_snapshot(
+                key=key,
+                text=text,
+                persona=sys_prompt,
+                protocol=_proto,
+                history=list(group_context or []),
+                current_text=text,
+                rules="",
+                persona_name=persona_name,
+                target_qq=str(reply_target_qq or speaker_qq or ""),
+                target_name=str(reply_target_name or speaker_name or ""),
+                gid=_shadow_gid,
+                scene=_scene_fn(text),
+                kind=str(TOOL_CTX.get("intent_kind") or ""),
+                mood_value=_shadow_mood,
+                style_text=_shadow_style,
+            )
+    except Exception as _afe:
+        logger.debug(f"[AGENT-FLOW] shadow 跳过: {type(_afe).__name__}: {_afe}")
+
+    # 2026-12-03 用户：「api 调用不像每次新开对话」——这里明确记一笔：
+    # 每次都是新建 messages，没有 conversation_id / previous_response_id；
+    # 她看起来记得前文，是因为下面这些本地状态被重新拼进来了。
+    try:
+        _pc = sum(len(str(m.get("content") or "")) for m in msgs)
+        logger.info(f"[LLM] 🧾 无状态调用：n_msgs={len(msgs)}，"
+                    f"prompt≈{_pc} 字（无 conversation_id，每次重建）")
+    except Exception:
+        pass
 
     # 风格相关合计（expression + style + rhythm + white_moon）：只统计，不裁剪
     try:
@@ -3557,6 +4364,17 @@ async def call_llm(
     _tools = [] if no_tools else tools_for(
         key, text, kind=str(TOOL_CTX.get("intent_kind") or ""), pin=True)
     allow_tools = bool(_tools)
+    # 2026-12-04：候选分只作提示，不改变挂载/选择；放在当前消息前，recency 高。
+    try:
+        _tc_block = tool_candidates_block(
+            TOOL_CTX.get("tool_candidates") or [], limit=8)
+        if _tc_block:
+            msgs.append({"role": "system", "content": _tc_block})
+        if isinstance(pipeline_trace, dict):
+            pipeline_trace["tool_candidates"] = list(
+                TOOL_CTX.get("tool_candidates") or [])
+    except Exception:
+        pass
     # 2026-11-27：本轮「用不了」的工具，明说一句 —— 比让模型自己踩空再补救便宜得多。
     # 挂在最后一个 system 块末尾（不新增块：selftest 卡 `msgs.append` 数量）。
     _uh = unavailable_hint()
@@ -3626,6 +4444,20 @@ async def call_llm(
             "drift": attention.DRIFT_LEVEL,
             # 版本号直接读 scene_auditor.VERSION（以前写死成 t，改了版本它不跟着变）
             "ver": _ver,
+            # 检索管道（记忆/图书馆/档案库/风格/词条/工具）——/测函数 检索 看
+            "trace": dict(pipeline_trace or {}),
+            "tool_query": _tool_query_of(text),
+            # 最终 packet 每块多大（含 style_cand / lore / memory_index）
+            "packet": {k: len(str(v)) for k, v in (packet or {}).items()
+                       if k != "_meta"},
+            "packet_meta": {
+                k: (v[:8] if isinstance(v, list) else v)
+                for k, v in ((packet or {}).get("_meta") or {}).items()
+            },
+            # API 实际收到的消息结构（只看角色/字数，正文用 /测函数 模板）
+            "msg_roles": [{"role": str(m.get("role") or ""),
+                           "chars": len(str(m.get("content") or ""))}
+                          for m in msgs],
         }
         # ⚠️ 按会话存：以前是「全局一份，后写的覆盖前面的」，
         #    所以刚在私聊说完话、群里又来一句，`/测函数 链路` 看到的就变成群里的了。
@@ -3864,6 +4696,52 @@ async def call_llm(
             reply = random.choice(FALLBACK_LINES[_kind])
             logger.error(f"[LLM] ❌ 云端请求失败（{_kind}）: {e} → 兜底：{reply}")
 
+    reply = _fix_amount_misread(reply, text)
+    reply = _strip_agent_markers(reply, key)
+
+    # 2026-12-03：草稿 → 向量检索 → 二次加工（只对吐槽/接梗/心情低）
+    try:
+        reply = await _style_polish(
+            reply, msgs, key=key, text=text, persona=persona_name,
+            gid=_gid, speaker_qq=speaker_qq)
+    except Exception as e:
+        logger.debug(f"[STYLE-POLISH] 外层跳过: {type(e).__name__}: {e}")
+    # 二次加工后兜底再剥一次，保证标记不漏到出站。
+    reply = _strip_agent_markers(reply, key)
+
+    # 2026-12-04：Qwen2.5-7B 最终鱼八股/霸总味打分。
+    # 默认 shadow：后台跑，不挡发送；BAGU_SCORE_MODE=block 才等结果。
+    try:
+        from . import bagu_guard as _bagu
+        if (reply and str(reply).strip() not in ("(不想回复)",)
+                and _bagu.enabled()):
+            if _bagu.mode() == "block":
+                _bs = await _bagu.score(
+                    reply, text, session=str(key or ""))
+                try:
+                    TOOL_CTX["bagu_score"] = _bs
+                except Exception:
+                    pass
+                # 工具轮/媒体轮不返工：上下文里的事实不能被文风改写带丢。
+                _can_rw = not any(
+                    str(m.get("role")) == "tool" for m in (msgs or []))
+                if ("[图片识别结果]" in str(text)
+                        or "[视频解析结果]" in str(text)):
+                    _can_rw = False
+                if _can_rw and _bagu.should_rewrite(_bs):
+                    _new = await _rewrite_bagu(
+                        reply, msgs, key=str(key or ""), text=text, score=_bs)
+                    if _new and _new != reply:
+                        reply = _new
+                        try:
+                            TOOL_CTX["bagu_rewritten"] = True
+                        except Exception:
+                            pass
+            else:
+                _bagu.submit(reply, text, session=str(key or ""))
+    except Exception as e:
+        logger.debug(f"[BAGU] 最终打分跳过: {type(e).__name__}: {e}")
+
     add_memory(key, "user", text)
     add_memory(key, "assistant", reply)
 
@@ -3874,3 +4752,100 @@ async def call_llm(
                 speaker_qq=speaker_qq, speaker_name=speaker_name)
 
     return reply, False
+
+
+# ask_user 是核心协议工具：模型需要用户确认/补信息时，停在同一轮等回复。
+# 放在模块末尾注册，避免 ask_user 反过来 import llm 时形成环。
+try:
+    from .ask_user import ASK_USER_SPEC, tool_ask_user as _tool_ask_user
+    register_tool(ASK_USER_SPEC, _tool_ask_user, scope=("private", "group"))
+except Exception as _ask_e:  # pragma: no cover
+    logger.warning(f"[ASK] ask_user 注册失败: {type(_ask_e).__name__}: {_ask_e}")
+
+
+async def _call_llm_on(*args, **kwargs):
+    """AGENT_FLOW_MODE=on 的线上 hybrid 入口。
+
+    现在还没有把旧 prompt 组装整体搬进 ReplySession，所以这一层做的是：
+      · 真正建 ReplySession（context/finalize/close）
+      · 让旧生成走新工具执行入口（TOOL_EXEC_MODE=registry）
+      · 落 outcome，供后续替换主链路时对比
+    它不会假装已经替换了生成链路；日志明确写 on-hybrid。
+    """
+    key = str(args[0] if args else kwargs.get("key") or "")
+    text = str(args[1] if len(args) > 1 else kwargs.get("text") or "")
+    session = None
+    try:
+        from .reply_session import ReplySession
+        pk = key[len("rap_"):] if key.startswith("rap_") else key
+        _pn, _sp = persona_for(pk)
+        session = ReplySession(
+            session_id=key,
+            chat_type=("group" if key.startswith("group") else "private"),
+            target_qq=str(kwargs.get("reply_target_qq")
+                          or kwargs.get("speaker_qq") or ""),
+            target_name=str(kwargs.get("reply_target_name")
+                            or kwargs.get("speaker_name") or ""),
+            persona=_sp,
+            current_text=text,
+            history=[str(x) for x in (kwargs.get("group_context") or [])][-12:],
+        )
+        session.start()
+    except Exception as e:
+        logger.debug(f"[AGENT-FLOW] on session 建不起来: "
+                     f"{type(e).__name__}: {e}")
+        session = None
+
+    _tok = _REPLY_SESSION.set(session) if session is not None else None
+    try:
+        reply, silent = await _call_llm_legacy(*args, **kwargs)
+    finally:
+        if _tok is not None:
+            try:
+                _REPLY_SESSION.reset(_tok)
+            except Exception:
+                pass
+    if session is None:
+        return reply, silent
+    try:
+        clean = session.finalize(str(reply or ""))
+        outcome = session.close(clean)
+        try:
+            # 旧生成链路不在 ReplySession 里 append tool 结果，这里补；
+            # portable 已经自己累加，不要覆盖。
+            if not outcome.tools_used:
+                outcome.tools_used = list(TOOL_CTX.get("tools_used") or [])
+            if not outcome.evidence:
+                outcome.evidence = list(TOOL_CTX.get("tool_evidence") or [])
+        except Exception:
+            pass
+        try:
+            from dataclasses import asdict
+            p = Path("data/agent_flow/outcomes.jsonl")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(asdict(outcome), ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        logger.info(
+            f"[AGENT-FLOW] {key} on-hybrid：session={session.id} "
+            f"style={session.style_used or '-'} "
+            f"meme={session.meme_used or '-'} "
+            f"chars={len(clean)}")
+        return clean, silent
+    except Exception as e:
+        logger.debug(f"[AGENT-FLOW] on finalize 跳过: "
+                     f"{type(e).__name__}: {e}")
+        return reply, silent
+
+
+async def call_llm(*args, **kwargs):
+    """对外统一入口：on 走 hybrid，其余走旧链路。"""
+    try:
+        from .agent_flow_shadow import mode as _af_mode
+        if _af_mode() == "on":
+            return await _call_llm_on(*args, **kwargs)
+    except Exception as e:
+        logger.debug(f"[AGENT-FLOW] on 入口判断失败，走 legacy: "
+                     f"{type(e).__name__}: {e}")
+    return await _call_llm_legacy(*args, **kwargs)

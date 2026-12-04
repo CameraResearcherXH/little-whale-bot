@@ -13,7 +13,8 @@
 约定：
 - 安装目录：plugins/third/<名字>
 - 元数据：可选 plugin.toml（声明 tools）+ nonebot __plugin_meta__
-- 安装前做静态风险扫描（subprocess/os.system/eval/exec/外联），只报告不阻断
+- 安装前做静态风险扫描：eval/exec/os.system/pickle.loads 默认阻断；
+  subprocess/外联只告警（确实需要时加 --force）
 """
 import argparse
 import shutil
@@ -91,10 +92,18 @@ def cmd_install(args):
     dest = THIRD / name
     print("源：%s\n目标：%s" % (src_path, dest))
     risks = reg.audit_plugin(src_path)
-    if risks:
-        print("⚠️ 静态风险（请人工确认后再用）：")
-        for why, where in risks[:15]:
+    blockers = [x for x in risks if x[0].startswith("[BLOCK]")]
+    warns = [x for x in risks if x[0].startswith("[WARN]")]
+    if warns:
+        print("⚠️ 静态风险（需要人工确认，不阻断）：")
+        for why, where in warns[:15]:
             print("    - %s（%s）" % (why, where))
+    if blockers and not getattr(args, "force", False):
+        print("❌ 静态扫描发现高危调用，已拒绝安装：")
+        for why, where in blockers[:15]:
+            print("    - %s（%s）" % (why, where))
+        print("确认来源可信后，才用 --force 跳过。")
+        return 1
     if not _copy_src(src_path, dest, args.yes):
         return 1
     print("✅ 已安装。记得补 plugins/third/%s/UPSTREAM.md" % name)
@@ -129,6 +138,8 @@ def main():
     p.add_argument("source")
     p.add_argument("--name", default="")
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="静态扫描有 BLOCK 时仍安装（仅确认来源可信时用）")
     p.set_defaults(fn=cmd_install)
     for name, fn, val in (("enable", cmd_toggle, True), ("disable", cmd_toggle, False)):
         q = sub.add_parser(name)

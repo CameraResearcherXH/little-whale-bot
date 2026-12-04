@@ -26,20 +26,40 @@ __plugin_meta__ = PluginMetadata(
 ```toml
 [plugin]
 name = "hello"
-version = "0.1.0"
+version = "0.2.0"
 description = "示例插件"
 
 [[tools]]
 name = "hello_world"
 description = "说一句 hello"
+lane = "action"                # action | knowledge | media | protocol
+kind = "python"                # python | http | mcp
 level = "safe"                 # safe | confirm | owner
 handler = "services.hello_tool:hello_world"
 scope = ["group", "private"]
 hold = true                    # true = 工具不许自己发，交给模型决定
+timeout_ms = 8000
+side_effect = false
+
+aliases = ["打招呼", "hello"]
+keywords = ["你好", "hello"]
+examples = ["跟他说句 hello", "打个招呼"]
+when_to_use = "用户明确让你打招呼时"
+when_not_to_use = "只是提到 hello 这个词时，不要调用"
+
 parameters = { type = "object", properties = {} }
 ```
 
-`handler` 指向一个 `async def fn(args: dict) -> str`。
+`handler` 指向：
+
+```python
+async def hello_world(args: dict, ctx: ToolContext) -> ToolResult:
+    ...
+```
+
+旧签名 `async def fn(args: dict) -> str` 仍然兼容，会被包装成 `ToolResult`。
+
+`plugin.toml` v2 的完整协议见 `docs/agent-flow-v4-design.md` §19。
 
 > ⚠️ **不要**把 handler 指向 `plugins.third.*`。
 > `register_all()` 在 chat 插件 import 时就会解析 handler，等于抢在 nonebot 之前

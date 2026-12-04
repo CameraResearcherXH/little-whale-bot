@@ -3,7 +3,8 @@
 
 用户 2026-11-30 定的方案：
   · 有人 @ / 引用她要她处理某条媒体（图/GIF/视频/卡片/转发/语音复读）时，
-    当场**不硬答**，先回一句 ack：「这条我正在看，看完再回你哦」（引用那条消息）；
+    当场**不硬答**；图片/动图默认静默处理，视频/卡片等长任务才回一句 ack
+    （`MEDIA_ACK_IMAGE=0`，见 `ack_enabled`）；
   · 对应 skill 在后台跑（视觉/视频抽帧/语音复读…），跑完把摘要写进账本；
   · 再「唤醒」一轮对话：带上摘要 + 原消息，让她引用那条消息正式回答；
   · 回完 → answered。失败/超时 → failed/expired，也给她一个诚实的兜底说法。
@@ -39,7 +40,7 @@ STATE_EXPIRED = "expired"
 _KIND_LABEL = {
     "image": "图片", "gif": "动图", "video": "视频",
     "card": "卡片", "forward": "转发消息", "voice": "语音",
-    "repeat": "语音复读",
+    "repeat": "语音复读", "card_audio": "卡片音频",
 }
 
 # ack 文案（用户 2026-11-30：「按照 ack 文案」）。
@@ -52,6 +53,7 @@ _ACK = {
     "forward": "这串转发我在看，看完再回你哦",
     "voice": "这条语音我在听，听完再回你哦",
     "repeat": "在复读了，弄好就发你",
+    "card_audio": "稍等哦，我听一下就复读",
 }
 _ACK_DEFAULT = "这条我正在看，看完再回你哦"
 
@@ -66,6 +68,22 @@ def defer_enabled() -> bool:
     """总开关：MEDIA_DEFER=off 时整套退回「旧流程」（识图当场入队回）。"""
     return os.getenv("MEDIA_DEFER", "on").strip().lower() not in (
         "off", "0", "false", "no", "关")
+
+
+def ack_enabled(kind: str = "") -> bool:
+    """要不要先发「我正在看」。
+
+    用户 2026-12-04：图/动图不要先打一句「这条图我正在看」，
+    等识别完直接给正式回复；视频/卡片等长任务仍保留 ack。
+    """
+    v = os.getenv("MEDIA_ACK", "").strip().lower()
+    if v in ("off", "0", "false", "no", "关"):
+        return False
+    if str(kind or "") in ("image", "gif"):
+        # 默认：图片/动图静默处理，识完直接回。
+        return os.getenv("MEDIA_ACK_IMAGE", "0").strip().lower() in (
+            "1", "true", "yes", "on")
+    return v not in ("off", "0", "false", "no", "关")
 
 
 def _cap(name: str, default: int) -> int:
@@ -161,14 +179,21 @@ def find_active(session_key: str, mid: str, kind: str = "") -> dict:
 
 def create(*, kind: str, session_key: str, mid: str, qq: str = "",
            name: str = "", gid: str = "", brief: str = "",
-           event=None, bot=None) -> dict:
-    """记一条媒体任务。重复触发返回已有任务；并发超额返回 {}（调用方走旧路）。"""
+           req_mid: str = "", event=None, bot=None) -> dict:
+    """记一条媒体任务。重复触发返回已有任务；并发超额返回 {}（调用方走旧路）。
+
+    mid     = 被处理的那条媒体消息 id；
+    req_mid = 触发处理的请求消息 id（可能同时带引用 + @）；回答时优先引用它。
+    """
     if not defer_enabled() or not session_key or not mid:
         return {}
     with _LOCK:
         _prune()
         old = find_active(session_key, mid, kind)
         if old:
+            # 同一张图被再次引用时，回答要引最新那条请求（可能带了新的 @）。
+            if req_mid:
+                old["req_mid"] = str(req_mid)
             return old
         if _active_count() >= _cap("MEDIA_TASK_GLOBAL_CONC", 4):
             return {}
@@ -177,7 +202,8 @@ def create(*, kind: str, session_key: str, mid: str, qq: str = "",
         tid = uuid.uuid4().hex[:12]
         t = {
             "id": tid, "kind": str(kind or ""), "session_key": session_key,
-            "mid": str(mid), "qq": str(qq or ""), "name": str(name or ""),
+            "mid": str(mid), "req_mid": str(req_mid or mid),
+            "qq": str(qq or ""), "name": str(name or ""),
             "gid": str(gid or ""),
             "brief": str(brief or "")[:ROW_CHARS],
             "detail": "", "state": STATE_PENDING, "why": "",
@@ -192,6 +218,34 @@ def create(*, kind: str, session_key: str, mid: str, qq: str = "",
 
 def get(tid: str) -> dict:
     return _TASKS.get(str(tid or "")) or {}
+
+
+def pending_lines(session_key: str, limit: int = 3) -> list:
+    """当前会话还在跑的后台媒体任务，给 prompt 一行「未完成」提醒。
+
+    2026-12-03 真机：卡片音频还在 6KB/s 下载，模型看到 ack 和原请求后
+    自己说「复读完了」。这里把真实状态告诉它，禁止提前宣称完成。
+    """
+    sk = str(session_key or "").strip()
+    if not sk:
+        return []
+    out = []
+    with _LOCK:
+        _prune()
+        for tid in reversed(_ORDER):
+            t = _TASKS.get(tid)
+            if not t or t.get("session_key") != sk:
+                continue
+            if t.get("state") not in (STATE_PENDING, STATE_RUNNING):
+                continue
+            age = max(0, int(time.time() - float(t.get("t0") or time.time())))
+            mid = str(t.get("mid") or "")
+            out.append(
+                f"· {kind_label(t.get('kind'))} #{mid} 还在处理（{age}s），没出成品"
+            )
+            if len(out) >= max(1, int(limit)):
+                break
+    return out
 
 
 def detail_of(session_key: str, mid: str) -> str:
@@ -281,9 +335,12 @@ def wake_text(task: dict) -> str:
     if not detail:
         detail = "（这次没处理出有用的内容）"
     mid = str(t.get("mid") or "")
+    # 请求消息可能同时带「引用 + @」；引用它才能把两条线一起回，
+    # 只引被处理的媒体会丢掉 @/请求语气。
+    reply_mid = str(t.get("req_mid") or mid)
     brief = str(t.get("brief") or "")
     _k = str(t.get("kind") or "")
-    if _k == "repeat" and t.get("sent"):
+    if _k in ("repeat", "card_audio") and t.get("sent"):
         # 音频已经引用那条消息发出去了，再引一次就是同一条语音被回两遍。
         how = ("【怎么回】复读的语音已经引用那条消息发好了；这一轮只补一句很短的口头话"
                "（得意一下 / 问还要不要再来一句都行），别再用 `<reply:…>` 引用同一条，"
@@ -293,27 +350,29 @@ def wake_text(task: dict) -> str:
         #    根因就在下面这句旧文案：「把上面的结果用你自己的话讲给对方」= 让她转述。
         #    真机样本：「猫耳朵、蝴蝶结，还眯着眼被人摸头，配字写着『摸摸笨蛋』」
         #              「双马尾含泪脸红还阿巴阿巴…白衬衫配领带还双手举胸前」
-        how = (f"【怎么回】用 `<reply:{mid}>` 引用 {name} 发的那条{kind}，"
+        how = (f"【怎么回】用 `<reply:{reply_mid}>` 引用 {name} 发的那条请求（可能同时带引用和 @），"
                f"**就图里的内容回应**：接梗、吐槽、回答它、说你的反应都行（最多 2 条气泡）。"
                f"⚠️ 不要把画面转述一遍——发色/服装/姿势/构图/谁在做什么，一律不要描述；"
                f"只有 {name} 问的就是「图里是什么」时才回答画面。"
                f"别提前面的旧话题，也别提「后台/处理/系统」这类字眼；"
                f"如果结果里没有有效内容，就直说「这个我没弄明白」。")
     elif _k == "video":
-        how = (f"【怎么回】用 `<reply:{mid}>` 引用 {name} 发的那条{kind}，"
+        how = (f"【怎么回】用 `<reply:{reply_mid}>` 引用 {name} 发的那条请求，"
                f"说结论或你的反应（最多 2 条气泡），**不要逐段复述**过程。"
                f"别提前面的旧话题，也别提「后台/处理/系统」这类字眼；"
                f"如果结果里没有有效内容，就直说「这个我没弄明白」。")
     else:
-        how = (f"【怎么回】用 `<reply:{mid}>` 引用 {name} 发的那条{kind}，"
+        how = (f"【怎么回】用 `<reply:{reply_mid}>` 引用 {name} 发的那条请求，"
                f"把上面的结果用你自己的话讲给对方（最多 2 条气泡）。"
                f"别提前面的旧话题，也别提「后台/处理/系统」这类字眼；"
                f"如果结果里没有有效内容，就直说「这个我没弄明白」。")
+    _lead = (f"你答应看完再回 {name}，现在处理完了"
+             if t.get("acked") else "现在处理完了")
     return (
-        f"【后台任务结果 · {kind}消息 #{mid}】\n"
+        f"【后台任务结果 · {kind}消息 #{mid}（请求消息 #{reply_mid}）】\n"
         f"{name} 刚才发的那条{kind}"
         + (f"（{brief}）" if brief else "")
-        + f"，你答应看完再回 {name}，现在处理完了：\n"
+        + f"，{_lead}：\n"
         f"{detail}\n\n"
         + how
     )

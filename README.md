@@ -155,6 +155,9 @@ md5sum -c --quiet deploy_manifest.txt    # 仓库文件与部署清单一致
 从 [docs/README.md](docs/README.md) 开始：
 
 - [部署指南](docs/deployment.md)：Docker + NapCat + `.env` + 验证 + 排错
+- [部署总表](docs/deployment-matrix.md)：NapCat / SnowLuma、本地 RAG / node RAG、功能矩阵、小模型脚本
+- [鱼八股打分/返工](docs/bagu-guard.md)：Qwen2.5-7B 最终语义质检
+- [2026-12-04 版本说明](docs/releases/2026-12-04.md)
 - [功能总览](docs/features.md)：每个能力是干嘛的、怎么用
 - [记忆 / 档案 / 心情 / 好感 as-built](docs/memory-profile-design.md)
 - [心情 / 好感 / 群心情设计](docs/mood-affinity-design.md)

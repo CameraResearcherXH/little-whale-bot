@@ -298,6 +298,60 @@ def bot_call_of(qq: str, gid: str = "") -> str:
         return ""
 
 
+# ================= 软表达自动学习（2026-12-03） =================
+# 真机：「叫我宝宝吧」「以后都叫宝宝就行了」——模型正文里叫了宝宝，
+# 但没写 [[CALL]]，下一轮又退回群名片「晗雨落」。
+# 这里对**明确的祈使句**做确定性兜底，不跟模型赌。
+_NAME = r"[「“\"']?([\u4e00-\u9fa5A-Za-z0-9_·]{1,12})[」”\"']?"
+_LEARN_PATTERNS = (
+    # 叫我宝宝 / 叫我宝宝吧 / 以后都叫我宝宝
+    re.compile(r"(?<![他她它别有人])叫\s*我\s*" + _NAME +
+               r"\s*(?:吧|就行|就好了|好吗|好不好|可以吗|哈|呀|啊)?"),
+    # 你可以叫我阿明 / 你叫我阿明就行
+    re.compile(r"你\s*(?:可以|就)?\s*叫我\s*" + _NAME +
+               r"\s*(?:吧|就行|就好了|好吗|好不好|可以吗)?"),
+    # 以后都叫宝宝就行了（没有「我」）
+    re.compile(r"以后\s*(?:都|就)?\s*叫\s*" + _NAME +
+               r"\s*(?:就行了|就行|就好|吧|$)"),
+    # 喊我宝宝
+    re.compile(r"喊\s*我\s*" + _NAME +
+               r"\s*(?:吧|就行|就好了|好吗|好不好|可以吗)?"),
+)
+_LEARN_STOP = {
+    "什么", "一声", "一下", "起来", "醒", "名字", "我", "你", "他", "她",
+    "大家", "所有人", "人", "这个", "那个", "一声吧",
+}
+
+
+def learn_from_text(text: str, qq: str = "", gid: str = "") -> str:
+    """从「叫我X吧」这种明确祈使句里学「她叫他什么」。
+
+    只处理 user 方向（她叫他）；第三人称「他叫我宝宝」不处理。
+    返回学到的名字；没学到返回空串。
+    """
+    qq = str(qq or "").strip()
+    t = " ".join(str(text or "").split())
+    # 引用框里的「叫我宝宝」是别人说的，别记到当前说话人头上
+    t = re.sub(r"〔引用[^〕]*〕", " ", t)
+    if not qq or not t:
+        return ""
+    for pat in _LEARN_PATTERNS:
+        m = pat.search(t)
+        if not m:
+            continue
+        name = _clean(m.group(1))
+        name = re.sub(r"(就行了|就行|就好了|吧|好吗|好不好|可以吗|哈|呀|啊)$", "", name)
+        if not name or name in _LEARN_STOP:
+            continue
+        # 太像整句/带标点的不要
+        if re.search(r"[，,。！!？?；;：:]", name):
+            continue
+        set_user_call(qq, name, gid)
+        logger.info(f"[CALLNAME] 软表达自动学习：{qq} ← 「{name}」")
+        return name
+    return ""
+
+
 def render(qq: str, gid: str = "", speaker_name: str = "") -> str:
     """给 prompt 用的一小段（固定区，省 token）。"""
     u = user_call_of(qq, gid, fallback=speaker_name or "")

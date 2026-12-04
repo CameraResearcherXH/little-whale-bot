@@ -95,6 +95,23 @@ def expand_mentions(segs: list, members: list) -> tuple:
                 continue
 
             if s[i] in ("@", "＠"):
+                # 2026-12-03：模型有时写「@4966」「@QQ4966」（群聊标签里的尾号）。
+                # 先按数字解析：完整 QQ 直接用；3~4 位尾号**唯一命中**才认，
+                # 否则继续走名字匹配（认不出就保持原文，由 missed 告诉模型）。
+                _num = re.match(r"^(?:QQ)?\s*(\d{3,12})", s[i + 1:], re.IGNORECASE)
+                if _num:
+                    _q = _num.group(1)
+                    _full = _q if _q in qqs else ""
+                    if not _full and 3 <= len(_q) <= 4:
+                        _hits = [x for x in qqs if x.endswith(_q)]
+                        if len(_hits) == 1:
+                            _full = _hits[0]
+                    if _full:
+                        push_text(buf)
+                        buf = ""
+                        out.append({"type": "at", "data": {"qq": _full}})
+                        i += 1 + len(_num.group(0))
+                        continue
                 hit = _longest_name(s[i + 1:], by_name)
                 if hit:
                     push_text(buf); buf = ""

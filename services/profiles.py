@@ -696,6 +696,49 @@ def bump_affinity(qq: str, delta: float, reason: str = "") -> float:
     return new
 
 
+def set_affinity(qq: str, value: float, reason: str = "主人写入") -> tuple:
+    """**直接覆盖**好感（主人用 `/好感写入 @某人 0.99`）。
+
+    和 bump_affinity 的分工：
+      · bump_affinity 是「在现有值上加减」，还会被日上限约束；
+      · 这个是硬写：把当前值改成 value，之后照常走 bump 累计。
+    返回 (旧值, 新值)；qq 不合法返回 (0.0, 0.0)。
+    """
+    qq = str(qq or "").strip()
+    if not qq.isdigit():
+        return 0.0, 0.0
+    try:
+        target = max(-1.0, min(1.0, float(value)))
+    except Exception:
+        return get_affinity(qq), get_affinity(qq)
+    old = float(get_affinity(qq))
+    now = time.time()
+    p = get_profile(qq)
+    p["affinity"] = round(target, 3)
+    p["affinity_at"] = now
+    # 当天的累计额度清零：主人手写的值不该再被「今天已经涨够了」卡住
+    p["affinity_day"] = time.strftime("%Y-%m-%d")
+    p["affinity_day_sum"] = 0.0
+    hist = p.get("affinity_log") or []
+    hist.append({"at": now, "delta": round(target - old, 3),
+                 "to": round(target, 3), "why": str(reason or "")[:40]})
+    p["affinity_log"] = hist[-50:]
+    if AFF_MODEL == "v2":
+        # v2 是「痕迹求和」的读时计算：把痕迹换成一条锚点，读出来就是 target。
+        p["aff_traces"] = [[now, round(target, 5)]]
+        p["aff_bond"] = 0.0
+    _save("profile", qq, p)
+    try:
+        from . import memdb
+        memdb.upsert_profile(qq=qq,
+                             name=str(p.get("name") or p.get("call_name") or ""),
+                             affinity=target)
+    except Exception:
+        pass
+    logger.info(f"[PROFILE] 主人写入好感 {qq}: {old:+.3f} → {target:+.3f}")
+    return old, target
+
+
 def decay_affinity(qq: str, tau_days: float, now: float = 0) -> float:
     """按半衰期把 affinity 往基线 0 拉（τ_eff 由 relationship 按深度系数给）。
 

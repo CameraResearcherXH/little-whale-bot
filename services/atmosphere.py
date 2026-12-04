@@ -79,6 +79,11 @@ _PROMPT_HEAD = (
     "4) need_reply 只判【要判断的这句】：它可能是一整段（多条），"
     "**只要其中任意一条**带 ⭐ / 写着「→ 你」→ yes"
     "（即使最后一条是别人发的图/表情，也要往上找 ⭐ 那条）；\n"
+    "   · asks / tip 也只写【要判断的这句】本身；**不要把窗口里其他人的请求并进来**。\n"
+    "     例：当前是「细说高端死活和带货」，别人说「帮我点原味鸡」→ asks 只写前者；\n"
+    "   · 如果当前句带〔引用〕，asks 优先写引用目标（高分候选）；"
+    "正文明显在说别的时按正文；窗口里别的线程不写；\n"
+    "   · 当前句和引用锚点有明显错字/同音字时，按引用锚点原词理解；\n"
     "   · 带 ⭐ / 「→ 你」= 在跟她说（@她 / 喊她名字 / 接她上一句 / 对她做动作），"
     "**即使不是问句也要接**（「摸摸头」「早」「快乐」都算）；\n"
     "   · **正文里的「@某人」不等于在叫她**：只认行首的 ⭐ / 「→ 你」；"
@@ -185,7 +190,15 @@ def build_prompt(lines: list, text: str = "") -> str:
     body = f"\n\n最近 {MSGS} 句（由旧到新）：\n" + "\n".join(lines[-MSGS:])
     cur = compact_segment(text)
     if cur:
+        try:
+            from .context.anchor import quote_candidate
+            _qc = quote_candidate(text)
+        except Exception:
+            _qc = {}
         body += "\n\n【要判断的这句（最新，need_reply/replied 只判它）】\n" + cur
+        if _qc.get("text"):
+            body += (f"\n【引用候选｜score={float(_qc.get('score') or 0):.2f}】\n"
+                     + _qc["text"][:140])
     return head + body
 
 
@@ -383,12 +396,13 @@ async def classify(lines: list, text: str = "", *,
     if not base or not api_key or not model:
         raise RuntimeError("audit provider 没配置（base/key/model）")
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
+    _prompt = build_prompt(lines, text)
     payload = {
         "model": model,
         "messages": [
             {"role": "system",
              "content": "你只读群聊气氛和最后一句的意图，不参与聊天，只输出 JSON。"},
-            {"role": "user", "content": build_prompt(lines, text)},
+            {"role": "user", "content": _prompt},
         ],
         "temperature": 0,
         **providers.call_tokens("audit", 320),
@@ -396,6 +410,7 @@ async def classify(lines: list, text: str = "", *,
     }
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
+    _t0 = time.monotonic()
     async with httpx.AsyncClient(timeout=float(timeout or TIMEOUT)) as client:
         try:
             r = await client.post(url, headers=headers, json=payload)
@@ -416,7 +431,14 @@ async def classify(lines: list, text: str = "", *,
             pass
     content = ((body.get("choices") or [{}])[0]
                .get("message", {}).get("content") or "")
-    return _parse(content)
+    out = _parse(content)
+    try:
+        from . import agent_trace
+        agent_trace.dump("intent", session, model, _prompt,
+                         content, ms=(time.monotonic() - _t0) * 1000)
+    except Exception:
+        pass
+    return out
 
 
 async def read(gid: str, *, exclude_mids=(), replied_mids=(),

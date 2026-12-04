@@ -1,10 +1,38 @@
 # services/sticker_sender.py
 import os
 import base64
+from pathlib import Path
+
 from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, MessageEvent, MessageSegment
 from services.sticker_library import sticker_lib
 from services.sticker_receiver import bump_sent
+
+# 2026-12-04 用户：「function 注册的发送带图片的工具可能都不太能发送」。
+# 真机日志：`ActionFailed(retcode=1200, Timeout: NTEvent ... sendMsg)`。
+# 根因有两条，都在这里治：
+#   ① base64 发图：8MB 的 GIF 会变成 11MB 的 JSON 走 WS，光序列化就要几秒；
+#   ② NapCat 的 sendMsg 超时 = baseTimeout + 体积/uploadSpeedKBps（默认 10s + 256KB/s），
+#      8MB → 42s，而 bot 侧 API_TIMEOUT 只有 30s，必超时。
+# 所以：优先 file://（两个容器共享 ./data，绝对路径一致），超过阈值先瘦身。
+# 2026-12-04 二次真机：群图上传实测只有 ~30KB/s，850KB 要 30s 才到；
+# 阈值压到 600KB（库里中位数 417KB，只有十几张大图会走瘦身）。
+MAX_SEND_BYTES = 600_000
+SHRINK_DIR = Path("data/temp/sticker_out")
+
+
+def _is_send_timeout(exc: BaseException) -> bool:
+    """是不是「NapCat 回执超时」而不是真的没发出去。
+
+    ⚠️ 2026-12-04 真机：`retcode=1200 Timeout ... sendMsg` 之后 1 秒，
+    NapCat 日志里就出现了「发送 -> 群聊 [图片]」—— 图是到了的，只是回执慢。
+    这种必须当成功，否则会退回 base64 再发一遍 → 群里两张一样的图。
+    """
+    info = getattr(exc, "info", None)
+    if isinstance(info, dict) and info.get("retcode") == 1200:
+        return True
+    msg = str(exc).lower()
+    return "timeout" in msg or "retcode=1200" in msg or "send_msg" in msg
 
 # 单图桶 → 近义大桶。
 # 2026-12-02 用户：「她最近老是发疑惑表情包，但场景并不是疑惑」。
@@ -27,15 +55,85 @@ REPLY_FALLBACK_TAG = {
 }
 
 
-def _send_image(bot: Bot, event: MessageEvent, path: str) -> tuple:
-    """读本地图片并转成 base64 URI，返回 (是否成功, uri)。"""
+def _b64_uri(path: str) -> str:
+    """兜底用：读本地图片转 base64 URI（NapCat 读不到文件时才走这条）。"""
     try:
         with open(path, "rb") as f:
-            b64 = base64.b64encode(f.read()).decode()
-        return True, f"base64://{b64}"
+            return f"base64://{base64.b64encode(f.read()).decode()}"
     except Exception as e:
         logger.warning(f"[STICKER] 读图失败 {path}: {e}")
-        return False, ""
+        return ""
+
+
+def _file_uri(path: str) -> str:
+    """本地文件 → NapCat 能直接读的 file:// 绝对路径。
+
+    bot 与 napcat 两个容器都把宿主 ./data 挂到 /app/data，绝对路径两边一致。
+    走 file:// 的好处：不用把整张图塞进 WS 的 JSON（8MB GIF → 11MB JSON）。
+    """
+    try:
+        p = Path(str(path or ""))
+        if not p.is_file():
+            return ""
+        return "file://" + str(p.resolve())
+    except Exception:
+        return ""
+
+
+def _shrink(path: str) -> str:
+    """发送前瘦身：大图/大 GIF 压一份到 data/temp/sticker_out/。
+
+    NapCat 按 256KB/s 估 sendMsg 超时，8MB 的动图 = 42s，一定超时。
+    压不动就退回原图 —— 宁可贵一点，也别因为压不了就发不出去。
+    """
+    try:
+        p = Path(str(path or ""))
+        if not p.is_file() or p.stat().st_size <= MAX_SEND_BYTES:
+            return str(path)
+    except Exception:
+        return str(path)
+    try:
+        from PIL import Image, ImageSequence
+
+        SHRINK_DIR.mkdir(parents=True, exist_ok=True)
+        out = SHRINK_DIR / f"{p.stem}_{int(p.stat().st_mtime)}"
+        im = Image.open(p)
+        n = int(getattr(im, "n_frames", 1) or 1)
+        if n <= 1:
+            im = im.convert("RGB")
+            w, h = im.size
+            scale = min(1.0, 900.0 / max(w, h))
+            if scale < 1.0:
+                im = im.resize((max(2, int(w * scale)), max(2, int(h * scale))),
+                               Image.Resampling.LANCZOS)
+            out = out.with_suffix(".jpg")
+            im.save(out, "JPEG", quality=82, optimize=True)
+        else:
+            frames, durs = [], []
+            step = max(1, n // 36)
+            for i, fr in enumerate(ImageSequence.Iterator(im)):
+                if i % step:
+                    continue
+                f = fr.convert("RGBA")
+                w, h = f.size
+                scale = min(1.0, 200.0 / max(w, h))
+                if scale < 1.0:
+                    f = f.resize((max(2, int(w * scale)), max(2, int(h * scale))),
+                                 Image.Resampling.LANCZOS)
+                frames.append(f)
+                durs.append(int(fr.info.get("duration") or 60))
+            if not frames:
+                return str(path)
+            out = out.with_suffix(".gif")
+            frames[0].save(out, "GIF", save_all=True, append_images=frames[1:],
+                           duration=durs, loop=0, optimize=True, disposal=2)
+        if out.is_file() and out.stat().st_size < p.stat().st_size:
+            logger.info(f"[STICKER] 瘦身 {p.stat().st_size // 1024}KB → "
+                        f"{out.stat().st_size // 1024}KB（{p.name}）")
+            return str(out)
+    except Exception as e:
+        logger.warning(f"[STICKER] 压缩失败（用原图）: {type(e).__name__}: {e}")
+    return str(path)
 
 
 def _pick(tag: str) -> tuple:
@@ -95,7 +193,7 @@ def _pick(tag: str) -> tuple:
 
 
 async def _deliver(bot: Bot, event: MessageEvent, pick: dict) -> bool:
-    """把挑好的那一张真正发出去。mface 优先，其次 base64 图片。"""
+    """把挑好的那一张真正发出去。mface 优先，其次 file://，最后 base64。"""
     if pick.get("mface_id"):
         try:
             await bot.send(event, MessageSegment.mface(pick["mface_id"]))
@@ -109,14 +207,36 @@ async def _deliver(bot: Bot, event: MessageEvent, pick: dict) -> bool:
         logger.warning(f"[STICKER] 挑到的表情文件不存在: {path!r}，本条跳过")
         return False
 
-    ok, uri = _send_image(bot, event, path)
-    if not ok:
+    send_path = _shrink(path)
+    uri = _file_uri(send_path)
+    if uri:
+        try:
+            await bot.send(event, MessageSegment.image(uri))
+            bump_sent()
+            return True
+        except Exception as e:
+            if _is_send_timeout(e):
+                # 图其实已经到了（真机验证），**不能**再发一遍
+                logger.info(f"[STICKER] file:// 回执超时（图稍后到），按成功处理: "
+                            f"{type(e).__name__}")
+                bump_sent()
+                return True
+            # 其他错误（NapCat 读不到文件等）→ 退回 base64 再试一次
+            logger.warning(f"[STICKER] file:// 发送失败，改 base64: {type(e).__name__}: {e}")
+
+    b64 = _b64_uri(send_path)
+    if not b64:
         return False
     try:
-        await bot.send(event, MessageSegment.image(uri))
+        await bot.send(event, MessageSegment.image(b64))
         bump_sent()
         return True
     except Exception as e:
+        if _is_send_timeout(e):
+            logger.info(f"[STICKER] base64 回执超时（图稍后到），按成功处理: "
+                        f"{type(e).__name__}")
+            bump_sent()
+            return True
         logger.warning(f"[STICKER] 发图失败: {type(e).__name__}: {e}")
         return False
 

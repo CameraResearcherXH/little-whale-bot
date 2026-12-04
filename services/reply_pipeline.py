@@ -31,7 +31,7 @@ from collections import Counter, deque
 from pathlib import Path
 
 from core import tuning
-from . import perf_stats, ctx_budget, diag
+from . import perf_stats, ctx_budget, diag, rag_query as _rq
 
 try:
     from nonebot import logger
@@ -39,6 +39,11 @@ except Exception:  # pragma: no cover
     import logging
 
     logger = logging.getLogger(__name__)
+
+# 2026-12-04 模板 v3：状态/档案/称呼/风格合成一段「准备怎么回」；
+# 记忆/档案库/图书馆不再预装，交给模型按需查。回滚：PROMPT_V3=0。
+PROMPT_V3 = os.getenv("PROMPT_V3", "1").strip().lower() not in (
+    "0", "false", "off", "no", "关")
 
 BUDGET = tuning.f("PIPELINE_BUDGET")
 STATS: dict = {"runs": 0, "stage_ms": {}, "last": {}}
@@ -101,6 +106,7 @@ SUMMARY = {
     "档案": "称呼 · 身份 · 好感 · 印象最深的事",
     "总结": "判读模型：这句在接哪句、到底在说什么",
     "这句的意思": "谐音/错别字：只给你自己看，别复述、别纠正",
+    "梗百科": "本地梗库命中：先接梗，别科普",
     "复读": "同一句被刷屏，别当成人多意见",
     "记忆": "按这句话检索到的旧事",
     "档案库": "30 天以前的旧事（只她自己能查）",
@@ -109,7 +115,7 @@ SUMMARY = {
     "白月光": "借他习惯的说话方式，不做他",
 }
 # 打印顺序（也是 /测函数 流水线 的顺序）
-STAGE_ORDER = ("气氛", "复读", "称呼", "状态", "档案", "人物", "总结", "这句的意思",
+STAGE_ORDER = ("气氛", "梗百科", "复读", "称呼", "状态", "档案", "人物", "总结", "这句的意思",
                "记忆", "档案库", "图书馆", "已回", "白月光")
 # 单独一个块标题：/看模板 里一眼能认出「这是流水线取回来的数据」，
 # 而不是混在人格/规矩/历史里找（用户 2026-11-24）。
@@ -233,6 +239,24 @@ def _rank_hits(hits: list, terms: list) -> list:
     return sorted(list(hits or []), key=_key)
 
 
+def _hit_brief(h: dict) -> dict:
+    """检索命中 → 诊断用短记录（/测函数 检索 只看关键字段）。"""
+    try:
+        score = round(float(h.get("score") or 0.0), 2)
+    except Exception:
+        score = 0.0
+    return {
+        "id": str(h.get("id") or "")[:8],
+        "s": score,
+        "who": str(h.get("about_qq") or "")[-6:],
+        "emo": str(h.get("emotion_mark") or ""),
+        "ago": str(h.get("ago") or ""),
+        "title": str(h.get("summary") or h.get("title") or "")[:40],
+        "bg": bool(h.get("bg")),
+        "fb": bool(h.get("fallback")),
+    }
+
+
 BG_TRIGGER = 2
 BG_HITS = 2
 
@@ -314,6 +338,145 @@ async def _step(name: str, coro, timeout: float, default=None):
         _mark(name, t0)
 
 
+def _v3_now_block(intent: dict, summary: str = "", addressed: bool = False,
+                  quote: str = "") -> str:
+    """v3：把气氛 + 总结压成「现在大家在聊」，只留判断，不铺长段。"""
+    d = intent or {}
+    lines = ["▍现在大家在聊"]
+    topic = str(d.get("topic") or "").strip()
+    mood = str(d.get("mood") or "").strip()
+    others = str(d.get("others") or "").strip()
+    tip = str(d.get("tip") or "").strip()
+    asks = str(d.get("asks") or "").strip()
+    kind = str(d.get("kind") or "").strip()
+    nr = str(d.get("need_reply") or "").strip().lower()
+    why = str(d.get("why") or "").strip()
+    if topic:
+        lines.append(f"· 在聊：{topic[:60]}" + (f"；整体{mood}" if mood else ""))
+    if others:
+        lines.append(f"· 其他人：{others[:60]}")
+    if asks:
+        lines.append(f"· 这句要什么：{asks[:60]}")
+    if addressed:
+        lines.append("· 接不接：该接（这段有在叫你，必须回；不许 stay_silent）")
+    elif nr:
+        _nr = {"yes": "该接", "no": "不必接", "unsure": "拿不准"}.get(nr, nr)
+        lines.append(f"· 接不接：{_nr}" + (f"（{why[:30]}）" if why else ""))
+    if kind:
+        lines.append(f"· 意图：{kind}")
+    if tip:
+        lines.append(f"· 接话注意：{tip[:50]}")
+    if quote:
+        lines.append(f"· 引用候选（硬逻辑）：{quote[:100]}")
+    if summary:
+        lines.append(f"· 这句在接：{summary[:80]}")
+    lines.append(
+        "· 想确认具体是谁说的、事情怎么发生的：看「当前段」和「历史群聊」；"
+        "不够就 [[HISTORY|20]] 翻更久。别把话题安到错的人身上。")
+    return "\n".join(lines)
+
+
+def _v3_style(intent: dict) -> str:
+    """v3：按场景只选一种回复方式，不把候选全列出来。"""
+    kind = str((intent or {}).get("kind") or "").strip().lower()
+    if kind in ("vent", "comfort"):
+        return "温柔、软一点、别讲道理"
+    if kind in ("meme", "tease"):
+        return "短一点、顺着梗接"
+    if kind == "praise":
+        return "可爱、嘴硬一点"
+    if kind == "ask":
+        return "直接答、别绕"
+    return "随口接一句"
+
+
+def _v3_target_line(text: str) -> str:
+    """抠出当前这条真正在回的那句：优先引用锚点，其次最后一行正文。"""
+    try:
+        from .context.anchor import quote_candidate
+        qc = quote_candidate(text)
+        if qc.get("text"):
+            return str(qc["text"])[:60].strip()
+    except Exception:
+        pass
+    ls = [x.strip() for x in str(text or "").splitlines() if x.strip()]
+    if not ls:
+        return ""
+    s = ls[-1]
+    s = re.sub(r"^\[[^\]]+\]\s*", "", s)
+    s = re.sub(r"^⭐?\s*#\d+\s*", "", s)
+    s = re.sub(r"^[^：:]{1,50}[：:]\s*", "", s)
+    return s[:60].strip()
+
+
+def _v3_brief(*, state: str, profile: str, call: str, intent: dict,
+               summary: str, target_name: str, text: str) -> str:
+    """v3：把状态/档案/称呼/风格写成一段「准备怎么回」。"""
+    st = str(state or "")
+    pf = str(profile or "")
+    mood = ""
+    residue = ""
+    for ln in st.splitlines():
+        s = ln.strip().lstrip("·").strip()
+        if s.startswith("心情是") and not mood:
+            mood = re.sub(r"（.*?）", "", s[len("心情是"):]).strip()
+        elif ("还没散" in s or "心里还压着" in s) and not residue:
+            residue = re.sub(r"^[^：:]*[：:]\s*", "", s).strip()
+    # 关系：优先档案里的「好感词」
+    relation = ""
+    for ln in pf.splitlines():
+        s = ln.strip().lstrip("·").strip()
+        if s.startswith("你对他的好感") or s.startswith("你对她的好感"):
+            relation = re.sub(r"^[^：:]*[：:]\s*", "", s).strip()
+            break
+    if not relation:
+        for ln in pf.splitlines():
+            s = ln.strip().lstrip("·").strip()
+            if s.startswith("你俩") or s.startswith("关系"):
+                relation = re.sub(r"^[^：:]*[：:]\s*", "", s).strip()
+                break
+    tname = str(target_name or "").strip()
+    if not tname and call:
+        m = re.search(r"你叫他[：:]\s*(\S+)", call)
+        tname = m.group(1) if m else ""
+    tname = tname or "对方"
+    tline = _v3_target_line(text)
+    try:
+        from .context.anchor import quote_candidate
+        _qc = quote_candidate(text)
+        _has_quote = bool(_qc.get("text"))
+    except Exception:
+        _has_quote = False
+    ev = str((intent or {}).get("topic") or "").strip() or str(summary or "").strip()
+
+    lines = ["▍准备怎么回"]
+    s1 = f"我现在心情{mood or '平常'}"
+    if ev:
+        s1 += f"，{ev[:50]}"
+    if residue:
+        s1 += f"，{residue[:50]}"
+    lines.append(s1 + "。")
+
+    s2 = f"这次准备回{tname}。"
+    if tline:
+        if _has_quote:
+            s2 += f"{tname}引用候选是「{tline}」；结合正文决定先回哪条；"
+        else:
+            s2 += f"{tname}刚说「{tline}」；"
+    if relation:
+        s2 += f"我和{tname}是{relation}。"
+    else:
+        s2 += f"我和{tname}还算熟。"
+    lines.append(s2)
+
+    lines.append("根据「之前大家在聊」「现在大家在聊」，以及对方刚说的话——")
+    lines.append("我要不要去找下记忆和图书馆，查下搜索引擎，要不要用工具，"
+                 "要不要翻人物关系档案？要不要翻翻历史消息（[[HISTORY|20]]）？")
+    lines.append("是查一下参考，还是直接回复呢？如果要查，就拿到结果再回；不查就直接回。")
+    lines.append(f"我想用「{_v3_style(intent)}」的方式回{tname}。")
+    return "\n".join(lines)
+
+
 async def build(
     *,
     session_key: str,
@@ -321,17 +484,55 @@ async def build(
     text: str = "",
     speaker_qq: str = "",
     speaker_name: str = "",
+    reply_target_qq: str = "",
+    reply_target_name: str = "",
+    addressed: bool = False,
     seg_mids=(),
     replied_mids=(),
     moon_target_qq: str = "",
 ) -> dict:
     """跑完整流水线，返回 {text, stages, summary, replied, cost}。"""
+    # 2026-12-03：软表达「叫我宝宝吧 / 以后都叫宝宝就行了」不靠模型自觉写
+    # [[CALL]]；这里先确定性落库，后面的 ▍称呼 块就能用上新名字。
+    try:
+        from . import callname as _cn_learn
+        _learned = _cn_learn.learn_from_text(
+            str(text or ""), str(speaker_qq or ""), str(gid or ""))
+        if _learned:
+            logger.info(f"[PIPE] 学到称呼：{speaker_qq} ← 「{_learned}」")
+    except Exception as e:
+        logger.debug(f"[PIPE] 称呼学习失败: {type(e).__name__}: {e}")
+
     t_all = time.monotonic()
     STATS["runs"] = int(STATS.get("runs") or 0) + 1
     _TURN_MS.clear()
     blocks: list = []
     stages: dict = {}
     deadline = t_all + max(1.0, BUDGET)
+    # 诊断：这一轮到底拆了什么词、各通道召回了什么。
+    # 只记元数据（关键词/ID/分数/标题），不记全文；/测函数 检索 直接看这份。
+    trace: dict = {"queries": {}, "memory": {}, "library": {}, "archive": {},
+                   "candidates": {}, "blocks": []}
+    try:
+        from .context.anchor import quote_candidate as _qc0
+        _qc_init = _qc0(text) or {}
+        if _qc_init.get("text"):
+            trace["candidates"]["anchor"] = {
+                "score": float(_qc_init.get("score") or 0.0),
+                "reason": str(_qc_init.get("reason") or ""),
+                "text": str(_qc_init.get("text") or "")[:60],
+            }
+    except Exception:
+        pass
+
+    # 2026-12-04：她准备回谁。默认退回最后说话人；聊天层会传 reply_target。
+    _target_qq = str(reply_target_qq or speaker_qq or "").strip()
+    _target_name = str(reply_target_name or speaker_name or "").strip()
+    _brief_state = ""
+    _brief_profile = ""
+    _brief_call = ""
+    _brief_atmo = {}
+    _brief_summary = ""
 
     def left() -> float:
         return max(0.2, deadline - time.monotonic())
@@ -369,13 +570,15 @@ async def build(
     # ---------- ① 称呼（固定区已经给了，这里补一句硬约定） ----------
     try:
         from . import callname
-        _c = callname.render(speaker_qq, gid, speaker_name).strip()
+        _c = callname.render(_target_qq, gid, _target_name).strip()
         # callname.render 自带「▍你俩的称呼」标题；再套一层 _hdr 就是两个标题
         # （真机 17:54 的 prompt 抓到）。去掉它那一行，保留流水线的块标题。
         if _c.startswith("▍"):
             _c = "\n".join(_c.splitlines()[1:]).strip()
         if _c:
-            blocks.append(_hdr("称呼") + "\n" + _c)
+            _brief_call = _c
+            if not PROMPT_V3:
+                blocks.append(_hdr("称呼") + "\n" + _c)
             stages["称呼"] = "✓"
         else:
             stages["称呼"] = "—"
@@ -388,7 +591,7 @@ async def build(
     # 拿不到就退到最小的一行数值 —— 保证「此刻状态」这一块永远在。
     try:
         from . import mood
-        _body = str(mood.status_block(session_key, speaker_qq=speaker_qq) or "").strip()
+        _body = str(mood.status_block(session_key, speaker_qq=_target_qq) or "").strip()
         # 去掉结尾那段 chat_switch 操作说明（固定区 ▍02b 已经有，别重复）
         _body = _body.split("\n（这些不用说出来")[0].strip()
         # 「刚刚群里在聊」prompt 末尾还会单独给一条【最近这段在聊什么】，
@@ -404,12 +607,16 @@ async def build(
             if _lb:
                 _body += f"\n· 她自己写的感觉：{_lb}"
         _body = ctx_budget.observe("state", _body, source=session_key)
-        blocks.append(_hdr("状态") + "\n" + _body[:460])
+        _brief_state = _body[:460]
+        if not PROMPT_V3:
+            blocks.append(_hdr("状态") + "\n" + _brief_state)
         stages["状态"] = "✓"
     except Exception as e:
         fail("状态", e)
         # 连 mood 模块都挂了，也给她一句中性状态，别整块消失
-        blocks.append(_hdr("状态") + "\n· 心情值 +0（暂时读不到，按平常语气说话）")
+        _brief_state = "· 心情值 +0（暂时读不到，按平常语气说话）"
+        if not PROMPT_V3:
+            blocks.append(_hdr("状态") + "\n" + _brief_state)
 
     # ---------- ③ 对方档案 + 好感词 + 印象最深的一件事 + 他的白月光 ----------
     try:
@@ -417,16 +624,16 @@ async def build(
         try:
             from . import callname
             _nm = (callname.user_call_of(
-                speaker_qq, gid, fallback=speaker_name or speaker_qq)
-                or profiles.call_of(speaker_qq, speaker_name or speaker_qq, gid)
-                or speaker_name)
+                _target_qq, gid, fallback=_target_name or _target_qq)
+                or profiles.call_of(_target_qq, _target_name or _target_qq, gid)
+                or _target_name)
         except Exception:
-            _nm = (profiles.call_of(speaker_qq, speaker_name or speaker_qq, gid)
-                   or speaker_name)
-        _p = profiles.get_profile(speaker_qq) or {}
+            _nm = (profiles.call_of(_target_qq, _target_name or _target_qq, gid)
+                   or _target_name)
+        _p = profiles.get_profile(_target_qq) or {}
         _bond = ""
         try:
-            _bond = profiles.get_bond_word(speaker_qq) or ""
+            _bond = profiles.get_bond_word(_target_qq) or ""
         except Exception:
             _bond = ""
         _lines = [f"· 你叫他：{_nm}"]
@@ -442,7 +649,7 @@ async def build(
         # 档案只放「大波动」的事，记忆块负责细节。
         _top = ""
         try:
-            _b = profiles.get_bond(speaker_qq) or {}
+            _b = profiles.get_bond(_target_qq) or {}
             _notes = [n for n in (_b.get("notes") or [])
                       if str(n.get("text") or "").strip()]
             if _notes:
@@ -462,7 +669,7 @@ async def build(
         _moon_who = ""
         try:
             from . import white_moon
-            _wn = str(white_moon.profile_note(speaker_qq, gid) or "").strip()
+            _wn = str(white_moon.profile_note(_target_qq, gid) or "").strip()
             if _wn:
                 _moon_who = _wn.replace("· 白月光：", "· 他的白月光：", 1)
                 if "还没统计出来" in _moon_who:
@@ -470,7 +677,9 @@ async def build(
                 _lines.append(_moon_who)
         except Exception:
             pass
-        blocks.append(_hdr("档案") + "\n" + "\n".join(_lines))
+        _brief_profile = "\n".join(_lines)
+        if not PROMPT_V3:
+            blocks.append(_hdr("档案") + "\n" + _brief_profile)
         stages["档案"] = "✓"
     except Exception as e:
         fail("档案", e)
@@ -494,16 +703,43 @@ async def build(
                 min(_atmo_timeout, left()), default={}) or {}
             if _at:
                 _intent = dict(_at)
+                _brief_atmo = dict(_at)
                 diag.emit("atmo", gid=gid, need=_atmo.need_reply_of(_at),
                           why=str(_at.get("why") or ""),
                           kw=list(_at.get("keywords") or [])[:8],
                           qs=_atmo.queries_of(_at))
-                blocks.insert(0, _atmo.render(_at, n=_atmo_msgs))
+                if not PROMPT_V3:
+                    blocks.insert(0, _atmo.render(_at, n=_atmo_msgs))
                 stages["气氛"] = "✓"
             else:
                 stages["气氛"] = "—"
         except Exception as e:
             fail("气氛", e)
+
+    # ---------- ③c 梗百科（本地词典，零模型） ----------
+    # 2026-12-03 用户：意图理解层每次把名词扫梗检测，避免被谐音/黑话拖错。
+    try:
+        from . import memewiki
+        _mw = memewiki.render(
+            str(text or ""), kind=str((_intent or {}).get("kind") or ""))
+        try:
+            _mh = memewiki.scan(
+                str(text or ""), kind=str((_intent or {}).get("kind") or ""))
+            trace["candidates"]["meme"] = [
+                {
+                    "title": str(h.get("title") or "")[:40],
+                    "match": str(h.get("match") or ""),
+                    "score": round(float(h.get("match_score") or 0.0), 2),
+                }
+                for h in _mh[:5]
+            ]
+        except Exception:
+            pass
+        if _mw:
+            blocks.append(_hdr("梗百科") + "\n" + _mw)
+            stages["梗百科"] = "✓"
+    except Exception as e:
+        fail("梗百科", e)
 
     # ---------- ⓪-b 复读（2026-12-02，零模型调用） ----------
     # 真机：同一句被 4 个人刷屏。她若接话，会把 4 条当成 4 个人的共同意见；
@@ -542,6 +778,7 @@ async def build(
     # 图书馆（RAG v3）实测 5~14s：串在总结后面就必然超时（以前写死 2.5s，
     # 结果「图书馆=0」10/10）。这里先发出去，跟总结/记忆并行，最后再收。
     _lib_task = None
+    _lib_seed = ""
     # 意图层给的检索词（2026-11-27）：它比「总结」更贴最后一句要问的东西。
     _qs: dict = {}
     try:
@@ -549,14 +786,19 @@ async def build(
             _qs = _atmo.queries_of(_intent)
     except Exception:
         _qs = {}
+    trace["queries"] = {str(k): str(v)[:120] for k, v in (_qs or {}).items()}
     try:
         from . import agent_client as _ac0
-        _lib_seed = (_qs.get("library")
-                     or (f"{speaker_name or '对方'} 图片" if _is_media
-                         else _txt_s.strip()[:120]))
+        _lib_seed = _qs.get("library") or _rq.compact(
+            (f"{speaker_name or '对方'} 图片" if _is_media else _txt_s),
+            summary)
         # 只对「像在问事/提旧事」的消息查图书馆；纯插科打诨不花这 5~14s。
         # 意图层明确给了 library 检索词 → 也算「在问事」。
-        if _want_library(_lib_seed) or _qs.get("library"):
+        # 门控看原文/总结，不看 compact 后的 seed：seed 会去掉「上次/之前」，
+        # 拿它判「是不是问旧事」会把图书馆整条路关掉（2026-12-04 实测）。
+        if (not PROMPT_V3) and (
+                _want_library(_txt_s or text) or _want_library(summary)
+                or _qs.get("library")):
             from . import config as _cfg
             if _cfg.power_on("library"):
                 _lib_task = asyncio.create_task(
@@ -606,7 +848,9 @@ async def build(
                 min(6.0, left())) or ""
             summary, _sum_hint = split_summary(_sum_raw)
             if summary:
-                blocks.append(_hdr("总结") + "\n· " + summary)
+                _brief_summary = summary
+                if not PROMPT_V3:
+                    blocks.append(_hdr("总结") + "\n· " + summary)
                 stages["总结"] = "✓"
             else:
                 stages["总结"] = "—"
@@ -643,10 +887,11 @@ async def build(
     # 否则记忆/图书馆块里又会出现画面细节。
     # 2026-11-27：意图层给了 memory 检索词就优先用它（它只留关键词，
     # 不会被「这句在接哪句」的整句总结稀释）。
+    # 2026-12-03：给 RAG 的检索词只留短关键词，绝不把整份 prompt 塞过去。
     if _is_media:
-        query = f"{speaker_name or '对方'} 图片"
+        query = _rq.compact(f"{speaker_name or '对方'} 图片", summary)
     else:
-        query = _qs.get("memory") or summary or str(text or "")[:120]
+        query = _qs.get("memory") or _rq.compact(text, summary)
     # 谐音/错字：把规范写法追加到检索词后面（原词不动）
     if _gloss.get("terms"):
         query = f"{query} {' '.join(_gloss['terms'])}"
@@ -659,7 +904,11 @@ async def build(
     # ---------- ⑤⑥ 记忆 + 图书馆（并行，互不等待） ----------
     async def _mem_stage():
         try:
+            if PROMPT_V3:
+                stages["记忆"] = "—(v3：按需查)"
+                return ""
             from . import memory_v2, long_doc as _ld
+            _terms, _briefs = [], ""
             # 2026-11-27（外部审计）：流水线是线上真正的取数入口，以前它不知道
             # long_doc → staged 路径上「证据 6000 / 3 篇 × 1900」永远不生效。
             _long = bool(_ld.is_long_doc(text))
@@ -721,6 +970,23 @@ async def build(
                         _hits = merge_background(_hits, _bg, trigger=0)
                 except Exception as e:
                     logger.debug(f"[PIPE] 背景召回跳过: {type(e).__name__}: {e}")
+            trace["memory"] = {
+                "q": str(query)[:120],
+                "terms": list(_terms or []),
+                "briefs": str(_briefs or "")[:80],
+                "n": len(_hits or []),
+                "hits": [_hit_brief(h) for h in (_hits or [])[:6]],
+            }
+            trace["candidates"]["memory"] = [
+                {
+                    "id": str(h.get("id") or "")[:8],
+                    "score": round(float(h.get("score") or 0.0), 3),
+                    "summary": str(h.get("summary") or "")[:40],
+                    "bg": bool(h.get("bg")),
+                    "fallback": bool(h.get("fallback")),
+                }
+                for h in (_hits or [])[:6]
+            ]
             if not _hits:
                 stages["记忆"] = "0"
                 return ""
@@ -739,7 +1005,8 @@ async def build(
                 return _blob
             _lines = []
             for i, h in enumerate(_hits, 1):
-                _s = (f"{i}. {str(h.get('ago') or '')}"
+                # [记忆] 标签：让模型一眼分清「这是检索到的旧事」不是当前现场
+                _s = (f"{i}. [记忆] {str(h.get('ago') or '')}"
                       f"｜{str(h.get('summary') or '')[:40]}")
                 if h.get("bg"):
                     _s += "（旧背景：对方没提就别主动说）"
@@ -754,13 +1021,37 @@ async def build(
 
     async def _lib_stage():
         try:
+            _gate = ("intent" if _qs.get("library") else
+                     "question" if (_want_library(_txt_s or text)
+                                    or _want_library(summary)) else "skip")
+            trace["candidates"]["library"] = {
+                "gate": _gate,
+                "gate_score": 1.0 if _gate == "intent" else
+                              0.5 if _gate == "question" else 0.0,
+                "n": 0,
+            }
+            if PROMPT_V3:
+                stages["图书馆"] = "—(v3：按需查)"
+                return ""
             if _lib_task is None:
-                stages["图书馆"] = "—(不是问事，不查)"
+                _why = ("不是问事" if _gate == "skip"
+                        else "图书馆开关关闭")
+                stages["图书馆"] = f"—({_why}，不查)"
+                trace["library"] = {
+                    "seed": str(_lib_seed)[:120], "n": 0, "skip": _why}
                 return ""
             # 任务已经在 ④ 之前发出去了，这里只等结果：最多 14s（RAG 实测 5~14s）。
             # 不跟 left() 抢预算：它和总结/记忆是并行的，不是串行叠加。
             _lib = await _step("图书馆", _lib_task, 15.0, default=None)
             _facts = (_lib or {}).get("facts") or []
+            trace["library"] = {
+                "seed": str(_lib_seed)[:120],
+                "n": len(_facts),
+                "top": [str(x)[:90] for x in _facts[:4]],
+            }
+            trace["candidates"]["library"]["n"] = len(_facts)
+            diag.emit("library", q=str(_lib_seed)[:80], n=len(_facts),
+                      top=[str(x)[:60] for x in _facts[:3]])
             if not _facts:
                 stages["图书馆"] = "0"
                 return ""
@@ -785,6 +1076,9 @@ async def build(
         # 个人档案库：本地 sqlite，只存 30 天以前（不依赖 RAG、不和图书馆共用）。
         # 查询是毫秒级，所以不像图书馆那样做门控；近 30 天的重复由 archive 的时间窗挡掉。
         try:
+            if PROMPT_V3:
+                stages["档案库"] = "—(v3：按需查)"
+                return ""
             from . import archive
             if not archive.enabled():
                 stages["档案库"] = "关"
@@ -794,6 +1088,18 @@ async def build(
                 asyncio.to_thread(archive.recall, query,
                                   limit=archive.TOP, gid=gid),
                 min(1.5, left()), default=[]) or []
+            trace["archive"] = {
+                "q": str(query)[:120],
+                "n": len(_hits),
+                "top": [{"who": str(h.get("who") or "")[:12],
+                         "ago": str(h.get("ago") or ""),
+                         "cover": h.get("cover"),
+                         "title": str(h.get("summary") or "")[:40]}
+                        for h in _hits[:4]],
+            }
+            diag.emit("archive", q=str(query)[:80], n=len(_hits),
+                      top=[str(h.get("summary") or "")[:40]
+                           for h in _hits[:3]])
             if not _hits:
                 stages["档案库"] = "0"
                 return ""
@@ -803,10 +1109,8 @@ async def build(
             fail("档案库", e)
             return ""
 
-    _got = await asyncio.gather(_mem_stage(), _lib_stage(), _arc_stage())
-    blocks.extend([b for b in _got if b])
-
     # ---------- ⑦ 这条消息回过没有 ----------
+    # 先判已回：真回过就不要再跑三路检索（群刷屏时这是纯浪费）。
     replied = False
     try:
         _mid = str(seg_mids[0] if seg_mids else "")
@@ -825,14 +1129,20 @@ async def build(
     except Exception as e:
         fail("已回", e)
 
+    if not replied:
+        _got = await asyncio.gather(_mem_stage(), _lib_stage(), _arc_stage())
+        blocks.extend([b for b in _got if b])
+
     # ---------- ⑧ 白月光说话风格 ----------
     # 「是谁」已经在 ③ 档案块里；这里只给「怎么借他的说话方式」，避免同一件事说两遍。
     try:
         from . import white_moon
-        if not getattr(white_moon, "ENABLED", True):
+        if PROMPT_V3:
+            stages["白月光"] = "—(v3：并进风格)"
+        elif not getattr(white_moon, "ENABLED", True):
             stages["白月光"] = "关"
         else:
-            _tq = str(moon_target_qq or speaker_qq or "").strip()
+            _tq = str(moon_target_qq or _target_qq or speaker_qq or "").strip()
             _m = white_moon.person_moon(gid, _tq) if (_tq and gid) else {}
             if not _m:
                 stages["白月光"] = "—(分不够)"
@@ -849,9 +1159,62 @@ async def build(
     except Exception as e:
         fail("白月光", e)
 
+    if PROMPT_V3:
+        try:
+            try:
+                trace["candidates"]["intent"] = {
+                    "kind": str((_brief_atmo or {}).get("kind") or ""),
+                    "need_reply": str((_brief_atmo or {}).get("need_reply") or ""),
+                    "asks": str((_brief_atmo or {}).get("asks") or "")[:80],
+                }
+            except Exception:
+                pass
+            try:
+                from .context.anchor import quote_candidate
+                _qc = quote_candidate(text) or {}
+                _quote = str(_qc.get("text") or "")
+                trace["candidates"]["anchor"] = {
+                    "score": float(_qc.get("score") or 0.0),
+                    "reason": str(_qc.get("reason") or ""),
+                    "text": _quote[:60],
+                }
+            except Exception:
+                _quote = ""
+            _now = _v3_now_block(_brief_atmo, _brief_summary,
+                                 addressed=bool(addressed), quote=_quote)
+            if _now:
+                blocks.append(_now)
+            _brief = _v3_brief(
+                state=_brief_state,
+                profile=_brief_profile,
+                call=_brief_call,
+                intent=_brief_atmo,
+                summary=_brief_summary,
+                target_name=_target_name,
+                text=text,
+            )
+            if _brief:
+                blocks.append(_brief)
+                stages["准备怎么回"] = "✓"
+            trace["brief_inputs"] = {
+                "state": _brief_state[:300],
+                "profile": _brief_profile[:300],
+                "call": _brief_call[:120],
+                "intent": dict(_brief_atmo or {}),
+                "summary": _brief_summary[:160],
+                "target_qq": _target_qq,
+                "target_name": _target_name,
+            }
+            trace["brief_text"] = _brief
+        except Exception as e:
+            fail("准备怎么回", e)
+
     _body = "\n\n".join(b for b in blocks if b).strip()
     text_out = (PIPE_HEADER + ("\n\n" + _body if _body else "")).strip()
     cost = time.monotonic() - t_all
+    trace["blocks"] = [{"name": str(b).splitlines()[0][:40],
+                        "chars": len(str(b))}
+                       for b in blocks if b]
     STATS["last"] = {"stages": dict(stages), "cost": round(cost, 2),
                      "chars": len(text_out), "text": text_out,
                      "session": str(session_key or ""),
@@ -859,6 +1222,7 @@ async def build(
                      "speaker_name": str(speaker_name or ""),
                      "src_text": str(text or "")[:120],
                      "intent": dict(_intent or {}),
+                     "trace": trace,
                      "stage_ms": dict(_TURN_MS)}
     _write_turn_metrics(session_key, stages, cost)
     logger.info(
@@ -867,7 +1231,8 @@ async def build(
     # intent：L0 自检要用 kind（vent 禁方案词）——2026-11-27 从「只渲染进 prompt」
     # 改成也返回结构化结果，chat 就不用再调一次 atmosphere。
     return {"text": text_out, "stages": stages, "summary": summary,
-            "replied": replied, "cost": cost, "intent": dict(_intent or {})}
+            "replied": replied, "cost": cost, "intent": dict(_intent or {}),
+            "trace": trace}
 
 
 def dump_text() -> str:

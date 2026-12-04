@@ -34,7 +34,8 @@ def _text_summary(data: dict) -> str:
 async def _(event: MessageEvent):
     from services import tarot_card, tarot_tool
 
-    data = tarot_tool.today_summary(limit=20)
+    gid = str(getattr(event, "group_id", "") or "")
+    data = tarot_tool.today_summary(limit=20, gid=gid)
     rows = data.get("rows") or []
     if not rows:
         await tarot_today.finish("今天还没人抽塔罗牌。")

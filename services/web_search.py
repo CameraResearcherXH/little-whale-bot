@@ -1,9 +1,78 @@
 # services/web_search.py
 import os
 import asyncio
+import time
 from nonebot import get_driver, logger, require
 
 from .text import strip_html
+
+
+def _published_map(response) -> dict:
+    """从原始响应里取「URL → 来源给的发布时间」。
+
+    Tavily 字段：published_date（部分结果有）；Serper：date。
+    取不到就空，绝不拿抓取时间冒充事件时间。
+    """
+    out = {}
+    try:
+        raw = getattr(response, "raw", None) or {}
+        if getattr(response, "source", "") == "tavily":
+            for r in raw.get("results", []) or []:
+                u = str(r.get("url") or "")
+                d = (r.get("published_date") or r.get("publishedDate")
+                     or r.get("date") or "")
+                if u:
+                    out[u] = str(d)[:40]
+        elif getattr(response, "source", "") == "serper":
+            for r in raw.get("organic", []) or []:
+                u = str(r.get("link") or "")
+                d = r.get("date") or ""
+                if u:
+                    out[u] = str(d)[:40]
+    except Exception:
+        pass
+    return out
+
+
+def render_response(response) -> str:
+    """把搜索结果渲染成带时间的文本（事件时间 / 抓取时间分开）。"""
+    fetched = time.strftime("%Y-%m-%d %H:%M")
+    dates = _published_map(response)
+    snippets = [
+        f"【搜索时间】抓取：{fetched}；事件时间以每条来源为准；"
+        "来源没写事件时间的，不要当成「今天/最近发生」。"
+    ]
+
+    # ⚠️ 所有字段都要过 strip_html：
+    #    Tavily 的 answer / content 常带 <br>、<b>，直接进 prompt 会被模型抄进回复
+    answer = strip_html(response.answer or "")
+    if answer:
+        snippets.append(f"综合摘要（时间以来源为准）：{answer}")
+
+    for i, r in enumerate(response.results, 1):
+        title = strip_html(r.title or "")
+        body = strip_html(r.content or "")
+        content = body if len(body) <= 200 else body[:200] + "..."
+        _d = str(dates.get(str(r.url or ""), "") or "").strip()
+        _when = (f"事件时间：{_d}" if _d else
+                 "事件时间：来源未给（只知道抓取时间，别当成现在发生）")
+        snippets.append(
+            f"{i}. {title}\n   {_when}｜抓取：{fetched}\n   摘要：{content}")
+
+    result_text = "\n".join(snippets)
+
+    image_urls = []
+    if hasattr(response, "raw") and response.raw:
+        for img_url in response.raw.get("images", []):
+            if isinstance(img_url, str):
+                image_urls.append(img_url)
+            elif isinstance(img_url, dict) and "url" in img_url:
+                image_urls.append(img_url["url"])
+
+    if image_urls:
+        result_text += "\n\n【相关图片链接】\n" + "\n".join(image_urls[:2])
+
+    return result_text
 
 
 async def fetch_web_search(query: str) -> str:
@@ -38,38 +107,7 @@ async def fetch_web_search(query: str) -> str:
         response = await asyncio.wait_for(_do_search(), timeout=10.0)
         logger.info(f"[WebSearch] ✅ Tavily 返回成功，数据来源: {response.source}")
 
-        snippets = []
-
-        # ⚠️ 所有字段都要过 strip_html：
-        #    Tavily 的 answer / content 常带 <br>、<b>，直接进 prompt 会被模型抄进回复
-        # 1. 先放综合摘要
-        answer = strip_html(response.answer or "")
-        if answer:
-            snippets.append(f"综合摘要：{answer}")
-
-        # 2. 再放详细的搜索结果文本（标题 + 内容）
-        for i, r in enumerate(response.results, 1):
-            title = strip_html(r.title or "")
-            body = strip_html(r.content or "")
-            content = body if len(body) <= 200 else body[:200] + "..."
-            snippets.append(f"{i}. {title}\n   摘要：{content}")
-
-        # 3. 把文本拼接起来
-        result_text = "\n".join(snippets)
-
-        # 4. 提取图片（如果有的话）
-        image_urls = []
-        if hasattr(response, 'raw') and response.raw:
-            for img_url in response.raw.get("images", []):
-                if isinstance(img_url, str):
-                    image_urls.append(img_url)
-                elif isinstance(img_url, dict) and "url" in img_url:
-                    image_urls.append(img_url["url"])
-
-        if image_urls:
-            result_text += f"\n\n【相关图片链接】\n" + "\n".join(image_urls[:2]) # 最多带2张
-
-        return result_text
+        return render_response(response)
 
     except asyncio.TimeoutError:
         logger.error("[WebSearch] ❌ Tavily 搜索超时（超过10秒），放弃本次搜索。")

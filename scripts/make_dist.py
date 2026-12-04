@@ -30,6 +30,11 @@ EXCLUDE_DIRS = {
     "data", "napcat", "plugins_backup", "venv", ".venv", "env",
     "__pycache__", ".git", ".idea", ".vscode", ".workbuddy", ".codebuddy",
     "_deploy", "_deploy_server",
+    # 2026-12-04：改代码前的手工快照目录（backup_xxx_MMDD / backups/），
+    # 里面是整份旧代码，绝不能进发行仓。
+    "backups",
+    # 2026-12-04：调 prompt 时随手 dump 的中间产物（local_temp/），不是源码。
+    "local_temp",
     # xray 本地运行时（34MB Windows 二进制，2026-11-24 发现误入过发行仓）
     ".xray_runtime",
     # 本地合入用的补丁（含 .env 原始 diff，绝不能进发行仓）
@@ -53,6 +58,8 @@ EXCLUDE_FILES = {
     "t_api_zh.txt", "t_hdr_zh.txt", "t_iqtuning_zh.txt",
 }
 EXCLUDE_GLOBS = ("*.working", "*.bak*", "*.old", "*.orig", "*.log", "*.pyc",
+                 # 2026-12-04：改前备份（bot.py.pre_audit 之类）不进发行仓
+                 "*.pre_*",
                  ".env.*", "docs/review-*.md",
                  "scripts/_*.py",
                  "scripts/xray_proxy.py")

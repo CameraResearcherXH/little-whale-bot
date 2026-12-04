@@ -28,12 +28,12 @@
 | 回复 / 限流 / 主动插话 | 47 |
 | 心情 | 88 |
 | 档案 / 好感 | 52 |
-| 记忆 | 34 |
+| 记忆 | 36 |
 | 表情 | 7 |
 | 主动私聊 | 17 |
 | 安静 / 破冰 | 6 |
 | 提示词 | 8 |
-| 模型调用 | 22 |
+| 模型调用 | 27 |
 | 用量监测 | 4 |
 | 回复审核 | 14 |
 | 表达 / 语气 | 7 |
@@ -42,8 +42,8 @@
 | 语音 / 音乐 | 33 |
 | 世界书 | 4 |
 | 安全 / 工具 | 10 |
-| 其他 | 150 |
-| **合计** | **527** |
+| 其他 | 166 |
+| **合计** | **550** |
 
 ## 回复 / 限流 / 主动插话
 
@@ -125,7 +125,7 @@
 | `MOOD_ANCHOR_IDLE_MIN` | `30` | 锚点：静默多少分钟也触发 | `services/mood.py` |
 | `MOOD_ANCHOR_LEVEL1` | `0.35` | 锚点 level ±1 对应的绝对偏移 | `services/mood.py` |
 | `MOOD_ANCHOR_LEVEL2` | `0.7` | 锚点 level ±2 对应的绝对偏移 | `services/mood.py` |
-| `MOOD_ANCHOR_MAX_MOVE` | `0.2` | 锚点单次最大位移 | `services/mood.py` |
+| `MOOD_ANCHOR_MAX_MOVE` | `0.1` | 锚点单次最大位移（±1 口径；0.1 = 10 点，原来 0.2 = 20 点） | `services/mood.py` |
 | `MOOD_ANCHOR_P_ADD` | `0.02` | 锚点后 P 的回补量 | `services/mood.py` |
 | `MOOD_ANCHOR_THINK_AGE_SEC` | `2100` | 静默锚点只认多久内的 THINK（秒；必须 ≥ 静默时长 + tick 间隔，默认 2100） | `services/mood_judge.py` |
 | `MOOD_ANCHOR_TIMER` | `1` | 静默锚点定时器（1=开，0=只在下一条消息时补锚） | `services/mood_judge.py` |
@@ -284,6 +284,8 @@
 | `RET_SAME_PERSON_RATIO` | `0.6` | 同一人占证据的比例上限 | `services/memory_v2.py` |
 | `ROSTER_TTL` | `600` | 群成员名册缓存时间（秒） | `services/group_roster.py` |
 | `SCENE_SEED_RETRY` | `30` | 群场景首次生成的补试次数 | `services/group_scene.py` |
+| `SCENE_TOPIC_REFRESH_N` | `12` | 线程攒够多少条新发言刷新话题 | `services/group_scene.py` |
+| `SCENE_TOPIC_TTL` | `1800` | 线程话题多久按最新发言刷新（秒） | `services/group_scene.py` |
 | `SCENE_WINDOW_MSGS` | `20` | 「线程1 和我们的硬逻辑应该同时看 20 条来判断，而不是现在的五六条」） | `services/group_scene.py` |
 
 ## 表情
@@ -365,9 +367,14 @@
 | `MAX_REQ_ROUNDS_FAST` | `2` | 快路径最多请求几轮 | `services/llm.py` |
 | `MAX_TOOL_TURNS` | `6` | 一次对话里最多几轮工具调用 | `services/llm.py` |
 | `RET_TOOLS_TOP` | `6` | 工具检索条数 | `services/llm.py` |
+| `STYLE_POLISH` | `1` | 草稿→向量检索→二次加工：1=对吐槽/接梗/心情低的回复再改一遍语气 | `services/llm.py` |
+| `STYLE_POLISH_MAX_CHARS` | `120` | 只对不超过多少字的草稿做二次加工 | `services/llm.py` |
+| `STYLE_POLISH_TIMEOUT` | `20` | 二次加工的超时（秒；失败保留草稿） | `services/llm.py` |
 | `SUMMARIZE_FALLBACK_MAX` | `1200` | 压缩失败时直接把原文给 DeepSeek（超过这个字数才截断，防止 prompt 爆炸） | `services/llm.py` |
 | `THINK_BUDGET_FAST` | `12` | 快路径思考预算（秒） | `services/llm.py` |
 | `THINK_BUDGET_SEC` | `60` | 一次回复的总思考预算（秒） | `services/llm.py` |
+| `TOOL_EXEC_MODE` | `legacy` | 工具执行模式（legacy=旧 handler；registry=manifest 走 ToolRegistry/gateway） | `services/llm.py` |
+| `TOOL_MAX_CALLS_PER_TURN` | `6` | 一轮对话里最多执行多少个工具（含 send/检索/媒体） | `services/llm.py` |
 | `TOOL_RESULT_MAX` | `1500` | 单个工具结果回填给模型的最大字数 | `services/llm.py` |
 | `WAKE_MAX` | `3` | 工具做完自动唤醒模型继续的轮数上限（0=关） | `services/llm.py` |
 
@@ -511,6 +518,7 @@
 
 | 参数 | 默认 | 说明 | 生效位置 |
 |---|---|---|---|
+| `AGENT_FLOW_MODE` | `off` | Agent Flow 模式（off/shadow/on；on=线上 hybrid） | `services/agent_flow_shadow.py` |
 | `ARCHIVE_ENABLED` | `1` | 个人档案库开关（1=开；本地 sqlite，只存旧事，不依赖 RAG） | `services/archive.py` |
 | `ARCHIVE_MAX_CHARS` | `420` | 档案块最多多少字（进 prompt 的上限） | `services/archive.py` |
 | `ARCHIVE_MIN_AGE_DAYS` | `30` | 档案库只收多少天以前的旧事（默认 30；近期记忆走 memdb） | `services/archive.py` |
@@ -535,8 +543,8 @@
 | `CTX_LONG_DOC_LIBRARY` | `3000` | long_doc 时图书馆上限 | `services/ctx_budget.py` |
 | `CTX_MULTITARGET` | `120` | 多目标块上限 | `services/ctx_budget.py` |
 | `CTX_PERSONA` | `700` | 人格块上限（token） | `services/ctx_budget.py` |
-| `CTX_POST_RULES` | `320` | 硬提醒块上限 | `services/ctx_budget.py` |
-| `CTX_PROTOCOL` | `1500` | 协议块上限 | `services/ctx_budget.py` |
+| `CTX_POST_RULES` | `800` | 硬提醒块上限 | `services/ctx_budget.py` |
+| `CTX_PROTOCOL` | `1800` | 协议块上限 | `services/ctx_budget.py` |
 | `CTX_RHYTHM` | `180` | 表达节奏上限 | `services/ctx_budget.py` |
 | `CTX_STATE` | `240` | 状态卡上限 | `services/ctx_budget.py` |
 | `CTX_STYLE` | `250` | 对方原话样本上限 | `services/ctx_budget.py` |
@@ -563,6 +571,10 @@
 | `MEDIA_TASK_GLOBAL_CONC` | `4` | 全局同时处理的媒体任务上限 | `services/media_tasks.py` |
 | `MEDIA_TASK_SESSION_CONC` | `2` | 单会话同时处理的媒体任务上限 | `services/media_tasks.py` |
 | `MEDIA_TASK_TTL` | `900` | 媒体任务最长寿命（秒），超时标 expired 不再唤醒 | `services/media_tasks.py` |
+| `MEMEWIKI_ENABLED` | `1` | 本地梗百科：1=意图层扫到梗/黑话就注入词条 | `services/memewiki.py` |
+| `MEMEWIKI_MAX_ITEMS` | `2` | 一次最多注入几条梗词条 | `services/memewiki.py` |
+| `MEMEWIKI_MAX_SUMMARY` | `180` | 词条「含义」截断字数 | `services/memewiki.py` |
+| `MEMEWIKI_MAX_USAGE` | `320` | 词条「怎么接」截断字数 | `services/memewiki.py` |
 | `MEM_BAD_BOOST` | `1.15` | 负性记忆存储加成（坏比好强） | `services/memdb.py` |
 | `MEM_OLD_FACTOR` | `0.5` | 超时间窗但被放行的记忆的降权系数（0.5 = 减半） | `services/memdb.py` |
 | `MEM_SAL_FLOOR` | `0.045` | 倒 U 中段起点 w（u=low 时的值） | `services/memdb.py` |
@@ -601,8 +613,11 @@
 | `PIPELINE_BUDGET` | `16` | 回复前动态取数（心情/档案/记忆/图书馆）的总预算（秒） | `services/reply_pipeline.py` |
 | `PIPE_METRICS` | `1` | 流水线是否把每轮各步耗时落盘（周报 p95 用） | `services/reply_pipeline.py` |
 | `PIPE_STAGE_SAMPLES` | `500` | 流水线每步在内存里保留多少个耗时样本（算 p95） | `services/reply_pipeline.py` |
+| `PLUGIN_AUDIT_MODE` | `block` | 插件安装/加载静态扫描（block=高危直接拒绝；warn=只告警） | `services/plugin_registry.py` |
+| `PLUGIN_ISOLATE` | `1` | 是否允许声明 sandbox 的 python 工具走子进程隔离（1=开） | `services/tooling/sandbox.py` |
 | `POKE_MAX_PER_WINDOW` | `1` | 戳一戳屏蔽：窗口内最多回几次（超过就不回） | `services/poke_guard.py` |
 | `POKE_WINDOW_HOURS` | `2` | 戳一戳屏蔽的统计窗口（小时） | `services/poke_guard.py` |
+| `RAG_QUERY_MAX_CHARS` | `60` | 给 RAG/图书馆的检索词上限（短关键词，不塞整份 prompt） | `services/rag_query.py` |
 | `REL_AFFINITY_BASE` | `0` | 好感基线 | `services/relationship.py` |
 | `REL_AFFINITY_HALF_LIFE_DAYS` | `7` | 好感半衰期（天，再乘深度系数） | `services/relationship.py` |
 | `REL_CONTACT_NORM_N` | `50` | 近 7 天互动次数归一化的分母 | `services/relationship.py` |
@@ -648,6 +663,14 @@
 | `SELFCHECK_WINDOW_SEC` | `600` | 复读只看这个窗口内的自己消息（秒） | `services/selfcheck.py` |
 | `STYLE_MMR_ENABLED` | `1` | 风格样本选择是否启用 MMR | `services/style_vault.py` |
 | `STYLE_MMR_LAMBDA` | `0.7` | 风格 MMR 相关性权重（λ=0.7） | `services/style_vault.py` |
+| `STYLE_PACKS_ENABLED` | `1` | 她的回复语料库：1=从对话日志挖自己的回复当语气候选 | `services/style_packs.py` |
+| `STYLE_PACKS_MAX` | `400` | 回复语料最多留多少条 | `services/style_packs.py` |
+| `STYLE_PACKS_MINE_DAYS` | `14` | 从最近多少天的对话日志里挖 | `services/style_packs.py` |
+| `STYLE_PACKS_QUALITY_MIN` | `0.55` | 回复语料质量门槛（低于它不进候选） | `services/style_packs.py` |
+| `STYLE_PACKS_SAMPLE_CHARS` | `60` | 单条回复语料最多多少字 | `services/style_packs.py` |
+| `STYLE_PACKS_VECTOR` | `1` | 语气候选：1=叠加向量检索（需先跑 scripts/style_packs_index.py） | `services/style_vec.py` |
+| `STYLE_PACKS_VEC_TIMEOUT` | `1.2` | 查询 embedding 的超时（秒；失败自动退回 BM25） | `services/style_vec.py` |
+| `STYLE_PACKS_VEC_W` | `0.3` | 向量相似度在风格排序里的权重（0.3） | `services/style_packs.py` |
 | `STYLE_VAULT_ENABLED` | `1` | 说话样本库：1=自动记每个人的原话（省流模式也记） | `services/style_vault.py` |
 | `STYLE_VAULT_MAX_SAMPLES` | `200` | 说话样本库：每个人保留最近多少条原话 | `services/style_vault.py` |
 | `STYLE_VAULT_MAX_UPLOAD_CHARS` | `4000` | 自定义风格：用户一次最多上传多少字 | `services/style_vault.py` |
@@ -661,4 +684,14 @@
 | `WHITE_MOON_MIN_SCORE` | `3` | 白月光：至少多少分才算「最吃这个人的说话方式」 | `services/white_moon.py` |
 | `WHITE_MOON_STYLE_ITEMS` | `3` | 白月光：注入几条学到的说法 | `services/white_moon.py` |
 | `WHITE_MOON_STYLE_TTL` | `21600` | 白月光：说话方式多久重学一次（秒） | `services/white_moon.py` |
+| `BAGU_SCORE_ENABLED` | `1` | 鱼八股最终打分总开关（1=开） | `services/bagu_guard.py` |
+| `BAGU_SCORE_MODE` | `block` | `block`=等打分/返工；`shadow`=后台只记录；`off`=关 | `services/bagu_guard.py` |
+| `BAGU_SCORE_URL` | `LOCAL_LLM_URL` | Qwen 打分端点（默认继承本地 LLM） | `services/bagu_guard.py` |
+| `BAGU_SCORE_MODEL` | `qwen2.5:7b` | Qwen 打分模型 | `services/bagu_guard.py` |
+| `BAGU_SCORE_TIMEOUT` | `7` | 单次打分超时（秒） | `services/bagu_guard.py` |
+| `BAGU_SCORE_MAX_CHARS` | `500` | 送打分的回复最大字符数 | `services/bagu_guard.py` |
+| `BAGU_REWRITE` | `1` | 高分是否让主 LLM 返工 | `services/llm.py` |
+| `BAGU_REWRITE_SCORE` | `70` | 返工阈值（score 且 max(boss,bagu) 都 ≥） | `services/bagu_guard.py` |
+| `BAGU_REWRITE_MAX_CHARS` | `80` | 只返工短回复；超过只打分 | `services/llm.py` |
+| `BAGU_REWRITE_TIMEOUT` | `10` | 主 LLM 返工超时（秒） | `services/llm.py` |
 

@@ -20,7 +20,18 @@ import os
 
 def _env(key: str):
     v = os.getenv(key)
-    return v if v is not None and str(v).strip() != "" else None
+    if v is not None and str(v).strip() != "":
+        return v
+    # NoneBot 只把 .env 里的自定义键放进 driver.config，不一定 export 到
+    # os.environ；这里补一层只读回退，避免「.env 写了但 tuning 看不到」。
+    try:
+        import nonebot
+        v = getattr(nonebot.get_driver().config, key.lower(), None)
+        if v is not None and str(v).strip() != "":
+            return str(v)
+    except Exception:
+        pass
+    return None
 
 
 def f(key: str) -> float:
@@ -48,6 +59,8 @@ def raw(key: str) -> str:
 def get(key: str):
     """按 DEFAULTS 的类型自动转换。"""
     d = DEFAULTS.get(key)
+    if isinstance(d, str):
+        return raw(key)
     if isinstance(d, int):
         return i(key)
     return f(key)
@@ -58,8 +71,8 @@ def describe() -> list:
     out = []
     for k, d in DEFAULTS.items():
         cur = _env(k)
-        out.append((k, cur if cur is not None else d, d,
-                    "int" if isinstance(d, int) else "float",
+        typ = "str" if isinstance(d, str) else ("int" if isinstance(d, int) else "float")
+        out.append((k, cur if cur is not None else d, d, typ,
                     DOCS.get(k, ""), FILES.get(k, "")))
     return out
 
@@ -256,6 +269,27 @@ DEFAULTS = {
     'STYLE_VAULT_MAX_SAMPLES': 200,
     'STYLE_VAULT_SAMPLE_CHARS': 60,
     'STYLE_VAULT_MAX_UPLOAD_CHARS': 4000,
+    # 2026-12-03：她自己的回复语料（两池：性格 / 梗串子）
+    'STYLE_PACKS_ENABLED': 1,
+    'STYLE_PACKS_MAX': 400,
+    'STYLE_PACKS_QUALITY_MIN': 0.55,
+    'STYLE_PACKS_SAMPLE_CHARS': 60,
+    'STYLE_PACKS_MINE_DAYS': 14.0,
+    # 语气候选向量检索（梗不一定带梗词，BM25 不够）
+    'STYLE_PACKS_VECTOR': 1,
+    'STYLE_PACKS_VEC_W': 0.3,
+    'STYLE_PACKS_VEC_TIMEOUT': 1.2,
+    # 草稿 → 向量检索 → 二次加工（2026-12-03 用户）
+    'STYLE_POLISH': 1,
+    'STYLE_POLISH_TIMEOUT': 20.0,
+    'STYLE_POLISH_MAX_CHARS': 120,
+    # 本地梗百科（cnmeme.wiki / dsh-memewiki 词库）
+    'MEMEWIKI_ENABLED': 1,
+    'MEMEWIKI_MAX_ITEMS': 2,
+    'MEMEWIKI_MAX_USAGE': 320,
+    'MEMEWIKI_MAX_SUMMARY': 180,
+    # 给 RAG 的检索词上限（不是把整份 prompt 塞给 qwen）
+    'RAG_QUERY_MAX_CHARS': 60,
 
     # ---------- 工具分发 ----------
     'HEARTBEAT_TIMEOUT_SEC': 90,
@@ -318,6 +352,12 @@ DEFAULTS = {
     'MAX_REQ_ROUNDS': 6,
     'MAX_REQ_ROUNDS_FAST': 2,
     'MAX_TOOL_TURNS': 6,
+    'TOOL_MAX_CALLS_PER_TURN': 6,
+    # 新链路的模式开关也进统一表：.env / /调参 都能看到，不再散落 os.getenv。
+    'AGENT_FLOW_MODE': 'off',          # off / shadow / on
+    'TOOL_EXEC_MODE': 'legacy',        # legacy / registry
+    'PLUGIN_AUDIT_MODE': 'block',      # block / warn
+    'PLUGIN_ISOLATE': '1',             # 1=允许 manifest.sandbox 工具走子进程
     'WAKE_MAX': 3,
     # long_doc（DESIGN §3.3 / ADR-033）：用户明确要长答时，单轮给更大的输出与证据预算
     'LONG_DOC_ENABLED': 1,
@@ -560,6 +600,8 @@ DEFAULTS = {
 
     # ---------- 记忆迁移 ----------
     'SCENE_SEED_RETRY': 30.0,
+    'SCENE_TOPIC_TTL': 1800.0,
+    'SCENE_TOPIC_REFRESH_N': 12,
 
     # ---------- 回复审核 ----------
     'SCENE_SUMMARY_MAX_CHARS': 160,
@@ -749,6 +791,22 @@ DOCS = {
     'STYLE_VAULT_MAX_SAMPLES': '说话样本库：每个人保留最近多少条原话',
     'STYLE_VAULT_SAMPLE_CHARS': '说话样本库：单条原话最多存多少字',
     'STYLE_VAULT_MAX_UPLOAD_CHARS': '自定义风格：用户一次最多上传多少字',
+    'STYLE_PACKS_ENABLED': '她的回复语料库：1=从对话日志挖自己的回复当语气候选',
+    'STYLE_PACKS_MAX': '回复语料最多留多少条',
+    'STYLE_PACKS_QUALITY_MIN': '回复语料质量门槛（低于它不进候选）',
+    'STYLE_PACKS_SAMPLE_CHARS': '单条回复语料最多多少字',
+    'STYLE_PACKS_MINE_DAYS': '从最近多少天的对话日志里挖',
+    'STYLE_PACKS_VECTOR': '语气候选：1=叠加向量检索（需先跑 scripts/style_packs_index.py）',
+    'STYLE_PACKS_VEC_W': '向量相似度在风格排序里的权重（0.3）',
+    'STYLE_PACKS_VEC_TIMEOUT': '查询 embedding 的超时（秒；失败自动退回 BM25）',
+    'STYLE_POLISH': '草稿→向量检索→二次加工：1=对吐槽/接梗/心情低的回复再改一遍语气',
+    'STYLE_POLISH_TIMEOUT': '二次加工的超时（秒；失败保留草稿）',
+    'STYLE_POLISH_MAX_CHARS': '只对不超过多少字的草稿做二次加工',
+    'MEMEWIKI_ENABLED': '本地梗百科：1=意图层扫到梗/黑话就注入词条',
+    'MEMEWIKI_MAX_ITEMS': '一次最多注入几条梗词条',
+    'MEMEWIKI_MAX_USAGE': '词条「怎么接」截断字数',
+    'MEMEWIKI_MAX_SUMMARY': '词条「含义」截断字数',
+    'RAG_QUERY_MAX_CHARS': '给 RAG/图书馆的检索词上限（短关键词，不塞整份 prompt）',
     'HEARTBEAT_TIMEOUT_SEC': '工具分发心跳超时（秒）',
     'HISTORY_MAX': '模型侧历史消息条数',
     'HIST_LINE_BASE': '历史里短消息给多少字',
@@ -781,6 +839,11 @@ DOCS = {
     'MAX_REQ_ROUNDS': '单次生成最多请求几轮',
     'MAX_REQ_ROUNDS_FAST': '快路径最多请求几轮',
     'MAX_TOOL_TURNS': '一次对话里最多几轮工具调用',
+    'TOOL_MAX_CALLS_PER_TURN': '一轮对话里最多执行多少个工具（含 send/检索/媒体）',
+    'AGENT_FLOW_MODE': 'Agent Flow 模式（off/shadow/on；on=线上 hybrid）',
+    'TOOL_EXEC_MODE': '工具执行模式（legacy=旧 handler；registry=manifest 走 ToolRegistry/gateway）',
+    'PLUGIN_AUDIT_MODE': '插件安装/加载静态扫描（block=高危直接拒绝；warn=只告警）',
+    'PLUGIN_ISOLATE': '是否允许声明 sandbox 的 python 工具走子进程隔离（1=开）',
     'WAKE_MAX': '工具做完自动唤醒模型继续的轮数上限（0=关）',
     'LONG_DOC_ENABLED': '长答模式总开关（1=用户明确要长答时放开输出/证据预算；0=回滚成普通回复）',
     'LONG_DOC_MAX_TOKENS': '长答模式单次生成的最大 token（默认 4000，含 thinking）',
@@ -923,6 +986,8 @@ DOCS = {
     'SCENE_AUDIT_TIMEOUT': '群聊审核超时（秒）',
     'SCENE_CARD_LINES': '群场景卡片最多几行',
     'SCENE_SEED_RETRY': '群场景首次生成的补试次数',
+    'SCENE_TOPIC_TTL': '线程话题多久按最新发言刷新（秒）',
+    'SCENE_TOPIC_REFRESH_N': '线程攒够多少条新发言刷新话题',
     'SCENE_SUMMARY_MAX_CHARS': '群场景摘要最大字数',
     'SCENE_SUMMARY_TTL': '群场景摘要有效期（秒）',
     'SCENE_WINDOW_MSGS': '「线程1 和我们的硬逻辑应该同时看 20 条来判断，而不是现在的五六条」）',
@@ -1081,6 +1146,22 @@ FILES = {
     'STYLE_VAULT_MAX_SAMPLES': 'services/style_vault.py',
     'STYLE_VAULT_SAMPLE_CHARS': 'services/style_vault.py',
     'STYLE_VAULT_MAX_UPLOAD_CHARS': 'services/style_vault.py',
+    'STYLE_PACKS_ENABLED': 'services/style_packs.py',
+    'STYLE_PACKS_MAX': 'services/style_packs.py',
+    'STYLE_PACKS_QUALITY_MIN': 'services/style_packs.py',
+    'STYLE_PACKS_SAMPLE_CHARS': 'services/style_packs.py',
+    'STYLE_PACKS_MINE_DAYS': 'services/style_packs.py',
+    'STYLE_PACKS_VECTOR': 'services/style_vec.py',
+    'STYLE_PACKS_VEC_W': 'services/style_packs.py',
+    'STYLE_PACKS_VEC_TIMEOUT': 'services/style_vec.py',
+    'STYLE_POLISH': 'services/llm.py',
+    'STYLE_POLISH_TIMEOUT': 'services/llm.py',
+    'STYLE_POLISH_MAX_CHARS': 'services/llm.py',
+    'MEMEWIKI_ENABLED': 'services/memewiki.py',
+    'MEMEWIKI_MAX_ITEMS': 'services/memewiki.py',
+    'MEMEWIKI_MAX_USAGE': 'services/memewiki.py',
+    'MEMEWIKI_MAX_SUMMARY': 'services/memewiki.py',
+    'RAG_QUERY_MAX_CHARS': 'services/rag_query.py',
     'HEARTBEAT_TIMEOUT_SEC': 'plugins/tool_dispatcher/__init__.py',
     'HISTORY_MAX': 'services/napcat_tools.py',
     'HIST_LINE_BASE': 'services/llm.py',
@@ -1109,6 +1190,11 @@ FILES = {
     'MAX_REQ_ROUNDS': 'services/llm.py',
     'MAX_REQ_ROUNDS_FAST': 'services/llm.py',
     'MAX_TOOL_TURNS': 'services/llm.py',
+    'TOOL_MAX_CALLS_PER_TURN': 'services/llm.py',
+    'AGENT_FLOW_MODE': 'services/agent_flow_shadow.py',
+    'TOOL_EXEC_MODE': 'services/llm.py',
+    'PLUGIN_AUDIT_MODE': 'services/plugin_registry.py',
+    'PLUGIN_ISOLATE': 'services/tooling/sandbox.py',
     'WAKE_MAX': 'services/llm.py',
     'LONG_DOC_ENABLED': 'services/long_doc.py',
     'LONG_DOC_MAX_TOKENS': 'services/long_doc.py',
@@ -1252,6 +1338,8 @@ FILES = {
     'SCENE_AUDIT_TIMEOUT': 'services/scene_auditor.py',
     'SCENE_CARD_LINES': 'services/profile_card.py',
     'SCENE_SEED_RETRY': 'services/group_scene.py',
+    'SCENE_TOPIC_TTL': 'services/group_scene.py',
+    'SCENE_TOPIC_REFRESH_N': 'services/group_scene.py',
     'SCENE_SUMMARY_MAX_CHARS': 'services/scene_auditor.py',
     'SCENE_SUMMARY_TTL': 'services/scene_auditor.py',
     'SCENE_WINDOW_MSGS': 'services/group_scene.py',
@@ -1373,7 +1461,9 @@ DEFAULTS.update({
     'MOOD_ANCHOR_WEIGHT': 0.45,
     'MOOD_ANCHOR_GAIN': 0.25,
     'MOOD_ANCHOR_DEADBAND': 0.15,
-    'MOOD_ANCHOR_MAX_MOVE': 0.2,
+    # 2026-12-03：0.2 → 0.1。锚点单窗最多挪 10 点（原来 20 点），
+    # 配合 observe 的 ±3 档（22 点），单窗总位移从最高 42 点压到 32 点。
+    'MOOD_ANCHOR_MAX_MOVE': 0.1,
     'MOOD_ANCHOR_P_ADD': 0.02,
     'MOOD_ANCHOR_LEVEL1': 0.35,
     'MOOD_ANCHOR_LEVEL2': 0.7,
@@ -1457,7 +1547,7 @@ DEFAULTS.update({
     # 这样 CTX_ENFORCE=1 只裁异常膨胀，不会把正常块裁成残句。
     'CTX_PERSONA': 700,
     'CTX_EXPRESSION': 120,
-    'CTX_PROTOCOL': 1500,
+    'CTX_PROTOCOL': 1800,
     'CTX_STATE': 240,
     'CTX_PROFILE': 160,
     'CTX_SUMMARY': 120,
@@ -1466,7 +1556,7 @@ DEFAULTS.update({
     'CTX_CUSTOM': 250,
     'CTX_RHYTHM': 180,
     'CTX_HISTORY': 150,
-    'CTX_POST_RULES': 320,
+    'CTX_POST_RULES': 800,
     'CTX_ANCHOR': 200,
     'CTX_TOOLS': 300,
     'CTX_MULTITARGET': 120,
@@ -1588,7 +1678,7 @@ DOCS.update({
     'MOOD_ANCHOR_WEIGHT': '每窗锚点权重：v 向绝对档位拉 W×conf（anchor_level 占大头）',
     'MOOD_ANCHOR_GAIN': '独立锚点（静默定时器/手动）的增益 K_a = gain × confidence',
     'MOOD_ANCHOR_DEADBAND': '锚点软死区：差值小于它时按 smoothstep 衰减混入（不再硬跳过）',
-    'MOOD_ANCHOR_MAX_MOVE': '锚点单次最大位移',
+    'MOOD_ANCHOR_MAX_MOVE': '锚点单次最大位移（±1 口径；0.1 = 10 点，原来 0.2 = 20 点）',
     'MOOD_ANCHOR_P_ADD': '锚点后 P 的回补量',
     'MOOD_ANCHOR_LEVEL1': '锚点 level ±1 对应的绝对偏移',
     'MOOD_ANCHOR_LEVEL2': '锚点 level ±2 对应的绝对偏移',

@@ -263,11 +263,14 @@ def check_duplicates() -> list[str]:
     warn = []
     for p in sorted(DOCS.glob("*.md")):
         # 报告/评审类文档会引用运行时数值（如「persona 700」），不参与「预算重复定义」检查。
-        if (p.name == "DESIGN.md"
+        if (p.name == "DESIGN.md" or p.name == "CHANGELOG.md"
                 or p.name.startswith(("verification-report", "review-",
                                       "mood-judge-audit", "affect-and-response"))):
             continue
         for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            # AUDIT_PROVIDER=custom 是模型角色名，不是 custom 预算。
+            if "AUDIT_PROVIDER" in line or "AUDIT_BASE_URL" in line:
+                continue
             for key, want, rx, skips in DUP_RULES:
                 if any(s in line for s in skips):
                     continue

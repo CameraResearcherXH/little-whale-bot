@@ -177,7 +177,14 @@ async def tasks_status(request: Request, secret: str = ""):
         "online": bool(STATUS["last_heartbeat"]) and age < HEARTBEAT_TIMEOUT,
         "caps": sorted(STATUS.get("caps") or []),
         "tasks": {
-            tid: {"type": t.get("type"), "status": t.get("status"), "input": t.get("input")}
+            tid: {
+                "type": t.get("type"),
+                "status": t.get("status"),
+                "input": t.get("input"),
+                "leased_at": t.get("leased_at"),
+                "age_sec": (round(time.time() - float(t["leased_at"]), 1)
+                            if t.get("leased_at") else None),
+            }
             for tid, t in STATUS["tasks"].items()
         },
     }

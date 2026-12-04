@@ -1,6 +1,8 @@
 nonebot2[websockets,fastapi]
 nonebot-adapter-onebot
 httpx
+# Python <3.11 的 tomllib 兜底：plugin.toml / ToolManifest 解析用
+tomli>=2.0.1; python_version < "3.11"
 httpx2>=2.13.1
 pyquery>=2.1.0
 typing_extensions

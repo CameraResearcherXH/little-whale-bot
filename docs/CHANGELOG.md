@@ -1,5 +1,268 @@
 # 更新日志
 
+## 2026-12-04 深夜（图片发送 / 工具挂载 / 好感写入）
+
+- **带图工具发不出去**（用户：「function 注册的发送带图片的工具可能都不太能发送」）：
+  真机日志是 `ActionFailed(retcode=1200, Timeout: NTEvent ... sendMsg)`。
+  两个根因：① 表情走 `base64://`，8MB 动图变成 11MB JSON 走 WS；② NapCat 的
+  `sendMsg` 超时 = `baseTimeout + 体积/uploadSpeedKBps`（默认 10s + 256KB/s），
+  8MB ≈ 42s，而 bot 侧 `API_TIMEOUT` 只有 30s。
+  修法：`sticker_sender` 改走 `file://`（bot / napcat 共享 `./data`，绝对路径一致），
+  超过 1.5MB 先 `_shrink()` 瘦身（静态图转 JPEG，动图降帧降分辨率），file:// 失败
+  再退回 base64；部署侧 `API_TIMEOUT=120`、NapCat `baseTimeout=30000 /
+  uploadSpeedKBps=48 / maxTimeout=600000`。实测 8MB 动图 1.3s 发出（retcode 0）。
+- **「手枪图」不认 / 「抽个小猪」只嘴上说**：`petpet` 别名只有「摸摸/摸头」、
+  触发词没有「手枪」，rollpig 只命中「猪」=2 分；而 `tools_for` 的 pin 逻辑
+  要触发分 ≥4 才重选，于是继续沿用上一轮工具集 —— 两个工具根本没挂上。
+  `tool_index` 补齐 petpet 的 15 个动作（含手枪/头像/表情/P图）和 rollpig 别名；
+  pin 失效条件改为「最强触发命中的工具不在钉住集合里就重选」。
+- **`/好感写入`（主人专用）**：`profiles.set_affinity()` 直接覆盖好感并清零当日额度，
+  之后照常 `bump_affinity` 累计；支持 `@人` / QQ 号 / 群里能对上的名字，
+  越界自动夹到 `-1 ~ 1`，`AFF_MODEL=v2` 时同步重置 `aff_traces` 锚点。
+
+## 2026-12-04 晚（鱼八股返工 / 工具候选分 / 文档补齐）
+
+- **鱼八股最终语义打分**：新增 `services/bagu_guard.py`，Qwen2.5-7B 用「女人，」
+  探针给最终回复打分（score/boss/bagu/short/probe/reason）；高分由主 LLM 返工一次，
+  保留 `<sticker>` / `[[THINK]]`。默认 `BAGU_SCORE_MODE=block`，可切 `shadow`。
+  trace：`data/bagu_trace.jsonl`；详见 `docs/bagu-guard.md`。
+- **工具候选分**：`tool_index.score_parts/search_scored` + `registry.rank_candidates`；
+  `tools_for` 记录 top12 候选，`call_llm` 追加 `▍工具候选（只给分，不替你选）`；
+  工具执行结果记 `TOOL_CTX["tool_outcomes"]`。
+- **核心工具收缩**：`_TOOL_CORE` 从 6 个缩到 `send/stay_silent/ask_user`，
+  修复 6 个 core 吃满 `RET_TOOLS_TOP=6`、动态检索挂不上的问题；
+  `web_fetch/tarot_draw/tarot_today` 改为高分候选；零分工具不再填动态槽位。
+- **上下文候选 trace**：`reply_pipeline.trace["candidates"]` 记录 anchor/memory/
+  library/meme/intent；`memewiki.scan` 增加 `match/match_score`。
+- **引用锚点**：`quote_candidate` 给 `anchor_score=0.90`，只作候选，不替主 LLM 选。
+- **图书馆门控修复**：门控看原文/总结，不看 compact 后的 seed，避免「上次/之前」
+  被 `_STOP` 删掉后图书馆整条路跳过。
+- **部署文档**：新增 `docs/deployment-matrix.md`（NapCat/SnowLuma、本地 RAG、
+  node RAG、功能矩阵、小模型脚本、部署脚本）；新增 `docs/releases/2026-12-04.md`；
+  新增 `docs/bagu-guard.md`。
+- **文档索引**：`docs/README.md` / 根 `README.md` 补部署总表、鱼八股、版本说明。
+- **已知未落地**：心情/好感进工具选择仍未接（用户决定先不做）；Agent Flow v4
+  仍是 hybrid，不是全量。
+
+## 2026-12-04（塔罗帮抽 / 今日总结 / Agent Flow v4 地基）
+
+- **帮别人抽认不出人**：模型常把群聊标签 `白饭团子(4966)`、`@白饭团子`、
+  `QQ4966` 原样传给 `tarot_draw.qq`；`_resolve_qq` 现在先清洗再查名册，
+  名册不可用时用 `group_scene.names_of` 缓存兜底；解析不出仍不猜。
+- **今日总结不在工具里**：`tarot_today` 加入 `_TOOL_CORE`，不再被 top6/pin 挤掉；
+  用户说「塔罗总结/今日塔罗」时模型能稳定拿到工具。
+- **总结名字错**：`today_summary(gid=...)` 支持显式群号；
+  `/塔罗总结` 命令和 `tarot_today` 工具都会传 `gid`，不再退回 QQ 昵称。
+- 新增 `scripts/diag_tarot.py`：从 bot 日志和 `data/pipeline_last.json`
+  看 tarot_draw / tarot_today 是否挂载、是否请求、是否补牌义。
+- **Agent Flow v4 地基**：`contracts.py`、`adapters/`、`tooling/`、`backends/`、
+  `reply_session.py`、`context/style.py`、`context/meme.py`；
+  默认 `RUNTIME_MODE=nonebot`，现有 `plugins/chat` 行为不变。
+- **影子运行**：`AGENT_FLOW_MODE=shadow` 时，主链路仍走旧逻辑，
+  额外构建 `ReplySession` + 风格/梗候选并记 `[AGENT-FLOW]` 日志；
+  默认 `off`，不影响回复。
+- **本地联调**：新增 `scripts/simulate_agent_flow.py`，
+  覆盖 final / tool / WAITING_USER / resume / STYLE / MEME / ToolRegistry /
+  Adapter / DecisionStore / 硬件推荐，当前 23 项 PASS。
+- **线上验证**：`docs/verification-report-20261204-tarot-shadow.md`。
+  真实日志里 `tarot_draw` 13 次、帮别人抽 3 次成功解析完整 QQ；
+  部署后 `tarot_today` 已在 tools 列表，`today()` 返回 12 人并成功渲染卡片；
+  `AGENT_FLOW_MODE=shadow` 已在线上输出 `[AGENT-FLOW]` 日志。
+- **ask_user 接线**：`services/ask_user.py`。
+  `ask_user` 进 `_TOOL_CORE`；发问题后挂起当前 tool loop；
+  `plugins/chat` 的 `early_observe` 捕获用户回复，作为 tool 结果回填同一轮；
+  主入口用 `is_consumed` 防止同一条回复重复排队。
+  本地联调 26 项 PASS；线上容器内 `_run_tool_calls` 验证通过。
+- **ToolRegistry 接 tools_for**：插件 manifest 在 `plugin_registry.register_all`
+  时同步进 `ToolRegistry`；`llm.tools_for` 的排序入口改为
+  `registry.rank_specs()`，异常自动退回旧 `tool_index`。
+  本地联调 27 项 PASS；线上 registry 已收 `picsearch/tarot_draw/tarot_today`。
+- **style/meme 进主回复**：`style_packs.render_menu` 给候选加 `S1..S5`；
+  `prompt_builder` 在语气候选/浅思考里说明可选标记；
+  `llm.call_llm` 在二次加工前后各剥一次 `[[STYLE|S1]]` / `[[MEME|梗|use]]`，
+  只记 `[STYLE-CHOICE]` / `[MEME-CHOICE]`，绝不发到群里。
+- **RetrievalRouter**：`services/retrieval_router.py`。
+  `recall` 默认走 memory（近 30 天）→ archive（30 天以前），
+  合并去重后返回 `source/status/hits/confidence/cost_ms`；
+  `recall` 新增 `layer=auto|memory|archive`。library/web 暂不塞进来。
+  本地联调 29 项 PASS；线上 `search("塔罗")` 返回 3 条近期记忆。
+- **portable 入口**：`services/portable.py` + `portable_app.py`。
+  CustomHTTP 入站 → ReplySession → ToolRegistry → ChatAdapter 出站；
+  支持 `WAITING_USER` 与 `decision_id` 恢复；不依赖 NoneBot。
+  本地联调 32 项 PASS；`portable_app` 可导入，tools=4（send + 3 个插件）。
+- **shadow 性能修复**：`prompt_builder` 把本轮风格候选写进 `TOOL_CTX`，
+  `agent_flow_shadow` 直接复用，不再重复查 style_packs。
+  线上日志从 `style=query / 6639ms` 降到 `style=reuse / 97ms`。
+- **ToolRegistry 执行入口**：新增 `TOOL_EXEC_MODE=legacy|registry`。
+  `registry` 模式下，有 manifest 的插件走 `ToolRegistry.call`/gateway；
+  无 manifest 的内置工具仍走旧 handler。线上已设 `TOOL_EXEC_MODE=registry`，
+  `tarot_draw` / `tarot_today` 容器内验证通过，hold 卡片仍进待发列表。
+- **RetrievalRouter 四层**：`recall` 新增 `layer=library|web|all`。
+  library 走 `agent_client.recall`（约 4~5s），web 走 `web_search.fetch_web_search`；
+  `auto` 仍只查 memory+archive，慢层必须显式点名。
+  本地联调 33 项 PASS；线上 library 返回 3 条、web 返回 Tavily 摘要。
+- **CustomHTTP ask**：`CustomHTTPAdapter.ask()` 支持同步 decision_request；
+  桥接层在 webhook 里返回 selected/text，不支持时仍降级成文字选项。
+  本地联调 34 项 PASS。
+- **AGENT_FLOW_MODE=on 线上 hybrid**：`call_llm` 外层建 ReplySession，
+  生成仍走 `_call_llm_legacy`，但会 finalize/close 并落
+  `data/agent_flow/outcomes.jsonl`；日志 `[AGENT-FLOW] ... on-hybrid`。
+  线上已开 on；`AGENT_FLOW_MODE=shadow` 时仍只跑影子。
+- **P0 插件安全第一批**：
+  · `PLUGIN_TRUSTED_DIRS`：`bot.py` 不再 `load_plugins("plugins/third")` 全量 import；
+    默认只加载当前 10 个显式信任目录，新目录必须手动加入。
+  · `TOOL_AUTO_DISCOVER=0` + `TOOL_TRUSTED_PLUGINS=picsearch,tarot`：
+    function-calling 插件默认只注册显式信任项。
+  · `permission` 强制：`ToolRegistry.call` 已执行 safe/owner/confirm 兜底；
+    `confirm` 未完成确认时拒绝，不静默执行。
+  · `TOOL_HTTP_ALLOWLIST`：HTTP 工具默认拒绝，域名必须在白名单。
+  · `TOOL_MAX_CALLS_PER_TURN`：进 `core/tuning.py`，`_run_tool_calls` 强制 6 次上限。
+  · `ReplyOutcome.tools_used` 开始记录实际工具名。
+- **P0 插件安全第二批（2026-12-04）**：
+  · 安装/加载前静态扫描：`eval/exec/os.system/pickle.loads/marshal.loads`
+    默认 `PLUGIN_AUDIT_MODE=block` 直接拒绝；`subprocess/外联` 只告警。
+    `bot.py`、`plugin_registry.register_all`、`scripts/plugin_cli.py install` 三处都接。
+  · 子进程隔离：`plugin.toml` 可写 `sandbox = true`，无状态 python 工具走
+    `services/tooling/sandbox.py`；`PLUGIN_ISOLATE=0` 可回退主进程。
+    有状态（要 bot/event/TOOL_CTX）的插件仍主进程，靠 permission + 审计兜底。
+  · 工具返回值硬截断：`services/tooling/limits.py` 限制 depth/items/str/bytes；
+    `gateway.normalize` 和 `ReplySession.append_tool_result` 都裁剪，防一条结果撑爆下一轮。
+  · `AGENT_FLOW_MODE` / `TOOL_EXEC_MODE` / `PLUGIN_AUDIT_MODE` / `PLUGIN_ISOLATE`
+    进 `core/tuning.py`；`check_tuning --strict` 现在 PASS（550 参数）。
+  · `ContextBuilder`：`services/context/builder.py` 统一把
+    memory/mood/profiles/style 转成 `ContextSlice`；portable 复用同一份记忆/心情/人格。
+  · WAITING_USER 快照：`ReplySession.to_snapshot/from_snapshot` +
+    `services/session_store.py`；portable 重启后可按 decision_id 恢复同一轮。
+  · NoneBot `ask_user` 也落最小快照；重启后用户回复会带
+    「上一轮问过什么 + 用户回答」进入普通聊天轮继续，不再静默丢掉。
+  · `picsearch` manifest 标 `sandbox = true`，线上真实走子进程；
+    无状态工具可照此开启。
+- **回复人称 / 看图 / 引用 @（2026-12-04 真机）**：
+  · 「你养我 / 你管我饭」被答反：`PERSONA_RULE` 增加主语规则；
+    `build_prompt` 命中该句式时追加「这句话的主语（防答反）」块，
+    明确「对方要你养他，回答是『我养你』」。
+  · 图片/动图不再先发「这条图我正在看」：`MEDIA_ACK_IMAGE=0` 默认静默识图，
+    处理完直接正式回复；视频/卡片等长任务仍保留 ack。
+  · 引用图片 + @ 同一条消息：`media_tasks` 新增 `req_mid`，
+    唤醒回答优先引用「请求消息」（含引用和 @），不再只引被处理的图片。
+  · 识图 prompt 要求直接写「棺木/棺材」及数量，招牌商品名与画面冲突时
+    写「文字与画面冲突」，避免把棺材描述成「长条状物体/腊肉」。
+- **审计闭环（2026-12-04 晚）**：
+  · `ReplySession` 自己累加 `tools_used/tool_evidence`，`close()` 不再写死空列表；
+    portable 的 outcome 也有工具/证据，不再依赖 `llm` 事后补。
+  · `reply_pipeline` 把「已回」判断提到三路检索之前；已回消息不再白跑记忆/图书馆/档案库。
+  · `DESIGN.md` 补 §0.2 运行形态（legacy/hybrid/portable + lane + 安全边界）、
+    §2 补 v4/块级报告/风格两池、§3.7 补新层口径；`MOOD_JUDGE_MAX_PER_HOUR` 改成代码实际的 60。
+  · 文档参数总数统一为 550；`check_tuning` 新增「文档数字 == DEFAULTS」断言，
+    防 418/543/550 继续漂。
+  · `agent-flow-v4-design` 写准三处：confirm 在 portable 是拒绝、不是降级；
+    重启恢复是 portable 完整/NoneBot 降级；sandbox 不隔离文件系统/网络，静态扫描不是安全边界。
+  · 图书馆短查询召回进 `docs/backlog-20261202.md` P1。
+- **错字/同音字纠偏（2026-12-04 晚）**：
+  · 真机：她上一条说「高端私活」，老大打成「高端死活」；她把「死活」和旁边刷屏的
+    「烧冥币」硬拼成「五百亿冥币」。
+  · `PERSONA_RULE` 增加「错字/同音字先按引用/上一句/自己上一条纠正，不要把旁边梗硬拼」。
+  · `build_prompt` 对「死活 ↔ 私活」增加确定性纠正块：
+    按「高端私活」理解，不接死亡/冥币/阴间梗。
+  · `atmosphere` 的 `asks/tip` 只写【要判断的这句】本身，不再把别人的
+    「帮我点原味鸡」并进「这句要什么」；避免把当前话题和刷屏梗硬拼。
+  · 新增 `services/context/anchor.py`：从〔引用…〕确定性提取引用锚点；
+    summary / intent / `build_prompt` / `_v3_now_block` / `_v3_brief` 都优先用它，
+    不再让窗口里别的线程抢当前句。
+  · `AGENT_TRACE=1` 时把 summary / intent / conv_state 的完整 prompt 落到
+    `data/agent_trace/*.jsonl`，和主 LLM `llm_trace`、mood_judge trace 对齐。
+- **审计第二轮收口（2026-12-04 晚）**：
+  · `pipeline-map.md` 删除快速通道三处反话：§3 改成“已删除（ADR-038）”，
+    D13 标“已废弃”，P2 不再排 D13。
+  · `DESIGN §0.2` 改成“代码默认 AGENT_FLOW_MODE=off；线上 .env 设为 on”。
+  · `agent-flow-v4 §26.2` 明确 ContextBuilder 是适配器、取数待拆；
+    新增 portable 状态边界：只读 memory/mood、不跑判读、record 不写 memory_v2。
+  · `portable/session_store/decisions` 的关键 `except: pass` 改成 logger.warning，
+    快照写/删失败、decision 落盘失败不再静默。
+  · `docs/README` 补齐 36 篇历史/审计/验证文档；新增 `scripts/check_docs_index.py`
+    并接入 `verify_all.py`。
+- **块级路由报告**：`scripts/audit_blocks.py` 生成
+  `docs/block-routing-report-20261204.md`，覆盖 15 类入口 + 14 个流水线块
+  + 检索/工具/portable/decision。报告改为 PASS/SKIP/FAIL 语义：
+  当前 37 PASS / 4 SKIP / 1 FAIL；图书馆“塔罗”返回论文作者，判 FAIL。
+
+## 2026-12-03（心情单位对齐 / 锚点单次上限 0.2→0.1）
+
+- **`peak_event` 单位错位**：`mood_history.delta` 是内口径 ×100（外口径 0.025 → 2.5），
+  `MOOD_PEAK_MIN_DELTA=0.03` 是外口径，以前直接比较 → 门槛等于没开。
+  现在先 `/100` 换回外口径再比；返回的 `delta` 也变回 ±1（下游只用正负）。
+- **`MOOD_ANCHOR_MAX_MOVE` 0.2 → 0.1**：锚点单窗最多挪 10 点（原来 20 点）。
+  线上 24h 锚点流水 max 20.0、7d 有 108 条 >15；改后 15min max 10.0、无 >10。
+  5 分钟累计仍可能到 -35（锚点每窗都触发），下一步看 `MOOD_ANCHOR_WEIGHT`。
+- **回复语料两池（`services/style_packs.py`，ADR-045）**：
+  - 从 `data/dialogue/*.jsonl` 的 `kind="bot"` 挖她自己的回复，清洗/打标/去重后落
+    `data/style_packs/bot.jsonl`（默认 400 条，14 天，24h 自动重挖）；
+  - 两池：性格（可爱/傲娇/温柔/毒舌/普通，按人格白名单，2 条）+ 梗串子
+    （始终摊开、最多 2 条；安慰/正经时 prompt 提示别选，不硬过滤）；
+  - `prompt_builder` 产出 `▍语气候选`（≤340 字）候选菜单，由 API 按人设底色/
+    心情/好感/场景自己选；不预选、不拼句子；明确「烦/被冒犯时阴阳/怼可以用，
+    但别骂人」；
+  - 新增 `data/style_packs/seed.jsonl`（37 条人工种子，补温柔/毒舌/阴阳/凡尔赛）；
+  - 新增 `scripts/retag_style_packs.py`：用 LLM 给 400 条重打 scene/tone/style/quality
+    （2026-12-03 已跑一遍）；
+  - 新增 `▍这句怎么回（内部想，不要输出）` 浅思考块；
+  - **修关键 bug**：`style_cand` 以前只产出、没注入（llm.py 注入清单漏了），
+    现在和 `tone_think` 一起在 depth 区、当前消息前注入；
+  - **向量补充**：`scripts/style_packs_index.py` 用 DashScope `text-embedding-v4`
+    给语料建索引；`style_vec.scores()` 查询余弦，菜单额外塞一条
+    `[语义·风格·语气]` 候选（梗不一定带梗词，BM25 不够）；
+  - 记忆块每行加 `[记忆]` 标签；候选加 `[候选]` / `[语义]` 标签；
+  - **草稿→向量检索→二次加工**：`STYLE_POLISH=1` 时，吐槽/接梗/心情低的草稿
+    会拿去向量检索最贴的语气样本，再让模型改一遍；只改第一个气泡，
+    `|||`/`<sticker>` 原样保留，失败/不贴保留草稿；
+  - **本地梗百科**：`data/memewiki/memes.db`（6792 条，cnmeme.wiki 同源），
+    流水线按标点切词扫梗，命中注入 1~2 条「怎么接 + 含义」；
+    运行时只读不联网，更新用 `scripts/sync_memewiki.py`；
+  - 表情包/动图没叫她时默认沉默，不点图里的具体角色/动物/动作
+    （真机「青蛙这一下属于偷袭」：青蛙来自当前动图识图，不是历史串台）；
+  - LLM 日志加 `🧾 无状态调用：n_msgs=… prompt≈… 字`，
+    方便确认每次都是新建 messages，没有 conversation_id；
+  - 「叫我宝宝吧 / 以后都叫宝宝就行了 / 你可以叫我X」由流水线确定性写入
+    `callname`，不再只靠模型自觉写 `[[CALL]]`；解决下一轮又退回群名片；
+  - `web_fetch` 升为核心工具（不再被 top6 工具选择挤掉），并在说明里明确
+    「做题/自测链接必须自己拼提交 URL 调它，不许回『你自己拼』」；
+  - 引用 B 站卡片说「复读音频」新增 `card_audio` 路径：下载视频 → ffmpeg 抽 mp3
+    → 有 RVC 用她的声音，没有就发原音；引用原卡片发出；
+    - 引用卡片说「复读」即走音频，不再要求句子里带「音频」二字；
+    - trim 返回 tuple 被误当真值，导致 `cut.mp3` 不存在 → 已修；
+    - 语音发送加 30s 超时，超时改发音频文件，避免任务永远不 wake；
+    - 纯文本里的 B 站链接 + 「复读」也走 card_audio，不再只认引用卡片；
+      普通看视频/视频卡片路径不变；
+    - 音频超过 90 秒只发前 90 秒，并补一句
+      「这段有 X，太长了，我先发一部分；要完整版再跟我说」；
+      trim 不可用时用本地 ffmpeg 截，绝不把整段当「一部分」发；
+  - 「V我50」被读成「五块」：post-rule 明确金额按原文读，并在输出层加
+    `_fix_amount_misread` 兜底（仅当前句含 V我50 时生效）；
+  - 视觉回复加护栏：图里没出现的游戏名/版本名/活动名/专有名词不要猜；
+  - 冷启动回退 `style_vault` / 人设卡原文，不删底座。
+- **RAG 短关键词（`services/rag_query.py`）**：记忆/图书馆/档案库 query 上限 60 字，
+  意图层 `queries` 优先；不把整份 prompt/标签传给 RAG。否定词「不」保留。
+- **搜索/入库内容带时间**（用户 2026-12-03：「火山爆发没记日子，一检索就当成现在」）：
+  - `web_search.render_response()` 每条结果渲染「事件时间 / 抓取时间」；
+    来源没给事件时间就明确写「来源未给，别当成现在发生」；
+  - `scripts/library_sync.py` 文件头写 `# event_at / # fetched_at / # time_source`；
+  - `llm._recall_header()` 给 RAG 参考块加时间警示；
+  - 时间三件套写进 `docs/retrieval-design.md` §11。
+- 文档同步：`docs/DESIGN.md`、`docs/tuning.md`、`docs/tuning-guide.md`、
+  `docs/style-packs-design.md`（新）、`docs/style-white-moon-design.md`、
+  `docs/retrieval-design.md`、`docs/rag-pipeline-redesign-20261201.md`。
+- **新增 `/测函数 检索`**：一轮里各通道拆了什么词、召回了什么、API 收到什么结构。
+  - `reply_pipeline.build()` 产出 `trace`：意图检索词、记忆 query/补充词/背景词/命中、
+    图书馆 seed/命中、档案库 query/命中、各块字数；
+  - `prompt_builder` 的 `_meta` 补 `style_n/style_top/lore_n/lore_ids`；
+  - `llm.py` 的 `pipeline_last.json` 补 `trace/tool_query/packet/packet_meta/msg_roles`；
+  - 全文仍用 `/测函数 模板`，块清单仍用 `/测函数 链路`。
+- **工具/RAG 结果加「这件事」锚点**（用户 2026-12-03：结果上面要有概要，避免话题断裂）：
+  - `_run_tool_calls()` 在每个 `role:"tool"` 结果前加 `【工具结果｜名】触发/调用/结论/用法`；
+  - `_recall_block()` 在 RAG 前加 `【这次查的是｜query】触发/用法`；
+  - `TOOL_CTX` 补 `text`（触发原话），群聊/私聊/戳一戳/主动/插话入口都已传；
+  - 媒体任务本来就有 `media_tasks.wake_text()` 的完整头，不重复加。
+
 ## 2026-12-02（本地部署一条龙 / 能力开关 / 默认额度 100w）
 
 - **塔罗今日总结（`/塔罗总结`）**（用户：「今天抽了多少张、谁抽到什么、运势怎么样，

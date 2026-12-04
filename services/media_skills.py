@@ -11,6 +11,7 @@
 """
 import asyncio
 import os
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -31,6 +32,18 @@ def register_provider(name: str, fn) -> None:
 
 def _provider(name: str):
     return _PROVIDERS.get(str(name))
+
+
+def _duration_sec(path) -> float:
+    """ffprobe 读时长；失败返回 0。"""
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=nw=1:nk=1", str(path)],
+            capture_output=True, text=True, timeout=10)
+        return float((r.stdout or "0").strip() or 0)
+    except Exception:
+        return 0.0
 
 
 def _log(msg: str) -> None:
@@ -185,6 +198,157 @@ async def _bili_card_detail(url: str, title: str = "") -> str:
     return "\n".join(parts) or "（B站视频拿到了，但没抓到简介/字幕）"
 
 
+async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
+    """引用 B 站卡片 + 「复读音频」：下载视频 → ffmpeg 抽 mp3 → 可选 RVC → 发语音。
+
+    以前卡片只走 `_card_detail`（标题/简介/字幕总结），所以只会「讲内容」，
+    不会「复读音频」。这里补卡片音频路径。
+    """
+    url = str(info.get("url") or "")
+    if not ("bilibili.com" in url or "b23.tv" in url):
+        return "（这张卡片不是 B 站视频，音频我扒不下来）", False
+    from services import link_preview as lp, video_understand as vu
+    try:
+        detail = await lp.bili_detail(url) or {}
+    except Exception as e:
+        return f"（B站信息拉取失败：{type(e).__name__}）", False
+    bvid = str(detail.get("bvid") or vu.extract_bvid(url) or "")
+    cid = int(detail.get("cid") or 0)
+    if not bvid or not cid:
+        return "（B站视频信息没拿到，音频扒不下来）", False
+    duration = int(detail.get("duration") or 0)
+    if duration > 600:
+        return f"（视频 {duration} 秒太长，先不扒整段音频）", False
+
+    d = TEMP / f"ca_{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        mp4 = await vu.download_video(
+            bvid, cid, d, buvid=str(detail.get("buvid") or ""))
+        if not mp4:
+            return "（视频下载失败，音频没扒到）", False
+        mp3 = d / "audio.mp3"
+        r = await asyncio.to_thread(
+            subprocess.run,
+            ["ffmpeg", "-y", "-i", str(mp4), "-vn",
+             "-acodec", "libmp3lame", "-b:a", "64k", str(mp3)],
+            capture_output=True, timeout=120)
+        if r.returncode != 0 or not mp3.exists() or mp3.stat().st_size < 1024:
+            err = (r.stderr or b"")[-200:].decode("utf-8", "ignore")
+            return f"（音频抽取失败：{err or '空文件'}）", False
+
+        # 2026-12-03 用户：复读 = 下载后走 RVC 翻唱，**不发原音频**。
+        from services import skill_switch
+        if not skill_switch.is_enabled("rvc"):
+            return "（复读需要 RVC，当前没开）", False
+        rvc = _provider("rvc")
+        if not rvc:
+            return "（复读需要 RVC，但没加载）", False
+        try:
+            out, err = await rvc(
+                str(mp3), wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"))
+        except Exception as e:
+            return f"（RVC 复读异常：{type(e).__name__}: {e}）", False
+        if not out:
+            return f"（RVC 复读失败：{err or '没返回成品'}）", False
+        final = out
+
+        # 太长/太大就截前一段；用户定：超过 1 分半只发一部分
+        too_long = False
+        dur = await asyncio.to_thread(_duration_sec, final)
+        _trimmed = False
+        try:
+            trim = _provider("trim")
+            max_mb = tuning.f("COVER_VOICE_MAX_MB") or 1.0
+            max_sec = min(90.0, tuning.f("COVER_VOICE_MAX_SEC") or 90.0)
+            too_long = dur > 90.0
+            need_trim = too_long or Path(final).stat().st_size / 1048576 > max_mb
+            if trim and need_trim:
+                cut = d / "cut.mp3"
+                # trim_for_voice 返回 (ok, seconds)；tuple 永远 truthy，
+                # 以前会把没生成的 cut 当成成品 → 「成品不见了」。
+                _ok, _ = await asyncio.to_thread(
+                    trim, str(final), max_mb, str(cut), max_sec)
+                if _ok:
+                    final = cut
+                    _trimmed = True
+        except Exception:
+            pass
+        # trim provider 没注册/失败时，至少本地 ffmpeg 截到 90 秒；
+        # 绝不能把 3 分钟的整段当「一部分」发出去。
+        if too_long and not _trimmed:
+            cut = d / "cut.mp3"
+            rr = await asyncio.to_thread(
+                subprocess.run,
+                ["ffmpeg", "-y", "-i", str(final), "-t", "90",
+                 "-acodec", "libmp3lame", "-b:a", "64k", str(cut)],
+                capture_output=True, timeout=120)
+            if rr.returncode == 0 and cut.exists() and cut.stat().st_size > 1024:
+                final = cut
+            else:
+                return "（音频超过 1 分半，截断失败，先不发了）", False
+
+        final = Path(final)
+        # RVC 回传的是 wav；NapCat 对 wav 语音偶尔报
+        # 「Failed to open input」→ 统一转成 mp3 再发。
+        if final.suffix.lower() == ".wav":
+            mp3_final = d / "final.mp3"
+            rr = await asyncio.to_thread(
+                subprocess.run,
+                ["ffmpeg", "-y", "-i", str(final), "-vn",
+                 "-acodec", "libmp3lame", "-b:a", "64k", str(mp3_final)],
+                capture_output=True, timeout=120)
+            if rr.returncode == 0 and mp3_final.exists():
+                final = mp3_final
+        if not final.exists():
+            return f"（RVC 成品不见了：{final}）", False
+        _log(f"[MEDIA] 卡片音频发送前：{final}（{final.stat().st_size} bytes）")
+
+        from nonebot.adapters.onebot.v11 import MessageSegment
+        ev = task.get("event")
+        mid = str(task.get("mid") or "")
+        segs = []
+        if mid.isdigit():
+            segs.append(MessageSegment.reply(int(mid)))
+        segs.append(MessageSegment.record(
+            file=f"file://{os.path.abspath(str(final))}"))
+        if too_long:
+            _mins = int(dur // 60)
+            _secs = int(round(dur % 60))
+            _len = f"{_mins} 分 {_secs} 秒" if _mins else f"{_secs} 秒"
+            segs.append(MessageSegment.text(
+                f"这段有 {_len}，太长了，我先发一部分；要完整版再跟我说。"))
+        try:
+            await asyncio.wait_for(bot.send(ev, segs), timeout=30)
+            _log(f"[MEDIA] 卡片音频已发送 #{mid}（{Path(final).name}）")
+            return "已经把卡片里的音频复读出来，并引用原卡片发出去了。", True
+        except asyncio.TimeoutError:
+            # NapCat 传语音偶尔会卡住；不能一直挂着不 wake。
+            _log(f"[MEDIA] 卡片音频语音发送超时 #{mid}，改发文件")
+            try:
+                await bot.send(ev, "语音上传超时了，先把音频文件发你")
+                gid = int(getattr(ev, "group_id", 0) or 0)
+                if gid:
+                    await asyncio.wait_for(
+                        bot.call_api(
+                            "upload_group_file", group_id=gid,
+                            file=os.path.abspath(str(final)),
+                            name=Path(final).name),
+                        timeout=30)
+                return "语音上传超时，已改发音频文件。", True
+            except Exception as e2:
+                return f"（音频发送失败：{type(e2).__name__}: {e2}）", False
+        except Exception as e:
+            return f"（音频发送失败：{type(e).__name__}: {e}）", False
+    except Exception as e:
+        return f"（卡片音频处理失败：{type(e).__name__}: {e}）", False
+    finally:
+        try:
+            await vu.cleanup_dir(d)
+        except Exception:
+            pass
+
+
 async def _forward_detail(info: dict, bot) -> str:
     fid = str(info.get("forward_id") or info.get("file") or "")
     if not fid or bot is None:
@@ -288,6 +452,10 @@ async def run_task(task: dict, info: dict, bot) -> None:
             detail = await _video_detail(info)
         elif kind == "card":
             detail = await _card_detail(info)
+        elif kind == "card_audio":
+            detail, _sent = await _card_audio_repeat(info, bot, task)
+            if _sent:
+                media_tasks.mark_sent(tid)
         elif kind == "forward":
             detail = await _forward_detail(info, bot)
         elif kind == "repeat":

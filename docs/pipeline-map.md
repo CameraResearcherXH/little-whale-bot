@@ -72,19 +72,20 @@ flowchart TB
 
 ---
 
-## 3. 判读时机（ADR-013）
+## 3. 判读时机（ADR-038）
 
 ```text
 默认：她回完 → 段关闭 → 判读 → 写状态（晚一轮）
       → 下一条消息用新状态（正常情况只差一轮，可接受）
 
-快速通道（不走步进，直接钳）：这条是 @她/引用她 且命中强负面（辱骂/否定/威胁）
-      → v = min(v, −0.45)（只降不升），P ×1.5，标 provisional
-      → 正式判读正常步进，不额外惩罚
+快速通道：已删除（ADR-038，2026-11-25）。
+      不再按“@她/引用她 + 强负面词”直接钳 v；
+      没有她的 [[THINK]] 就不改心情。
 ```
 
 为什么不全同步判读：一次判读 1~3s，群聊延迟会被拉到 5s+，而且大部分消息不需要。
-为什么要有快速通道：否则会出现「刚被骂完还在笑」这种明显穿帮。
+为什么不再要快速通道：那是拿对方的话猜她的心情；现在由她自己的 `[[THINK]]` 判读解决，
+`mood.fast_guard` 线上无调用（只留作历史回归，见 DESIGN §8.1）。
 
 ---
 
@@ -198,6 +199,39 @@ TP=110 FP=6 TN=76 FN=0
 - 迁移：`scripts/archive_migrate.py`（幂等，不删源文件）；`/测函数 档案库 [迁移]`；
 - 没有 RAG 的部署照样有「近期记忆 + 个人档案库」，只是没有外部图书馆。
 
+### 4.4 当前补充（2026-12-04 晚）
+
+上面的 8 段图是基线；当前额外接线：
+
+```text
+v3 prompt：
+  记忆/图书馆/档案库默认不预装，主 LLM 按需 [[MEMORY]] / [[LIBRARY]] / [[ARCHIVE]]
+
+引用候选：
+  quote_candidate → anchor_score=0.90，只作提示，不替主 LLM 选
+
+工具候选：
+  tool_index.score_parts / rank_candidates
+  → TOOL_CTX["tool_candidates"]（top12）
+  → call_llm 追加「▍工具候选（只给分，不替你选）」
+  → 主 LLM 选；core 只留 send/stay_silent/ask_user
+
+鱼八股：
+  主回复定稿 → Qwen2.5-7B 打分 → 高分 → 主 LLM 返工一次
+  见 docs/bagu-guard.md
+
+trace：
+  reply_pipeline.trace["candidates"] = anchor/memory/library/meme/intent
+  TOOL_CTX["tool_outcomes"] = 工具执行结果
+```
+
+当前已知边界：
+
+```text
+心情/好感进工具选择：未接（先不做）
+Agent Flow v4：hybrid，不是全量
+```
+
 ---
 
 ## 5. 缺陷清单（v2，只列**还没修**的）
@@ -216,7 +250,7 @@ TP=110 FP=6 TN=76 FN=0
 | D10 | ⑦ | 引用/自动引用规则分散在三处 | 待修 | 收敛 `quote_selector` |
 | D11 | ⑦ | 语音/文件 ACK 超时判定不一致 | 待修 | 统一 `_is_ack_timeout` |
 | D12 | ⑧ | 同一件事写 **7 份**：`memory.db` 短期 / `dialogue` 原文 / `memory` 长期 / `recent_group_msgs` / `group_scene` / `conv_state` / `bond notes` | 待修 | memory 为唯一源，其余是视图 |
-| D13 | ⑧ | 判读慢一轮 | **已设计** | ADR-013 快速通道 |
+| D13 | ⑧ | 判读慢一轮 | **已废弃（ADR-038）** | 快速通道已删除；只由她的 `[[THINK]]` 判读 |
 | D14 | 全局 | 测试代码进生产（约 2200 行） | 待修 | 移出或加开关 |
 | D15 | 全局 | 插件读插件私有状态（vision_agent → chat） | 待修 | 抽公共接口 |
 | D16 | ⑧ | 好感/心情可刷满 | **已设计** | emotion §3.2/§8 |
@@ -242,7 +276,7 @@ TP=110 FP=6 TN=76 FN=0
 ```text
 P0 口径统一（不改行为）
 P1 收发件人归因（D21/D22）—— 它同时修「记错人」「引用错」「关系不动」
-P2 心情闭环（D13/D16/D17/D20）
+P2 心情闭环（D16/D17/D20；D13 已废弃）
 P3 关系衰减
 P4 检索 sqlite（D6/D7/D24/D25）
 P5 注意力（D9/D18）

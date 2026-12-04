@@ -33,7 +33,7 @@ _STOP = {
 _ALIAS = {
     "sing": "唱歌 点歌 来一首",
     "remember": "记住 记一下 帮我记",
-    "recall": "回忆 记忆 想起来 上次 之前",
+    "recall": "回忆 记忆 想起来 上次 之前 旧档 档案库 图书馆 网页",
     "vision_source": "图片出处 以图搜图 这图哪来的",
     "video_understand": "视频内容 看懂视频",
     "web_fetch": "网页 链接 搜索 查资料",
@@ -44,15 +44,18 @@ _ALIAS = {
     "lore_add": "设定 世界观 设定集",
     "sticker_save": "表情包 存表情 收藏表情",
     "daily_luck": "运势 抽签 运气 吉凶",
-    "girls_2d": "二次元图片 来张图 涩图",
-    "rollpig": "摇猪 骰子 随机数",
+    "girls_2d": "二次元图片 来张图 涩图 美少女",
+    "rollpig": "摇猪 小猪 抽小猪 猪猪 骰子 随机数",
     "steam_judge": "steam 游戏评测 值不值",
-    "petpet": "摸摸 摸头 拍一拍 揉一揉",
+    # 2026-12-04：用户说「给我p一张手枪图」时 petpet 完全没进候选 ——
+    # 别名里只有「摸摸/摸头」，模型根本没看到这个工具，只能回「P图我不会」。
+    "petpet": "摸摸 摸头 拍一拍 揉一揉 头像表情包 P图 做表情 表情包",
     "api_usage": "额度 用量 花费 token",
     "hash_decode": "哈希 md5 base64 解码 解密",
     "chat_switch": "安静 休息 别说话",
     "tarot_draw": "塔罗 塔罗牌 占卜 抽牌",
     "tarot_today": "今天塔罗 塔罗总结 今日塔罗 谁抽了塔罗",
+    "ask_user": "问一下 确认 选项 需要你选 等你回复",
 }
 
 # 触发词（×2）。
@@ -70,15 +73,19 @@ _KEYWORDS = {
     "lore_add": "设定 世界观 设定集 补充设定",
     "sticker_save": "表情 表情包 存 收藏",
     "daily_luck": "运势 抽签 运气 好运 吉凶",
-    "girls_2d": "图 图片 二次元 来一张",
-    "rollpig": "猪 摇 骰子 随机 转",
+    "girls_2d": "图 图片 二次元 来一张 美少女",
+    "rollpig": "猪 小猪 抽猪 摇 骰子 随机 转",
     "steam_judge": "steam 游戏 评测 好不好玩 值不值",
-    "petpet": "摸 拍 揉 头 贴贴",
+    # 2026-12-04：把 petpet 支持的 15 个动作全写进触发词。
+    # 「手枪」以前不在里面，用户要手枪图时它一分都拿不到。
+    "petpet": ("摸 拍 揉 头 贴贴 亲 抱 捏 戳 打拳 锤 砸 吸 顶 撕 丢 舔 追火车 "
+               "手枪 头像 表情 表情包 P图"),
     "api_usage": "额度 用量 花了 多少 token",
     "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
     "chat_switch": "安静 闭嘴 休息 别回",
     "tarot_draw": "塔罗 塔罗牌 占卜 抽一张 牌",
     "tarot_today": "塔罗 今天 今日 总结 抽了 谁",
+    "ask_user": "问 确认 选 要不要 行不行",
 }
 
 # kind → 加分工具（atmosphere 意图类型透传进工具检索）。
@@ -121,7 +128,8 @@ def _keywords_of(spec: dict) -> str:
 def _doc_words(spec: dict) -> set:
     fn = spec.get("function") or {}
     return words(str(fn.get("description") or "") + " "
-                 + _alias_of(spec) + " " + _keywords_of(spec))
+                 + _alias_of(spec) + " " + _keywords_of(spec) + " "
+                 + str(spec.get("_examples") or ""))
 
 
 def trigger_score(query: str, spec: dict) -> float:
@@ -171,20 +179,32 @@ def _ensure(corpus: list) -> dict:
     return _CACHE
 
 
+def score_parts(query: str, spec: dict, kind: str = "",
+                qw=None) -> dict:
+    """工具先验分的明细；只解释「为什么排前面」，不替模型做最终选择。"""
+    q = str(query or "").lower()
+    qw = words(q) if qw is None else qw
+    fn = spec.get("function") or {}
+    name = str(fn.get("name") or "")
+    trigger = trigger_score(query, spec)
+    desc = len(qw & words(fn.get("description") or ""))
+    kind_boost = (1.5 if (trigger + desc) > 0 and kind
+                  and name in _KIND_BOOST.get(kind, ()) else 0.0)
+    return {
+        "trigger": round(float(trigger), 3),
+        "desc": int(desc),
+        "kind_boost": round(float(kind_boost), 3),
+        "total": round(float(trigger + desc + kind_boost), 3),
+    }
+
+
 def _score(query: str, qw: set, spec: dict, kind: str) -> float:
     """别名词 ×3、触发词 ×2、描述词 ×1，意图 kind 再补一点。
 
     别名/触发词按「子串」命中（中文单字如 查/摸/唱 才有用），
     描述词用二元组求交（避免「一」「个」这类单字噪声）。
     """
-    fn = spec.get("function") or {}
-    name = str(fn.get("name") or "")
-    score = trigger_score(query, spec)
-    score += len(qw & words(fn.get("description") or ""))
-    # 只给「已经有词命中」的工具加分：没命中的保持 0，不靠 kind 把无关工具顶上来
-    if score > 0 and kind and name in _KIND_BOOST.get(kind, ()):
-        score += 1.5
-    return score
+    return float(score_parts(query, spec, kind, qw=qw)["total"])
 
 
 def search(items: list, query: str, kind: str = "",
@@ -212,3 +232,21 @@ def search(items: list, query: str, kind: str = "",
         return sorted(out, key=lambda it: (-it[2], it[0])), "idf"
     except Exception:
         return lex, "lex"
+
+
+def search_scored(items: list, query: str, kind: str = "",
+                  corpus=None) -> tuple:
+    """和 search 同序，但多带一份明细：[(原序, spec, 总分, detail)]。
+
+    只给调用方做候选解释/日志；最终用哪个工具仍由主 LLM 决定。
+    """
+    ranked, src = search(items, query, kind, corpus=corpus)
+    q = str(query or "").lower()
+    qw = words(q)
+    out = []
+    for i, s, sc in ranked:
+        p = score_parts(q, s, kind, qw=qw)
+        p["idf"] = round(max(0.0, float(sc) - float(p["total"])), 3)
+        p["total"] = round(float(sc), 3)
+        out.append((i, s, float(sc), p))
+    return out, src

@@ -995,6 +995,10 @@ def log_shift(delta: float, *, emotion: str = "", reason: str = "",
               src: str = "", mind: str = "", impact=None):
     """把一次心情波动追加到流水文件（复盘 / 峰值事件 / 安静建议都读它）。
 
+    ⚠️ `delta` 是**内口径 ×100**（外口径 0.025 → 2.5）。读流水的阈值
+       必须同口径：mood_drive / mood_impulse 用的是内口径，peak_event
+       会先 /100 换回外口径再比 MOOD_PEAK_MIN_DELTA。
+
     emotion 存**归一化**的固定词（机器读），她自己写的原话另存 label。
     `mind` 是判读模型推断的「她当时的心里话」——峰值事件要连这件事的
     心理活动一起给她看（用户 2026-11-20）。
@@ -1100,7 +1104,11 @@ def peak_event(session_key: str = "", *,
             # MOOD_SCOPE=global 时全机器人共用一个心情 → 不按会话过滤
             if MOOD_SCOPE != "global" and str(r.get("session") or "") != key:
                 continue
-            d = float(r.get("delta") or 0.0)
+            # ⚠️ 2026-12-03 单位对齐：mood_history 里的 delta 是**内口径 ×100**
+            #    （log_shift(dv*100)），而 MOOD_PEAK_MIN_DELTA=0.03 是外口径。
+            #    以前直接拿 2.5 去比 0.03 → 门槛等于没有，「防小事顶掉大事」失效。
+            #    这里先换回外口径再比，下游只用 delta 的正负，量纲变了不影响展示。
+            d = float(r.get("delta") or 0.0) / 100.0
             at = float(r.get("at") or 0.0)
         except Exception:
             continue

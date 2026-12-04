@@ -6,6 +6,9 @@
 
 > 这一页按「用户能感知到的能力」分类。想改参数看 [tuning.md](tuning.md)；
 > 想加插件看 [plugin-dev.md](plugin-dev.md)；算力机看 [node-compute.md](node-compute.md)。
+>
+> 2026-12-04：功能部署矩阵（本地 / node / 开关）见
+> [deployment-matrix.md](deployment-matrix.md) §4。
 
 ## 0. 技术栈
 

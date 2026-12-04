@@ -7,8 +7,10 @@
    有才注册工具；没有就只当普通 nonebot 插件，不暴露 skill。
 
 安全：
-- 工具默认 level=safe；confirm/owner 复用 services.napcat_tools 的分级语义。
-- 安装前静态扫描（subprocess/os.system/eval/exec/外联）由 CLI 做，不在这里执行。
+- 默认 TOOL_AUTO_DISCOVER=0，只注册 TOOL_TRUSTED_PLUGINS 里的目录；
+- 显式 TOOL_AUTO_DISCOVER=1 才扫描全部（高风险，仅开发机）；
+- 工具 permission 在 llm._run_tool_calls 里强制：safe/confirm/owner；
+- 安装前静态扫描（subprocess/os.system/eval/exec/外联）仍由 CLI 做。
 """
 import ast
 import importlib
@@ -26,6 +28,28 @@ except Exception:  # Python < 3.11
 ROOT = Path(__file__).resolve().parent.parent
 THIRD_DIR = ROOT / "plugins" / "third"
 STATE_FILE = Path(os.getenv("PLUGIN_STATE_FILE", "data/plugins.json"))
+
+
+def _cfg(key: str, default: str = "") -> str:
+    """os.environ 优先；NoneBot 自定义键可能只在 driver.config。"""
+    v = os.getenv(key)
+    if v is not None and str(v).strip() != "":
+        return str(v)
+    try:
+        import nonebot
+        v = getattr(nonebot.get_driver().config, key.lower(), None)
+        if v is not None and str(v).strip() != "":
+            return str(v)
+    except Exception:
+        pass
+    return default
+
+
+def _trust_config() -> tuple[bool, set[str]]:
+    auto = _cfg("TOOL_AUTO_DISCOVER", "0").strip().lower() in (
+        "1", "true", "yes", "on")
+    raw = _cfg("TOOL_TRUSTED_PLUGINS", "picsearch,tarot")
+    return auto, {x.strip() for x in raw.split(",") if x.strip()}
 
 
 def _load_state() -> dict:
@@ -135,31 +159,66 @@ def register_all() -> dict:
     stats = {"plugins": 0, "tools": 0, "skipped": []}
     try:
         from . import llm
+        from .tooling.manifest import load_plugin, to_openai_spec
     except Exception as e:
         return {"error": "%s: %s" % (type(e).__name__, e)}
+    _auto, _trusted = _trust_config()
     for e in scan():
         stats["plugins"] += 1
         if not e["enabled"]:
             stats["skipped"].append((e["dir"], "disabled"))
             continue
+        # 安全闸门：默认只信任显式清单；未信任的目录连 handler 都不 import。
+        if not _auto and e["dir"] not in _trusted:
+            stats["skipped"].append((e["dir"], "not_trusted"))
+            continue
+        # 安装/加载前静态扫描：eval/exec/os.system/pickle.loads 默认直接拒绝。
+        _ok, _blockers, _warns = audit_allowed(THIRD_DIR / e["dir"])
+        if not _ok:
+            _first = _blockers[0] if _blockers else ("", "")
+            stats["skipped"].append(
+                (e["dir"], "audit_blocked: %s（%s）" % _first))
+            continue
+        if _warns:
+            stats.setdefault("warnings", []).append(
+                (e["dir"], len(_warns), _warns[0][0]))
+        # v2 manifest：aliases/keywords/examples/when_to_use 会一起进工具索引。
+        try:
+            manifests = {m.name: m for m in load_plugin(THIRD_DIR / e["dir"])}
+        except Exception:
+            manifests = {}
         for t in e["tools"]:
             name = str(t.get("name") or "").strip()
             handler = _resolve(t.get("handler") or "")
             if not name or handler is None:
                 stats["skipped"].append((e["dir"], "tool 缺少 name/handler: %s" % name))
                 continue
-            spec = {
-                "type": "function",
-                "function": {
-                    "name": name,
-                    "description": str(t.get("description") or e["description"])[:200],
-                    "parameters": t.get("parameters") or {"type": "object", "properties": {}},
-                },
-            }
+            manifest = manifests.get(name)
+            if manifest is not None:
+                spec = to_openai_spec(manifest)
+                scope = tuple(manifest.scope)
+            else:
+                spec = {
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "description": str(t.get("description") or e["description"])[:200],
+                        "parameters": t.get("parameters") or {"type": "object", "properties": {}},
+                    },
+                }
+                scope = tuple(t.get("scope") or ("private", "group"))
             try:
                 llm.register_tool(spec, handler,
-                                  scope=tuple(t.get("scope") or ("private", "group")),
-                                  hold=bool(t.get("hold", True)))
+                                  scope=scope,
+                                  hold=bool(t.get("hold", True)),
+                                  manifest=manifest)
+                # 同步进 ToolRegistry：tools_for 的排序入口统一走 registry。
+                if manifest is not None:
+                    try:
+                        from .tooling.registry import registry as _tool_registry
+                        _tool_registry.register(manifest, replace=True)
+                    except Exception:
+                        pass
                 stats["tools"] += 1
             except Exception as ex:
                 stats["skipped"].append((e["dir"], "%s: %s" % (type(ex).__name__, ex)))
@@ -168,19 +227,83 @@ def register_all() -> dict:
 
 RISK_PATTERNS = (
     (r"\bsubprocess\b", "调用 subprocess"),
-    (r"\bos\.system\b", "调用 os.system"),
-    (r"\beval\s*\(", "使用 eval"),
-    (r"\bexec\s*\(", "使用 exec"),
+    (r"\bctypes\b", "调用 ctypes"),
+    (r"\bsocket\b", "直接使用 socket"),
     (r"https?://[^\s\"']+", "外联地址"),
 )
+BLOCK_PREFIX = "[BLOCK] "
+WARN_PREFIX = "[WARN] "
+# 这些是「一行就能拿 shell / 执行任意代码」的高危点，默认直接拒绝加载。
+# subprocess / 外联只告警：现有很多正常插件（steam_judger、petpet）确实要用。
+_CRITICAL_CALLS = {"eval", "exec"}
+_CRITICAL_ATTRS = {
+    ("os", "system"): "调用 os.system",
+    ("pickle", "loads"): "反序列化 pickle.loads",
+    ("marshal", "loads"): "反序列化 marshal.loads",
+}
+
+
+def _audit_mode() -> str:
+    """block=高危拒绝；warn=只告警（给排障/临时兼容用）。"""
+    try:
+        from core import tuning
+        v = tuning.raw("PLUGIN_AUDIT_MODE")
+    except Exception:
+        v = os.getenv("PLUGIN_AUDIT_MODE", "block")
+    return (str(v or "block")).strip().lower()
+
+
+def _critical_ast(f: Path) -> list:
+    """AST 扫高危调用；避免把 model.eval() 这种属性调用误判成 eval()。"""
+    out = []
+    try:
+        tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+    except Exception:
+        # 解析失败时退化成「前面不是点/标识符」的 eval/exec 正则。
+        try:
+            lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except Exception:
+            return out
+        for i, line in enumerate(lines, 1):
+            if re.search(r"(?<![.\w])(eval|exec)\s*\(", line):
+                out.append(("使用 %s" % re.search(
+                    r"(?<![.\w])(eval|exec)\s*\(", line).group(1),
+                    "%s:%d" % (f.name, i)))
+            if re.search(r"\bos\.system\s*\(", line):
+                out.append(("调用 os.system", "%s:%d" % (f.name, i)))
+        return out
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Name) and fn.id in _CRITICAL_CALLS:
+            out.append(("使用 %s" % fn.id,
+                        "%s:%d" % (f.name, getattr(node, "lineno", 0))))
+        elif isinstance(fn, ast.Attribute):
+            base = fn.value
+            if isinstance(base, ast.Name):
+                why = _CRITICAL_ATTRS.get((base.id, fn.attr))
+                if why:
+                    out.append((why, "%s:%d" % (
+                        f.name, getattr(node, "lineno", 0))))
+    return out
 
 
 def audit_plugin(path: Path) -> list:
-    """安装前静态扫描，返回 [(风险, 文件:行)]。"""
+    """安装/加载前静态扫描，返回 [(风险, 文件:行)]。
+
+    why 以 `[BLOCK]` 开头的是高危；`[WARN]` 开头的是需要人工确认但
+    不阻断（subprocess / 外联）。不执行插件代码。
+    """
     out = []
-    for f in Path(path).rglob("*.py"):
+    p = Path(path)
+    if not p.exists():
+        return out
+    for f in p.rglob("*.py"):
         if "__pycache__" in f.parts:
             continue
+        for why, where in _critical_ast(f):
+            out.append((BLOCK_PREFIX + why, where))
         try:
             lines = f.read_text(encoding="utf-8", errors="ignore").splitlines()
         except Exception:
@@ -188,8 +311,20 @@ def audit_plugin(path: Path) -> list:
         for i, line in enumerate(lines, 1):
             for pat, why in RISK_PATTERNS:
                 if re.search(pat, line):
-                    out.append((why, "%s:%d" % (f.name, i)))
+                    out.append((WARN_PREFIX + why, "%s:%d" % (f.name, i)))
     return out
+
+
+def audit_blockers(path: Path) -> list:
+    return [x for x in audit_plugin(path) if x[0].startswith(BLOCK_PREFIX)]
+
+
+def audit_allowed(path: Path) -> tuple[bool, list, list]:
+    """返回 (是否允许加载, blockers, warnings)。warn 模式不阻断。"""
+    findings = audit_plugin(path)
+    blockers = [x for x in findings if x[0].startswith(BLOCK_PREFIX)]
+    warnings = [x for x in findings if x[0].startswith(WARN_PREFIX)]
+    return (not blockers or _audit_mode() == "warn"), blockers, warnings
 
 
 def status_text() -> str:

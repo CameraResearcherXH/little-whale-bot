@@ -4158,7 +4158,10 @@ async def t_song():
     check(S, "带 ⭐ 的是在叫你" in _llmsrc, "提示词解释了上下文里的 ⭐")
     check(S, "多条用一条答完" in _llmsrc, "多条 @ 用一条答完")
     check(S, "(不想回复)" in _llmsrc, "保留不接话权")
-    check(S, "其他随心情" in _llmsrc, "接不接由心情/硬逻辑，不再长篇规则")
+    # 2026-12-03：提示词已从「其他随心情」改成「气氛块判不用接 → 默认 (不想回复)」，
+    #   旧断言一直红着；跟着当前措辞走。
+    check(S, "默认就是 (不想回复)" in _llmsrc,
+          "接不接由心情/硬逻辑，不再长篇规则")
     _tdsrc = (ROOT / "plugins" / "tool_dispatcher" / "__init__.py").read_text(
         encoding="utf-8", errors="ignore")
     check(S, 'task.get("type") == "probe"' in _tdsrc,

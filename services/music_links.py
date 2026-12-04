@@ -37,6 +37,25 @@ def detect(text: str) -> str:
     return ""
 
 
+# 文本里抠 URL：注意分享文案里常用 \xa0（不换行空格）夹着链接
+_URL_RE = re.compile(r"https?://[^\s\u3000\]\)\"'，。！？、；;]+", re.I)
+
+
+def first_music_link(text: str) -> str:
+    """从一段聊天文字里找出第一条音乐链接（网易云/QQ音乐/酷狗）。
+
+    2026-12-03 真机：老大直接发「《无名之花》: https://163cn.tv/bmn172Ay」，
+    模型只把歌名传给 sing → 网易云按歌名搜到同名不同歌（唱成《无名之辈》）。
+    入口层先把链接捞出来，就不依赖模型记不记得带 URL。
+    """
+    s = unquote(str(text or ""))
+    for m in _URL_RE.finditer(s):
+        u = m.group(0).rstrip(".,;!?)）】")
+        if detect(u):
+            return u
+    return ""
+
+
 def _fail(platform: str, error: str, title: str = "", singer: str = "") -> dict:
     return {"ok": False, "platform": platform, "url": "",
             "title": title, "singer": singer, "error": error}

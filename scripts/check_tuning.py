@@ -276,7 +276,22 @@ def main() -> int:
             if name not in local_loads and name not in global_attrs:
                 dead.append((rel, name, key))
 
-    ok = not (leftover or unknown or nodoc or noimport or fake or dead or stale)
+    # 6. 文档里的参数总数必须和 DEFAULTS 一致（防止 418/543/550 继续漂）
+    doc_bad = []
+    _docs = {
+        "docs/tuning.md": r"\*\*合计\*\*\s*\|\s*\*\*(\d+)\*\*",
+        "docs/README.md": r"全部可调参数\*\*（(\d+)\s*项",
+    }
+    for rel, pat in _docs.items():
+        p = ROOT / rel
+        if not p.exists():
+            continue
+        m = re.search(pat, p.read_text(encoding="utf-8", errors="ignore"))
+        if m and int(m.group(1)) != len(tuning.DEFAULTS):
+            doc_bad.append((rel, int(m.group(1))))
+
+    ok = not (leftover or unknown or nodoc or noimport or fake or dead
+              or stale or doc_bad)
     print("=" * 66)
     print("调参表检查  (%d 个参数，AST 模式)" % len(tuning.DEFAULTS))
     print("=" * 66)
@@ -322,6 +337,12 @@ def main() -> int:
     if stale:
         print("⚠️ 这些键已经接线了，请从 UNWIRED 里删掉：%s"
               % ", ".join(sorted(stale)[:20]))
+    if doc_bad:
+        print("❌ 文档参数总数和 DEFAULTS 不一致：")
+        for rel, n in doc_bad:
+            print("   %s 写 %s，实际 %s" % (rel, n, len(tuning.DEFAULTS)))
+    else:
+        print("✅ 文档参数总数与 DEFAULTS 一致")
     print("-" * 66)
     print("结论：%s" % ("PASS" if ok else "FAIL"))
     return 0 if ok or not args.strict else 1

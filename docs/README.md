@@ -11,6 +11,7 @@
 |---|---|
 | [../README.md](../README.md) | 项目简介、快速开始、常用命令 |
 | [deployment.md](deployment.md) | **部署指南**：Docker / NapCat / `.env` / 验证 / 排错 |
+| [deployment-matrix.md](deployment-matrix.md) | **部署总表**：NapCat / SnowLuma、本地 RAG / node RAG、功能矩阵、小模型脚本、部署脚本 |
 | [deploy-local.md](deploy-local.md) | **本地部署一条龙**：三种形态、能力开关、小模型/RAG、本地画图翻唱语音、三方 cookie |
 | [deploy-with-ide.md](deploy-with-ide.md) | 把部署交给 IDE 助手的提示词、命令清单、验收标准 |
 | [webui.md](webui.md) | **自己的 WebUI**：概览/人格/模型开关/记忆/档案/表情/用量/插件/日志 |
@@ -29,6 +30,11 @@
 | 文档 | 说明 |
 |---|---|
 | **[DESIGN.md](DESIGN.md)** | **设计主文档**：一张脊柱图 + 决策记录 + 术语 + 文档索引（从这里进） |
+| [agent-flow-v4-design.md](agent-flow-v4-design.md) | **Agent Flow v4**：原 8 段流水线 + Qoder 契约；ReplySession / ContextBuilder / ToolRegistry / 子 agent / 风格与梗的 LLM 决策 / 多聊天平台适配 / 插件工具协议 / Node-Local 双栈 |
+| [bagu-guard.md](bagu-guard.md) | **鱼八股最终打分 / 返工**：Qwen2.5-7B「女人，」探针、阈值、trace、返工边界 |
+| [releases/2026-12-04.md](releases/2026-12-04.md) | **2026-12-04 版本说明**：鱼八股、工具候选分、core 收缩、部署文档 |
+| [block-routing-report-20261204.md](block-routing-report-20261204.md) | **块级路由实测**：15 类入口 + 14 个流水线块的 PASS/SKIP/FAIL |
+| [style-packs-design.md](style-packs-design.md) | 风格两池、候选菜单、白月光借风格 |
 | [understanding-layer-design.md](understanding-layer-design.md) | 理解层 Gloss：谐音/错字怎么注解、检索扩召回、认人、旁白式回复 |
 | [token-quota-design.md](token-quota-design.md) | 全局/按群/按人的 token 日额度（默认 100w）、归因、到顶只通知主人 |
 | [addressing-design.md](addressing-design.md) | 收发件人：谁 → 谁、置信度、归因/关系/社交图 |
@@ -95,10 +101,53 @@
 | 文档 | 说明 |
 |---|---|
 | [tuning-guide.md](tuning-guide.md) | **调参手册**：按症状查改哪个键、安全范围、别碰什么 |
-| [tuning.md](tuning.md) | **全部可调参数**（418 项，自动生成；改 `core/tuning.py`） |
+| [tuning.md](tuning.md) | **全部可调参数**（550 项，自动生成；改 `core/tuning.py`） |
 | [third-party-audit.md](archive/third-party-audit.md) | 第三方插件清单（上游 / 许可证 / 是否修改） |
 | [CREDITS.md](CREDITS.md) | 思路参考与开源依赖（MaiBot / SillyTavern / maimai…） |
 | [../THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | 第三方插件声明 |
+
+## 历史 / 审计 / 验证
+
+> 这一组是历史记录/一次性审计/验证报告，不是现行设计；主文档仍以 `DESIGN.md` 为准。
+
+| 文档 | 说明 |
+|---|---|
+| [affect-and-response-design.md](affect-and-response-design.md) | 历史 / 审计 / 验证记录 |
+| [agentic-rag-20261201.md](agentic-rag-20261201.md) | 历史 / 审计 / 验证记录 |
+| [backlog-20261202.md](backlog-20261202.md) | 待办 / 已知问题 |
+| [design-audit-response-20261127.md](design-audit-response-20261127.md) | 历史 / 审计 / 验证记录 |
+| [design-audit-response-20261127b.md](design-audit-response-20261127b.md) | 历史 / 审计 / 验证记录 |
+| [design-consistency-audit-20261126.md](design-consistency-audit-20261126.md) | 历史 / 审计 / 验证记录 |
+| [doc-vs-code-20261125.md](doc-vs-code-20261125.md) | 历史 / 审计 / 验证记录 |
+| [emotion-annotation-review-20261125.md](emotion-annotation-review-20261125.md) | 历史 / 审计 / 验证记录 |
+| [emotion-labeling-guide.md](emotion-labeling-guide.md) | 历史 / 审计 / 验证记录 |
+| [feature-expectation-audit-20261128.md](feature-expectation-audit-20261128.md) | 历史 / 审计 / 验证记录 |
+| [feature-notes-20261130.md](feature-notes-20261130.md) | 历史 / 审计 / 验证记录 |
+| [identity-preprocess-plan-20261128.md](identity-preprocess-plan-20261128.md) | 历史 / 审计 / 验证记录 |
+| [intent-mood-gate-audit-20261201.md](intent-mood-gate-audit-20261201.md) | 历史 / 审计 / 验证记录 |
+| [legacy-issues-20261128.md](legacy-issues-20261128.md) | 历史 / 审计 / 验证记录 |
+| [memewiki-20-eval.md](memewiki-20-eval.md) | 历史 / 审计 / 验证记录 |
+| [memewiki.md](memewiki.md) | 历史 / 审计 / 验证记录 |
+| [memory-recall-redesign-20261201.md](memory-recall-redesign-20261201.md) | 历史 / 审计 / 验证记录 |
+| [mixed-rvc.md](mixed-rvc.md) | 历史 / 审计 / 验证记录 |
+| [mood-judge-audit-20261125.md](mood-judge-audit-20261125.md) | 历史 / 审计 / 验证记录 |
+| [mood-source-audit-20261125.md](mood-source-audit-20261125.md) | 历史 / 审计 / 验证记录 |
+| [napcat-log-check-20261127.md](napcat-log-check-20261127.md) | 历史 / 审计 / 验证记录 |
+| [onboarding-and-migration.md](onboarding-and-migration.md) | 历史 / 审计 / 验证记录 |
+| [overall-design-20261128.md](overall-design-20261128.md) | 历史 / 审计 / 验证记录 |
+| [pipeline-overview-20261201.md](pipeline-overview-20261201.md) | 历史 / 审计 / 验证记录 |
+| [rag-pipeline-redesign-20261201.md](rag-pipeline-redesign-20261201.md) | 历史 / 审计 / 验证记录 |
+| [reply-audit-20261127.md](reply-audit-20261127.md) | 历史 / 审计 / 验证记录 |
+| [retrieval-memory-audit-20261126.md](retrieval-memory-audit-20261126.md) | 历史 / 审计 / 验证记录 |
+| [retrieval-profile-audit-20261125.md](retrieval-profile-audit-20261125.md) | 历史 / 审计 / 验证记录 |
+| [review-triage-20261125.md](review-triage-20261125.md) | 历史 / 审计 / 验证记录 |
+| [tag-audit-20261127.md](tag-audit-20261127.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261125-affinity-pipeline.md](verification-report-20261125-affinity-pipeline.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261125-mood-source.md](verification-report-20261125-mood-source.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261125-p17.md](verification-report-20261125-p17.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261125.md](verification-report-20261125.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261127.md](verification-report-20261127.md) | 历史 / 审计 / 验证记录 |
+| [verification-report-20261204-tarot-shadow.md](verification-report-20261204-tarot-shadow.md) | 历史 / 审计 / 验证记录 |
 
 ## 常用自检
 
@@ -106,6 +155,7 @@
 python3 scripts/verify_all.py --quick   # 静态检查 + 单测
 python3 scripts/verify_all.py --full    # 再加全链路自测
 python3 scripts/check_tuning.py --strict            # 参数真接线（AST）
+python3 scripts/check_docs_index.py                 # docs/*.md 都已登记
 python3 scripts/check_design_docs.py --runtime --strict  # 文档↔常量 + 运行时接线
 python3 scripts/audit_features.py --strict
 md5sum -c --quiet deploy_manifest.txt   # 与部署清单一致

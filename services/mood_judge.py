@@ -307,7 +307,14 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
         "你是群聊事实判读员，不聊天、不评价，只做标注。",
         "任务：先判断【要回的这一句】在接哪句、到底在说什么，再压成一句事实。",
         "规则：",
+        "· 如果【要回的这一句】带〔引用〕，【引用锚点】是高分候选；"
+        "正文明显在说别的时以正文为准，窗口里其他线程只是背景。",
+        "· 当前句和【引用锚点】有明显错字/同音字时，按引用锚点的原词理解；"
+        "例：引用是「高端私活」，当前打成「高端死活」→ 按「私活」摘要，不要接成死亡/冥币。",
         "· 结合【最近聊天】里的指代/省略，不要只看字面；",
+        "· 【要回的这一句】是当前要处理的新消息，摘要先写它（30 字内）；"
+        "如果前文还有必要背景，用「｜之前的事：…」附在后面（20 字内）；"
+        "当前句在前、之前的事在后，不要反过来；",
         "· 数字/量词按字面保留：写「他说自己 192」就够了，"
         "不要自己补成「192 关 / 192 级 / 192 分」；拿不准单位就写「（没说是什么）」；",
         "· 如果【要回的这一句】是 [图片]/[表情]/[视频] 或几乎没有文字，"
@@ -328,6 +335,14 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
         lines.append("【最近聊天（最后一条最新）】")
         lines.extend(f"{i}. {x}" for i, x in enumerate(ctx, 1))
         lines.append("")
+    try:
+        from .context.anchor import quote_candidate
+        _qc = quote_candidate(t)
+    except Exception:
+        _qc = {}
+    if _qc.get("text"):
+        lines.append(f"【引用锚点｜score={float(_qc.get('score') or 0):.2f}】"
+                     f"{_qc['text'][:140]}")
     lines.append(f"【要回的这一句】{speaker or '对方'}：{t[:400]}")
     prompt = "\n".join(lines)
     payload = {
@@ -341,6 +356,7 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
         "temperature": 0.2,
         **_call_tokens("judge", 90),
     }
+    _t0 = time.monotonic()
     try:
         import httpx
         async with httpx.AsyncClient(timeout=min(6.0, TIMEOUT)) as c:
@@ -365,6 +381,12 @@ async def summarize(text: str, session_key: str = "", ctx_lines=None,
             if len(_SUM_CACHE) > 500:
                 for k in list(_SUM_CACHE)[:100]:
                     _SUM_CACHE.pop(k, None)
+        try:
+            from . import agent_trace
+            agent_trace.dump("summarize", session_key, MODEL or "deepseek-chat",
+                             prompt, txt[:120], ms=(time.monotonic() - _t0) * 1000)
+        except Exception:
+            pass
         return txt[:120]
     except Exception as e:
         logger.debug(f"[MOOD-JUDGE] 摘要失败: {type(e).__name__}: {e}")

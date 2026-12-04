@@ -99,9 +99,29 @@ def dialogue_to_text(path: Path, *, partition: str = "dialogue",
         print(f"  读失败 {path}: {e}")
     before = len(lines)
     lines, dup = dedup_lines(lines, enabled=dedup)
+    try:
+        _mtime = path.stat().st_mtime
+    except Exception:
+        _mtime = 0.0
+    try:
+        # 文件名带日期（2026-11-01.jsonl）时以文件名为准；否则退回 mtime
+        _day_ts = _day_of(path)
+    except Exception:
+        _day_ts = _mtime
+    _event = (time.strftime("%Y-%m-%d", time.localtime(_day_ts))
+              if _day_ts else "unknown")
+    _fetched = time.strftime("%Y-%m-%d %H:%M:%S")
+    _time_src = ("line_ts" if re.search(r"\d{4}-\d{2}-\d{2}", path.stem)
+                 else "file_mtime")
+    # 2026-12-03 用户：搜索/外部内容入库必须带时间。
+    #   事件时间（event_at）和抓取时间（fetched_at）分开；
+    #   行内还有逐条 `YYYY-MM-DD HH:MM 谁: 内容`，RAG 检索时能看出新旧。
     header = (f"# partition: {partition}\n"
               f"# source: {path.name}\n"
-              f"# generated_at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+              f"# event_at: {_event}\n"
+              f"# fetched_at: {_fetched}\n"
+              f"# time_source: {_time_src}\n"
+              f"# generated_at: {_fetched}\n"
               f"# lines: {len(lines)}\n\n")
     return header + "\n".join(lines), {"lines": len(lines), "dup": dup,
                                       "raw_lines": before}

@@ -423,7 +423,70 @@ generate-on-budget：top5（≤500 token）导出 replay，交给 eval_replay.py
 
 ---
 
-## 10. 明确不做
+## 10. 检索词：短关键词，不传整份 prompt（2026-12-03）
+
+用户原话：
+
+> 「我们上下文满是大多数给 llm api 用的……给 rag 检索用是更精简的关键字内容啊。
+> 大不了让角色扮演总结一下，认为怎么总结后给 RAG 的 qwen 做关键词管线
+> 可以得到优质内容。肯定不能原 prompt 给 qwen 啊，那都 16k 上下文了。」
+
+实现：`services/rag_query.py`
+
+```text
+compact(text, summary, hints, max_chars=60)
+  ① 意图层 queries（memory/library/web）已经是短词 → 直接用；
+  ② 总结 → 切句 + 去停用词（保留「不」等否定词）；
+  ③ 原文 → 去标签/URL/引号 → 切句 → 去停用词 → 取前几段。
+```
+
+- `reply_pipeline` 的记忆/图书馆/档案库都用它生成 query；
+- **不把** `persona` / `PIPELINE` / 标签 / 16k 上下文传给 RAG；
+- 上限 `RAG_QUERY_MAX_CHARS=60`；
+- 验收：`/测函数 检索` 看 `记忆 query` / `图书馆 seed`，应是短词而不是整段。
+- 记忆块每行加 `[记忆]` 标签（2026-12-03），让模型分清「检索到的旧事」和当前现场；
+  语气候选加 `[候选]` / `[语义]` 标签，见 [style-packs-design.md](style-packs-design.md)。
+
+---
+
+## 11. 入库必须带时间（2026-12-03）
+
+用户原话：
+
+> 「搜索的内容入库要加上时间，要不然比如实时内容。比如说某某天火山爆发，
+> 没记日子的时候一检索到这个关键字地点就说火山爆发话题肯定不好。」
+
+所以任何**外部/搜索内容**入库，必须带「时间三件套」：
+
+```json
+{
+  "text": "……",
+  "event_at": "2026-11-20",          // 事件发生时间；来源没给就 null
+  "fetched_at": "2026-12-03 17:00",  // 我们抓取的时间
+  "time_source": "source_published | line_ts | file_mtime | unknown",
+  "source_url": "https://…"
+}
+```
+
+规则：
+
+- `event_at` 和 `fetched_at` **分开**，不能拿抓取时间冒充事件时间；
+- 搜索：Tavily `published_date` / Serper `date`；没有就渲染
+  「事件时间：来源未给（只知道抓取时间，别当成现在发生）」；
+- 图书馆同步：文件头写 `# event_at / # fetched_at / # time_source`，
+  行内保留逐条 `YYYY-MM-DD HH:MM`；
+- prompt 里：没标事件时间的旧事/资料，明确写「不要当成现在发生」；
+- 反例：搜到「某地火山爆发」但没日期 → 不能接成「今天火山爆发了」。
+
+实现：
+
+- `services/web_search.py::render_response()`：每条结果带事件时间/抓取时间；
+- `scripts/library_sync.py::dialogue_to_text()`：文件头带三件套；
+- `services/llm.py::_recall_header()`：RAG 参考块加时间警示。
+
+---
+
+## 12. 明确不做
 
 - **不把个人记忆 / `data/dialogue` 塞进图书馆 RAG**（2026-11-26 用户定边界）：
   记忆 = 本地 sqlite（按人/时间/情绪/标签，30 天内够用）；图书馆 = 外部语料/久远归档。

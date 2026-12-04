@@ -5,6 +5,10 @@
 > - `rag-pipeline-redesign-20261201.md`（四路 RAG 分工）
 >
 > 本文只回答两件事：**数据怎么流**、**最后拼成什么样**。
+>
+> **2026-12-03 更新**：风格检索已接线（`style_vault.samples` + 新增
+> `style_packs` 两池），下文「风格检索：无 / 只写不读」是 2026-12-01 的旧快照；
+> 现行设计见 [style-packs-design.md](style-packs-design.md)。
 
 ---
 

@@ -105,6 +105,8 @@ def find(members: list, query: str, limit: int = 5) -> list:
     找不到返回空列表。
     """
     q = str(query or "").strip().lstrip("@＠").strip()
+    # 模型常把群聊标签写成「@QQ4966」→ 先剥掉 QQ 前缀再按尾号/名字找
+    q = re.sub(r"^QQ\s*(?=\d)", "", q, flags=re.IGNORECASE).strip()
     if not q:
         return []
     if re.match(r"^\d{5,12}$", q):
@@ -126,6 +128,18 @@ def find(members: list, query: str, limit: int = 5) -> list:
     hit = exact or prefix or sub
     if hit:
         return hit[:limit]
+
+    # 3.5) 3~4 位尾号（2026-12-03）：群聊标签就是「名字(4966)」，模型会把
+    #      尾号当 QQ 号传进来。只认**唯一**命中 —— 同尾号多人时宁可找不到，
+    #      也不 @ 错人（本模块第一原则）。
+    if re.fullmatch(r"\d{3,4}", q):
+        tail = [m for m in (members or [])
+                if str(m.get("user_id") or "").endswith(q)]
+        if len(tail) == 1:
+            return tail[:limit]
+        if len(tail) > 1:
+            logger.info(f"[ROSTER] 尾号 {q} 命中 {len(tail)} 人，不猜")
+        return []
 
     # 4) 同音兜底（2026-12-02）：小京鱼 → 小鲸鱼。
     #    只在**前三档全空**时才走，且**必须唯一** —— 同音重名一律不认，

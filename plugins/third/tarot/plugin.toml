@@ -17,7 +17,7 @@ level = "safe"
 handler = "services.tarot_tool:draw"
 scope = ["private", "group"]
 hold = true
-parameters = { type = "object", properties = { qq = { type = "string", description = "抽给谁（QQ 号）。用户 @ 某人 时填那个人的 QQ；省略 = 当前说话人" } } }
+parameters = { type = "object", properties = { qq = { type = "string", description = "抽给谁：**完整 QQ 号**或群里能对上的名字（如「白饭团子」）。用户 @ 某人 时填那个人的 QQ；省略 = 当前说话人。⚠️ 不要填 4 位尾号（如 4966），那只是群聊标签的缩写，不是 QQ 号" } } }
 
 [[tools]]
 name = "tarot_today"

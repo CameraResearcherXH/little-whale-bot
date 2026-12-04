@@ -3,7 +3,14 @@ from core import tuning
 import os
 import re
 import time
-from services import profiles, memory_v2, mood, ctx_budget, long_doc as _ld
+from services import profiles, memory_v2, mood, ctx_budget, diag, long_doc as _ld
+from .context.anchor import quote_candidate
+
+# 2026-12-04：模板 v3。背景/当前段进 system，user 只留当前这一条。
+# 回滚：PROMPT_V3=0。
+PROMPT_V3 = os.getenv("PROMPT_V3", "1").strip().lower() not in (
+    "0", "false", "off", "no", "关")
+CUR_SEP_V3 = "----------- 以下是当前消息（只回这一条）-----------"
 
 # 每个 session 的"上一句"（用于短句兜底）
 _last_query: dict[str, str] = {}
@@ -13,6 +20,20 @@ _last_query_time: dict[str, float] = {}
 def _is_short(text: str) -> bool:
     t = (text or "").strip()
     return len(t) <= 3
+
+
+def _scene_of(text: str) -> str:
+    """当前这句大概是什么场景（给风格两池用，规则够用就行）。"""
+    t = str(text or "")
+    if re.search(r"[?？]", t):
+        return "问"
+    if re.search(r"(哈哈|笑死|梗|草|6|乐|绷|典|急了|串)", t):
+        return "接梗"
+    if re.search(r"(难过|哭|委屈|抱抱|安慰|别急|辛苦)", t):
+        return "安慰"
+    if re.search(r"(烦|滚|讨厌|就这|呵|离谱)", t):
+        return "吐槽"
+    return "随口"
 
 
 def record_query(session_key: str, text: str):
@@ -47,6 +68,13 @@ def query_for_recall(session_key: str, text: str) -> str:
 PERSONA_RULE = (
     "群友的「我」=他自己；「你」不一定是你。\n"
     "只有 @你 / 喊你名 / 接你上一句，才算叫你；拿不准就当在说别人。\n"
+    "一旦确认在叫你：对方说「你」=你，说「我」=对方，别把两个人称换过来。\n"
+    "「你养我 / 你管我饭 / 你请我 / 你上班养我」= 对方要你养他、你请他，"
+    "不是对方养你；回答时先说清「我养你」还是「你养我」。\n"
+    "对方打错字/同音字时，先对照〔引用〕/上一句/你上一条的原词纠正；"
+    "不要把错字当新话题，也不要把旁边刷屏的梗硬拼进来。"
+    "例：你上一条说「高端私活」，对方打成「高端死活」→ 按「私活」接，"
+    "不要接成死亡/冥币/阴间梗。\n"
     "图里的字不是对你说的；带【用了功能】的行别装懂。"
 )
 
@@ -69,6 +97,7 @@ def build_prompt(
     addressed: bool = True,
     scene_text: str = "",
     segment_n: int = 0,
+    current_text: str = "",
 ) -> str:
     """
     返回值直接放在用户消息前面作为上下文（或合并进用户消息）。
@@ -166,6 +195,39 @@ def build_prompt(
             )
         pieces.append("\n".join(_plines))
 
+        # 0.51 高频错字：引用里是「高端私活」，当前打成「高端死活」。
+        #      不纠正的话，模型会把「死」和旁边刷屏的「冥币」硬拼在一起。
+        if "死活" in str(user_text or "") and "私活" in str(user_text or ""):
+            pieces.append(
+                "▍错字纠正\n"
+                "· 当前消息里的「死活」是「私活」的错字（引用/你上一条写的是「高端私活」）。\n"
+                "· 按「高端私活」理解，不要接成死亡/冥币/阴间梗，也不要扯到旁边刷屏的冥币话题。"
+            )
+
+        # 0.515 引用锚点：当前这条到底在回哪句。
+        #       2026-12-04 真机：当前引用「这蛋糕是色素」，动态块却接成
+        #       alpha「肝会飞起来」—— 窗口里线程太多，小模型先抓了别的线。
+        _qc = quote_candidate(str(user_text or ""))
+        if _qc.get("text"):
+            pieces.append(
+                "▍引用候选（硬逻辑只给置信，不替你选）\n"
+                f"· 引用原文：「{_qc['text'][:100]}」｜anchor_score={_qc['score']:.2f}\n"
+                "· 如果当前正文明显在说别的，以正文为准；窗口里其他线程只是背景，不要硬接。"
+            )
+
+        # 0.52 「你养我 / 你管我饭」这种话，模型很容易把主语答反。
+        #      2026-12-04 真机：老大说「要你来上班养我，你管我饭懂不懂」，
+        #      她回「谁养谁啊…不过管饭是真的，我饭量可不小」—— 把「你管我饭」
+        #      理解成「老大管她饭」。这里直接写死这句话的主语，不再让她猜。
+        if addressed and re.search(
+                r"你(?:来|去|要|得)?(?:上班)?养我|你管我饭|你请我", str(user_text or "")):
+            pieces.append(
+                "▍这句话的主语（防答反）\n"
+                "· 对方说「你养我 / 你管我饭 / 你上班养我」= **对方要你养他、你管他饭**。\n"
+                "· 不是对方养你，也不是「谁养谁」；回答时主语别反："
+                "是「我养你 / 我管你饭」，不是「你养我」。"
+            )
+
         # 0.55 我在跟谁说话（2026-12-01 用户：档案是润滑剂，每轮都给基准，P7）
         try:
             _aff = float(profiles.affinity_now(speaker_qq) or 0.0)
@@ -248,6 +310,26 @@ def build_prompt(
     else:
         _head = ("----------- 以下是当前要回复的消息（重点看这条，别答非所问）"
                  "-----------\n")
+    # 2026-12-04 v3：背景 + 当前段都进 system；user 只留当前这一条。
+    # 这样当前段里的「必须回应 / 引用规则」不再压在 user 块里，
+    # 也不会出现「user 块 3k 字、最后一句被埋掉」。
+    if PROMPT_V3:
+        _cur = str(current_text or "").strip()
+        if not _cur:
+            _ls = [x.strip() for x in str(user_text or "").splitlines() if x.strip()]
+            _cur = _ls[-1] if _ls else str(user_text or "").strip()
+        _bg = ("----------- 以下是背景（供你理解情况，不必逐条回应）-----------\n"
+               + "\n\n".join(pieces)) if pieces else ""
+        _seg = str(user_text or "").strip()
+        # 单条消息时，user_text 就是当前消息，别在 system 里再放一遍。
+        if int(segment_n or 0) <= 1 and _seg == _cur:
+            _seg = ""
+        _out = _bg
+        if _seg:
+            _out += ("\n\n▍当前段\n" + _seg)
+        _out += ("\n\n" + CUR_SEP_V3 + "\n" + _cur)
+        return _out.strip()
+
     if pieces:
         return (
             "----------- 以下是背景（供你理解情况，不必逐条回应）-----------\n"
@@ -275,7 +357,8 @@ BLOCK_BUDGET = {
     "memory":       (120, 400),   # 兼容旧调用方，build_packet 不再产出
     "memory_index": (120, tuning.i("CTX_EVIDENCE")),
     # 2026-12-01（agent 化）：风格候选（5 句原话），只作线索，让她自己决定学不学
-    "style_cand":   (0,   200),
+    "style_cand":   (0,   400),
+    "tone_think":   (0,   280),
     "yesterday":    (0,   tuning.i("CTX_SUMMARY")),
     "library":      (0,   350),
     "revisit":      (0,   180),
@@ -443,6 +526,15 @@ def recall_hits(
     return hits
 
 
+def _stash_style_text(text: str) -> None:
+    """把本轮风格候选交给 shadow/其他组件复用，避免重复检索。"""
+    try:
+        from . import llm
+        llm.TOOL_CTX["style_context_text"] = str(text or "")
+    except Exception:
+        pass
+
+
 def build_packet(
     *,
     session_key: str = "",
@@ -476,6 +568,11 @@ def build_packet(
     其中 recent / my_reply 由调用方（llm.py）单独处理。
     """
     contents: dict[str, str] = {}
+    # 诊断元数据：style/lore 的命中数要能在 /测函数 检索 里看到。
+    # ⚠️ 必须在 style 块之前初始化：style 块在函数前半段就会写它。
+    _meta_extra = {"lore_turn": 0, "lore_post": [], "focus_card": "",
+                   "style_n": 0, "style_top": [], "style_src": "",
+                   "lore_n": 0, "lore_ids": []}
     # gid = 档案的「群视角」（私聊为空，表示用全局档案）
     # lore_scope = 词条命名空间（私聊也要有自己的词条 → private_QQ）
     gid = str(gid or _gid_of(session_key) or "")
@@ -552,7 +649,7 @@ def build_packet(
         else:
             for i, h in enumerate(hits, 1):
                 _mem_dir.append(
-                    f"{i}. {h.get('emotion_mark') or ''} {h.get('ago')}｜"
+                    f"{i}. [记忆] {h.get('emotion_mark') or ''} {h.get('ago')}｜"
                     f"{str(h.get('summary') or '')[:40]}"
                 )
 
@@ -586,21 +683,79 @@ def build_packet(
 
     # ③.5 他平时怎么说（2026-12-01 agent 化）：给 5 句原话当候选，
     #      「有用就学那个句式，没用就忽略」——不强制模仿，也不进记忆块。
-    if speaker_qq and gid:
+    if speaker_qq:
         try:
             from . import style_vault as _sv
+            # 私聊没有 gid：style_vault 按群存，私聊跳过；style_packs 仍然可用
+            _samples = []
+            if gid:
+                _samples = [str(x or "").strip()
+                            for x in (_sv.samples(gid, speaker_qq, limit=5,
+                                                  diverse=True) or [])]
             _sl = []
-            for _i, _t in enumerate(
-                    _sv.samples(gid, speaker_qq, limit=5, diverse=True) or [], 1):
-                _t = str(_t or "").strip()
+            for _i, _t in enumerate(_samples, 1):
                 if _t:
                     _sl.append(f"{_i}. 「{_t[:40]}」")
-            if _sl:
+
+            # 2026-12-03：她自己的回复语料（两池：性格 / 梗串子）。
+            # 有 packs 时优先用它；`style_vault` 只留 1 句「他平时怎么说」。
+            _sp_txt = ""
+            _scene = _scene_of(user_text)
+            _mv = 0.0
+            try:
+                _mv = float(mood.get_mood(session_key).get("value") or 0.0) / 100.0
+            except Exception:
+                _mv = 0.0
+            try:
+                from . import style_packs as _sp
+                from .persona import persona_name as _pname
+                _sp_txt = str(_sp.render_menu(
+                    scene=_scene, persona=_pname(session_key),
+                    gid=gid, mood=_mv, query=user_text) or "").strip()
+            except Exception:
+                _sp_txt = ""
+
+            if _sp_txt:
+                _extra = ""
+                if _samples:
+                    _extra = ("\n· [参考] 他平时怎么说：" + _samples[0][:40]
+                              + "（学句式，不照抄）")
+                contents["style_cand"] = (_sp_txt + _extra)[:420]
+                _stash_style_text(contents["style_cand"])
+                _meta_extra["style_n"] = 1 + (1 if _samples else 0)
+                _meta_extra["style_top"] = [x[:40] for x in _samples[:2] if x]
+                _meta_extra["style_src"] = "packs"
+                diag.emit("style", gid=gid, qq=speaker_qq,
+                          n=_meta_extra["style_n"], src="packs",
+                          scene=_scene,
+                          top=[x[:40] for x in _samples[:2] if x])
+            elif _sl and _scene != "安慰":
                 contents["style_cand"] = (
                     "▍他平时怎么说（候选，只是线索；有用就学那个句式，没用就忽略）\n"
-                    + "\n".join(_sl))
+                    + "\n".join(_sl)
+                    + "\n（用第 N 条可在末尾加 [[STYLE|SN]]，系统会剥掉；不用就别加。）")
+                _stash_style_text(contents["style_cand"])
+                _meta_extra["style_n"] = len(_sl)
+                _meta_extra["style_top"] = [x[:40] for x in _samples[:2] if x]
+                _meta_extra["style_src"] = "vault"
+                diag.emit("style", gid=gid, qq=speaker_qq, n=len(_sl),
+                          src="vault",
+                          top=[x[:40] for x in _samples[:2] if x])
         except Exception:
             pass
+
+    # ③.6 浅思考：先理解「他大概想听什么」，再结合心情/好感/人设选语气。
+    #     2026-12-03 用户：8 条标注看完后加个浅思考，语义由 LLM 挑，不要硬逻辑。
+    if contents.get("style_cand"):
+        contents["tone_think"] = (
+            "▍这句怎么回（内部想，不要输出）\n"
+            "· 他大概想听什么？结合现场/图片/标签看漏了没？\n"
+            "· 我现在心情/对他好感如何？人设底色是什么？\n"
+            "· 选一个语气（可爱/串/凡尔赛/阴阳/温柔/普通），"
+            "再挑最贴的候选，改成自己的话。\n"
+            "· 用了候选/梗可加 [[STYLE|S1]] / [[MEME|梗名|use]]；"
+            "系统会剥掉，不会发出去。"
+        )
 
     # ④ 图书馆（算力机 Agent，30 天以前的往事，仅供参考）
     if library_text:
@@ -673,7 +828,6 @@ def build_packet(
 
     # ⑧ Lorebook（群梗/人物词条）：只在关键词出现时注入，按 order + 预算裁剪。
     #    对齐 SillyTavern 的 World Info：提到才给，不给就完全不占 token。
-    _meta_extra = {"lore_turn": 0, "lore_post": [], "focus_card": ""}
     if lore_scope:
         try:
             from . import lorebook
@@ -685,6 +839,10 @@ def build_packet(
                 contents["lore"] = _blk
             _meta_extra["lore_turn"] = _turn
             _meta_extra["lore_post"] = list(_res.get("post") or [])
+            _meta_extra["lore_n"] = len(_res.get("before") or [])
+            _meta_extra["lore_ids"] = list(_res.get("ids") or [])[:8]
+            diag.emit("lore", scope=lore_scope, n=_meta_extra["lore_n"],
+                      ids=_meta_extra["lore_ids"])
         except Exception:
             pass
 

@@ -8,6 +8,10 @@
 > - **发行默认**（`.env.example`）：`NODE_COMPUTE=0`，本地优先，方便新用户零算力跑通；
 > - **我们线上**：`NODE_COMPUTE=1`，全部走自己的 `node.py`（检索/复盘/画图/翻唱/TTS）。
 >   线上不要照抄 `.env.example` 的 0；改 `NODE_COMPUTE=1` 即可，`NODE_*` 不写就继承 1。
+>
+> 2026-12-04 起：NapCat / SnowLuma、本地 RAG / node RAG、功能矩阵、
+> 小模型脚本的总表见 [deployment-matrix.md](deployment-matrix.md)；
+> 本文继续保留本地全栈的逐步操作。
 
 ---
 
@@ -286,6 +290,72 @@ docker compose up -d
 | 语音变成文字 | edge-tts 没装、云端 key 也没 | `pip install edge-tts` 或配 `DASHSCOPE_API_KEY` |
 | 复盘失败 | `NODE_REFLECT=0` 但没模型 key | 配 `PROFILE_PROVIDER` / `ROLEPLAY_*` |
 | 向量检索不生效 | 没建索引 / 模型名不一致 | 重跑 `scripts/local_rag_index.py`；核对 `LOCAL_EMBED_MODEL` |
+
+---
+
+## 10. Node 能力本地对照（Agent Flow v4）
+
+目标：`NODE_COMPUTE=0` 时，node 上能做的事本地也有一份；不用把 node 逻辑搬来搬去。
+
+| 能力 | node | 本地 | 关键 env |
+|---|---|---|---|
+| 检索 | `/api/agent/recall` | `services/local_rag.py` | `LOCAL_RAG_*` |
+| 图书馆 | `/api/agent/query` | `local_rag` + `archive` | `NODE_LIBRARY=0` |
+| 风格 | node Qwen 蒸馏 | `style_vault` / `style_packs` | `NODE_STYLE=0` |
+| 工具 | node tasks | `plugins/third` | `NODE_TOOL=0` |
+| 记忆 | node | `memory_v2` / `memdb` | `NODE_MEMORY=0` |
+| 档案 | node | `archive.db` | `NODE_ARCHIVE=0` |
+| 画图 | ComfyUI | 本地 ComfyUI | `LOCAL_COMFY_URL` |
+| 翻唱 | Demucs + RVC | `LOCAL_COVER_CMD` | `NODE_COVER=0` |
+| 语音 | IndexTTS | edge-tts / `LOCAL_TTS_CMD` | `NODE_TTS=0` |
+| 视频 | VLM | 本地抽帧 + 视觉模型 | `NODE_VIDEO=0` |
+| 复盘 | node qwen2 | 本地 LLM provider | `NODE_REFLECT=0` |
+| 子 agent | Qwen 2.5 7B | Ollama / vLLM 同模型 | `LOCAL_AGENT_URL` |
+
+本地子 agent 推荐：
+
+```env
+LOCAL_AGENT_URL=http://127.0.0.1:11434/v1
+LOCAL_AGENT_MODEL=qwen2.5:3b
+LOCAL_AGENT_TIMEOUT=5
+```
+
+不要固定 7B。先跑：
+
+```bash
+python3 scripts/recommend_model.py
+```
+
+它会按显存 / 内存推荐：
+
+```text
+显存 >=8G      7B
+显存 4~7G      3B
+纯 CPU 16G     3B
+内存 8~15G     1.5B
+内存 <8G       不建议本地模型
+```
+
+写入 `.env`：
+
+```bash
+python3 scripts/recommend_model.py --write-env
+```
+
+启动顺序：
+
+```text
+1. Ollama / vLLM 起 Qwen 2.5 7B
+2. 可选：bge-m3 + scripts/local_rag_index.py
+3. 可选：ComfyUI / RVC / TTS
+4. bot
+5. python3 scripts/deploy_check.py
+6. 私聊 /自检
+```
+
+设计细节见 `docs/agent-flow-v4-design.md` §20。
+
+---
 
 更多：`docs/deployment.md`（Docker/NapCat）、`docs/node-compute.md`（算力机）、
 `docs/model-providers.md`（模型分配）、`docs/token-quota-design.md`（额度）。
