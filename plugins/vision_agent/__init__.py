@@ -802,6 +802,11 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     image_data = await _fetch_image_bytes(bot, event, seg)
     if not image_data:
         logger.error("❌ [VISION] 图片取不到（url / get_image / 本地文件都失败）")
+        try:
+            from services import media_merge as _mm_e
+            _mm_e.end(session_key)   # 让 chat 的兜底把并进来的文字单独回一轮
+        except Exception:
+            pass
         _mark_image_result(session_key, event, False)
         if _mtask:
             # 已经 ack 过「正在看」：必须有个下文，让她直说没弄明白。
@@ -1147,11 +1152,28 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
         setattr(event, "_vision_mid", _msg_mid)
     except Exception:
         pass
+    # 2026-12-05：同一人在识图期间发来的文字并进这一轮（用户设计：图 + 文一起处理）。
+    # 取走即消费；chat 的兜底任务看到「已消费」就不再单独回。
+    try:
+        from services import media_merge as _mm
+        _fu = _mm.take_follow(session_key)
+        if _fu:
+            fake_text += "\n（他接着说：「" + "」「".join(_fu[:3]) + "」）"
+            logger.info(f"[MERGE] 识图轮并入 {len(_fu)} 条文字：{_fu[0][:40]}")
+    except Exception as e:
+        logger.debug(f"[MERGE] 并入文字失败: {type(e).__name__}: {e}")
+
     queue = session_queues[session_key]
     await queue.put((event, fake_text, ctx))
 
     if session_key not in session_workers or session_workers[session_key].done():
         session_workers[session_key] = asyncio.create_task(_session_worker(bot, session_key))
+
+    try:
+        from services import media_merge as _mm2
+        _mm2.end(session_key)
+    except Exception:
+        pass
 
 
 def _vision_should_reply(event: MessageEvent) -> bool:
@@ -1342,9 +1364,26 @@ async def check_passive_image(event: MessageEvent) -> bool:
 
 passive_vision = on_message(rule=Rule(check_passive_image), priority=5, block=True)
 
+def _merge_begin(event: MessageEvent) -> str:
+    """登记「这张图正在识别」——同一个人在这轮结束前发的文字并进来。
+
+    2026-12-05 用户设计：图 + 文一起发时，文字那轮不该另起一轮（她会不知道有图）。
+    ⚠️ 必须同步登记（在 create_task 之前），否则文字可能先到、登记还没写。
+    """
+    sk = (f"group_{event.group_id}" if isinstance(event, GroupMessageEvent)
+          else f"private_{event.user_id}")
+    try:
+        from services import media_merge as _mm
+        _mm.begin(sk, str(event.user_id), str(getattr(event, "message_id", "") or ""))
+    except Exception as e:
+        logger.debug(f"[MERGE] 登记失败: {type(e).__name__}: {e}")
+    return sk
+
+
 @passive_vision.handle()
 async def _(bot: Bot, event: MessageEvent):
     # url 可能为空（NapCat 只给了 file），交给 process_image 内部兜底，不要在这里拦掉
+    _merge_begin(event)
     asyncio.create_task(process_image(bot, event, reply=_vision_should_reply(event)))
 
 # ================= 主动 @ 识图规则 =================
@@ -1357,6 +1396,7 @@ active_vision = on_message(rule=Rule(check_active_image), priority=5, block=True
 
 @active_vision.handle()
 async def _(bot: Bot, event: MessageEvent):
+    _merge_begin(event)
     asyncio.create_task(process_image(bot, event))
 
 # services 层不 import plugins：把识图实现注册过去（media_skills 用）

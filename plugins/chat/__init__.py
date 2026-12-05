@@ -2542,6 +2542,35 @@ async def _media_wake(task: dict, *, force: bool = False) -> None:
         logger.warning(f"[MEDIA] 唤醒失败: {type(e).__name__}: {e}")
 
 
+async def _merge_fallback(bot, session_key: str, event, text: str, ctx) -> None:
+    """兜底：识图轮没接住这句（失败 / 只看不回 / 卡死）→ 正常回一轮。
+
+    用户 2026-12-05 的设计只说了「没处理完就一起处理」，没说处理失败怎么办。
+    合并的前提是**那一轮会回**；它要是不回，这句话就被吞了，所以这里补一条：
+      · 被识图轮消费（take_follow）→ 什么都不做；
+      · 那轮结束了但没消费 → 立刻单独回一轮；
+      · 一直没结束 → 最多等 120 秒再补，避免和识图轮重复回。
+    """
+    try:
+        from services import media_merge as _mm
+        for _ in range(12):
+            await asyncio.sleep(10)
+            if not _mm.unconsumed(session_key, text):
+                return
+            if _mm.is_done(session_key):
+                break
+        if not _mm.unconsumed(session_key, text):
+            return
+        _mm.drop_text(session_key, text)
+        queue = session_queues[session_key]
+        await queue.put((event, text, ctx))
+        if session_key not in session_workers or session_workers[session_key].done():
+            session_workers[session_key] = asyncio.create_task(_session_worker(bot, session_key))
+        logger.info(f"[MERGE] 兜底：识图轮没接住，单独回一轮（{session_key}）")
+    except Exception as e:
+        logger.debug(f"[MERGE] 兜底失败: {type(e).__name__}: {e}")
+
+
 async def song_wake(bot, ev, *, title: str, with_inst: bool,
                     full_ready: bool, quote_mid: str = "",
                     fallback: str = "唱好了。") -> bool:
@@ -2703,6 +2732,10 @@ async def _early_observe(event: MessageEvent) -> None:
                   else f"private_{event.user_id}")
         if not _is_self_qq(str(event.user_id), event):
             _LAST_EVENT[_ev_sk] = event
+        # 2026-12-05：群聊里别人插话 → 正在识图那一轮不再合并后续文字
+        # （用户要求「必须是同一个人连续发」）。
+        from services import media_merge as _mm_ob
+        _mm_ob.note_speaker(_ev_sk, str(event.user_id))
     except Exception:
         pass
     # 2026-11-25：@ 收件埋点。以前日志里数不出「被 @ 了几次、回了几次」，

@@ -207,7 +207,9 @@ DEFAULTS = {
     'DEBOUNCE_BARE_IMAGE': 4.0,
     'DEBOUNCE_MAX': 8.0,
     'DEBOUNCE_OTHER': 0.5,
-    'DEBOUNCE_SAME': 1.2,
+    # 2026-12-05 用户：「3 秒内又收到新的消息、且这轮没处理完就一起处理」。
+    # 只影响私聊（群聊走 segments 的 SEGMENT_WAIT_*）。
+    'DEBOUNCE_SAME': 3.0,
 
     # ---------- 记忆迁移 ----------
     'DIALOGUE_IMG_SIDE': 800,

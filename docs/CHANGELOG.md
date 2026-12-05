@@ -19,6 +19,11 @@
   历史里渲染成「[图片#1966xxx] 内容：…」，她能直接拿这个号再查；
   `look_image` 先按 mid 查 `dialogue_log.vision_of()`，命中就回旧结论，
   不再跑视觉模型（省一次调用 + 十几秒）；「按人找图」那条路同样先用缓存。
+- **同人「图 + 文」合并**（用户：「图和文字一起发了，结果她不知道」）：图在识别中时，
+  同一人后续文字并入识图轮（`（他接着说：「…」）`），chat 不再单独回；别人插话整轮作废；
+  识图失败/只看不回由 `_merge_fallback` 补回（最多等 120s）；私聊 `DEBOUNCE_SAME` 1.2 → 3.0。
+  新增 `services/media_merge.py`（纯状态机），设计见 DESIGN §3.8 / ADR-047。
+  实测：合并后的文本发给模型，回「这猫也太惬意了吧 键盘都成它的床了」。
 - **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
   `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
   `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。
