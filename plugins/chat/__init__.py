@@ -4357,9 +4357,75 @@ async def _(bot: Bot, event: MessageEvent):
     except Exception:
         pass
     _who = f"{_who}({target})" if _who else f"QQ {target}"
+    # 2026-12-05：把「亲密度」也报一下 —— 用户把 0.46 当成好感，
+    # 其实是 intimacy（关系温度），两套数不是一回事。
+    _intim = 0.0
+    try:
+        _intim = float(profiles.intimacy(target) or 0.0)
+    except Exception:
+        pass
     await affinity_write_cmd.finish(
         f"✅ {_who} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
+        f"（亲密度/关系温度 {_intim:.2f} 不受影响，那是另一套数）\n"
         f"之后的事件会在这个值上照常累计。")
+
+
+# ================= /好感查：把好感在各个存储里的值都打出来（仅主人）=================
+# 2026-12-05 用户：「写入后档案还是 0.46」。写入日志明明是 0.99，
+# 说明**显示路径和存储路径不是同一个数**（衰减/镜像/缓存各一份）。
+# 与其猜，不如让她自己把每一处都念出来。
+affinity_check_cmd = on_command("好感查", priority=5, block=True)
+
+
+@affinity_check_cmd.handle()
+async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    if not is_owner(str(event.user_id)):
+        await affinity_check_cmd.finish("只有主人能查。")
+    target = ""
+    for seg in args:
+        if seg.type == "at":
+            target = str(seg.data.get("qq") or "")
+            break
+    if not target:
+        raw = args.extract_plain_text().strip()
+        target = raw if raw.isdigit() else str(event.user_id)
+    if not target.isdigit():
+        await affinity_check_cmd.finish("格式：/好感查 @某人 或 /好感查 QQ号")
+
+    p = profiles.get_profile(target) or {}
+    lines = [f"📊 QQ {target} 的好感（各处取值）"]
+    lines.append(f"· 存储 affinity = {p.get('affinity')}"
+                 f"（写入时间 {p.get('affinity_at')}）")
+    try:
+        lines.append(f"· 亲密度 intimacy = {float(profiles.intimacy(target) or 0):.3f}"
+                     f"（档案里那个「关系温度」，和好感是两套数）")
+    except Exception:
+        pass
+    try:
+        lines.append(f"· 存储 aff_bond = {p.get('aff_bond')}"
+                     f"｜traces 末条 = {(p.get('aff_traces') or [])[-1:]}")
+    except Exception:
+        pass
+    try:
+        from services import relationship as _rel
+        lines.append(f"· relationship.affinity_of（带时间衰减）= "
+                     f"{_rel.affinity_of(target):+.3f}")
+    except Exception as e:
+        lines.append(f"· relationship 读失败：{type(e).__name__}: {e}")
+    try:
+        from services import memdb
+        _m = memdb.profile_of(target) or {}
+        lines.append(f"· memdb 镜像 = {_m.get('affinity')}")
+    except Exception:
+        pass
+    try:
+        _log = (p.get("affinity_log") or [])[-3:]
+        if _log:
+            lines.append("· 最近写入：" + "；".join(
+                f"{str(x.get('why') or '-')[:10]} {x.get('to')}" for x in _log))
+    except Exception:
+        pass
+    await affinity_check_cmd.finish("\n".join(lines))
 
 
 # ================= 头像：优先让 NapCat 去拿 =================
