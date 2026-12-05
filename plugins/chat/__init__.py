@@ -10609,6 +10609,13 @@ async def _tool_send(args: dict) -> str:
         #    `send(text="这群已经变成图片展览馆了 |||<sticker:吃瓜>")` →
         #    群里原样看到 `|||<sticker:吃瓜>`。所以这里要把表情标签**摘出来真发**，
         #    文字里的 `|||` / `<sticker:…>` 由 clean_outgoing 清掉。
+        # 2026-12-05：send 工具里的 `[[AT|名字]]` 要先变成 `@名字`，
+        # 否则会被 clean_outgoing 当协议标记整段剥掉（人就没 @ 到）。
+        try:
+            from services import aura_logic as _al0
+            _text = _al0.at_markers_to_text(_text)
+        except Exception:
+            pass
         _stickers = extract_stickers(_text)
         _clean = clean_outgoing(_text)
         if not _clean and not _stickers:

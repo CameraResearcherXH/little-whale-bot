@@ -1081,7 +1081,7 @@ _BARE_PROTO = re.compile(
 
 
 # `<sticker:吃瓜>` / `<voice>…</voice>` / `<reply:123>` / `<at:名字>` / `<poke/>`
-# 这些是**给发送层看的**标签，不是话。2026-11-27 真机（群 100000016 18:03）：
+# 这些是**给发送层看的**标签，不是话。2026-11-27 真机（群 719051274 18:03）：
 # 她调 send(text="… |||<sticker:吃瓜>")，群里看到的就是这一整串原文。
 _STICKER_TAG_RE = re.compile(r"<\s*sticker\s*:\s*([^>]{1,20})\s*/?\s*>(?:\s*</\s*sticker\s*>)?",
                              re.I)
@@ -1092,6 +1092,19 @@ _MISC_TAG_RE = re.compile(r"<\s*(?:reply|at)\s*:[^>]{0,40}>|<\s*poke\s*/?\s*>", 
 def extract_stickers(text: str) -> list:
     """取出文本里的 `<sticker:标签>`（给 send 工具决定要不要真发表情）。"""
     return [m.strip() for m in _STICKER_TAG_RE.findall(str(text or "")) if m.strip()]
+
+
+def at_markers_to_text(text: str) -> str:
+    """`[[AT|名字]]` → `@名字`（**给 send 工具用**）。
+
+    为什么需要：`parse_reply` 第②步会把 `[[AT|X]]` 转成 `<at:X>`，
+    但 `send(text=…)` 走的是 `clean_outgoing` —— 它把 `[[…]]` 一律当协议标记剥掉，
+    于是「[[AT|晓霜]] 老大让我问你…」发出去就变成「老大让我问你…」，人没被 @ 到。
+    2026-12-05 真机：20:05:50 日志 `剥掉协议标记后发送：[[AT|晓霜]] 老大让我问你…`。
+
+    先转成 `@名字`，后面 send 里那段「文字里的 @名字 → 真 at 段」就能接上。
+    """
+    return AT_REQ_RE.sub(lambda m: f"@{m.group(1)}", str(text or ""))
 
 
 def clean_outgoing(text: str) -> str:
