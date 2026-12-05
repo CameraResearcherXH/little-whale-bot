@@ -2727,6 +2727,233 @@ def qwen_audio_probe(vocal_path, sampled: bool = False) -> dict:
     return {}
 
 
+# ============================================================
+# 3.4b 用「耳朵」分男女段（2026-12-05 用户定）
+# ============================================================
+# 用户：「这种对唱不要用频率判断，要用语音识别去听，让她去分段。」
+#
+# 为什么必须换：F0 在真人声上会八度跳（152Hz 读成 304Hz、158Hz 读成 79Hz），
+# 分段边界跟着乱，假男声段还会被 +12 抬一个八度 —— 听感就是「一段正常一段跳调」，
+# 或者干脆被判成单音色。
+#
+# 现在的分工：
+#   · **谁在唱** → 交给 Qwen-Audio 一段一段听（标签靠耳朵）；
+#   · **该升多少** → 仍然用本地 F0 统计 p10/p50/p90（音高靠数值，比模型估的准）。
+# ⚠️ 这三个常量放在 `_mixed_bool` 定义之后（见 MIXED_MIN_SEG_SEC 那一组），
+#    否则模块加载时 NameError。
+
+_AUDIO_SEG_PROMPT = (
+    "这是歌曲人声的一小段。只判断这几秒里是谁在唱。"
+    '只输出 JSON：{"gender":"male|female|both|none"}。'
+    "male=男声；female=女声；both=男女同时唱/重叠；none=没有人在唱。"
+)
+
+# 记住第一个能用的 (url, model)，别每段都从 404 的模型挨个试
+_AUDIO_OK: dict = {}
+
+
+def _audio_b64_window(path, start: float, dur: float,
+                      bitrate: str = "32k") -> str:
+    """抽 [start, start+dur) 转 mp3 base64（32k 单声道，够听清男女）。"""
+    tmp = ""
+    try:
+        fd, tmp = tempfile.mkstemp(suffix="_seg.mp3")
+        os.close(fd)
+        cmd = ["ffmpeg", "-y", "-ss", f"{max(0.0, start):.2f}",
+               "-i", str(path), "-t", f"{max(0.5, dur):.2f}",
+               "-ac", "1", "-ar", "16000", "-codec:a", "libmp3lame",
+               "-b:a", bitrate, "-vn", tmp]
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           creationflags=CREATE_NO_WINDOW, timeout=120)
+        if r.returncode != 0 or not os.path.exists(tmp):
+            return ""
+        return base64.b64encode(Path(tmp).read_bytes()).decode()
+    except Exception:
+        return ""
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def _qwen_audio_text(b64: str, prompt: str) -> str:
+    """把一段音频 + 一句提问丢给 Qwen-Audio，返回模型原话（失败空串）。"""
+    if not b64:
+        return ""
+    headers = {"Authorization": f"Bearer {DASHSCOPE_API_KEY}",
+               "Content-Type": "application/json"}
+    mm_url, chat_url = _dashscope_urls()
+
+    def _payload(url, model):
+        if url == mm_url:
+            return {"model": model, "input": {"messages": [{"role": "user", "content": [
+                {"audio": f"data:audio/mp3;base64,{b64}"},
+                {"text": prompt}]}]}}
+        return {"model": model, "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": b64, "format": "mp3"}},
+            {"type": "text", "text": prompt}]}]}
+
+    def _text_of(data) -> str:
+        out = data.get("output") or {}
+        if isinstance(out.get("choices"), list) and out["choices"]:
+            c = (out["choices"][0].get("message") or {}).get("content")
+            if isinstance(c, list):
+                return "".join(str(x.get("text", "")) for x in c
+                               if isinstance(x, dict))
+            if isinstance(c, str):
+                return c
+        try:
+            return str(data["choices"][0]["message"]["content"] or "")
+        except Exception:
+            return ""
+
+    cands = []
+    if _AUDIO_OK.get("url") and _AUDIO_OK.get("model"):
+        cands.append((_AUDIO_OK["url"], _AUDIO_OK["model"]))
+    for url in (mm_url, chat_url):
+        for model in QWEN_AUDIO_MODELS:
+            if (url, model) not in cands:
+                cands.append((url, model))
+
+    for url, model in cands:
+        try:
+            r = requests.post(url, json=_payload(url, model), headers=headers,
+                              proxies=PROXIES, timeout=45)
+            if r.status_code != 200:
+                continue
+            txt = _text_of(r.json())
+            if txt.strip():
+                _AUDIO_OK.update({"url": url, "model": model})
+                return txt
+        except Exception:
+            continue
+    return ""
+
+
+def _seg_label(text: str) -> str:
+    """把模型的话翻成 male / female / ''。both（合唱）按女声处理。"""
+    if not text:
+        return ""
+    obj = _extract_json(text) or {}
+    g = str(obj.get("gender", "")).lower().strip()
+    if g in ("male", "man", "男", "男声"):
+        return "male"
+    if g in ("female", "woman", "女", "女声"):
+        return "female"
+    if g in ("both", "mix", "mixed", "合唱", "对唱"):
+        return "female"
+    low = str(text).lower()
+    if "male" in low or "男声" in text:
+        return "male"
+    if "female" in low or "女声" in text or "both" in low:
+        return "female"
+    return ""
+
+
+def _duet_guards(runs: list, dur: float) -> list:
+    """最后两道闸：男女都得有足够时长，且男声占比不能太小。"""
+    male = [r for r in runs if r["gender"] == "male"]
+    female = [r for r in runs if r["gender"] == "female"]
+    if not male or not female:
+        return []
+    male_sec = sum(r["end"] - r["start"] for r in male)
+    female_sec = sum(r["end"] - r["start"] for r in female)
+    print(f"🎭 [MIXED] F0 分段：{len(runs)} 段｜男 {len(male)} 段/"
+          f"{male_sec:.1f}s｜女 {len(female)} 段/{female_sec:.1f}s", flush=True)
+    if male_sec < MIXED_MIN_TOTAL_SEC or female_sec < MIXED_MIN_TOTAL_SEC:
+        print("🎭 [MIXED] 男女任一声部不足 "
+              f"{MIXED_MIN_TOTAL_SEC:.0f}s → 回退单音色", flush=True)
+        return []
+    _need = max(MIXED_MIN_MALE_SEC, dur * MIXED_MIN_MALE_RATIO)
+    if male_sec < _need:
+        print(f"🎭 [MIXED] 男声只有 {male_sec:.1f}s（门槛 {_need:.1f}s，"
+              f"占 {male_sec / max(1e-6, dur) * 100:.1f}%）→ 按单音色处理"
+              f"（多半是女声低音区 / 八度误判）", flush=True)
+        return []
+    return runs
+
+
+def _segments_by_audio(vocal_path) -> list:
+    """切成 N 段，每段问 Qwen-Audio「谁在唱」，再按答案合并成男女段。
+
+    返回和 F0 那条一样的 [{start,end,gender,p10,p50,p90}]；失败返回 []。
+    """
+    if not (MIXED_ASR_SEG and DASHSCOPE_API_KEY):
+        return []
+    a, sr = _load_mono8k(vocal_path, seconds=100000)
+    if not a:
+        return []
+    dur = len(a) / float(sr)
+    if dur < 8:
+        return []
+    frames = _f0_frames(a, sr, 70, 450)
+    win = max(6.0, MIXED_ASR_WIN)
+    n = max(2, int(math.ceil(dur / win)))
+    win = dur / n
+    print(f"🎧 [ASR-SEG] 切 {n} 段 × {win:.1f}s 送 Qwen-Audio 听「谁在唱」…",
+          flush=True)
+
+    labels = [""] * n
+
+    def _one(i: int):
+        st = i * win
+        d = min(win, dur - st)
+        b64 = _audio_b64_window(vocal_path, st, d)
+        return i, _seg_label(_qwen_audio_text(b64, _AUDIO_SEG_PROMPT))
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, MIXED_ASR_PAR)) as ex:
+            for i, lab in ex.map(_one, range(n)):
+                labels[i] = lab
+    except Exception as e:
+        print(f"⚠️ [ASR-SEG] 并行失败，改串行: {type(e).__name__}: {e}", flush=True)
+        for i in range(n):
+            i, lab = _one(i)
+            labels[i] = lab
+
+    _hit = sum(1 for x in labels if x)
+    print(f"🎧 [ASR-SEG] 听到 {_hit}/{n} 段：" + " ".join(
+        f"{i + 1}:{x or '-'}" for i, x in enumerate(labels)), flush=True)
+    if _hit < max(2, n // 2):
+        print("⚠️ [ASR-SEG] 有效标签太少，退回 F0 分段", flush=True)
+        return []
+
+    # 合并连续同标签；空标签（none/没听出）先跳过，最后用邻居补洞
+    runs = []
+    for i, lab in enumerate(labels):
+        if not lab:
+            continue
+        st, en = i * win, min(dur, (i + 1) * win)
+        if runs and runs[-1]["gender"] == lab and abs(runs[-1]["end"] - st) < 0.01:
+            runs[-1]["end"] = en
+        else:
+            runs.append({"start": st, "end": en, "gender": lab})
+    if not runs:
+        return []
+    runs[0]["start"] = 0.0
+    for a_, b_ in zip(runs, runs[1:]):
+        b_["start"] = a_["end"]
+    runs[-1]["end"] = dur
+
+    # 太短的段并进邻居（和 F0 那条同一套规矩）
+    for r in runs:
+        fs = sorted(f for t, f in frames if r["start"] <= t < r["end"])
+        if not fs:
+            fs = [180.0]
+        m = len(fs)
+        r["p10"] = fs[max(0, int(m * 0.10))]
+        r["p50"] = statistics.median(fs)
+        r["p90"] = fs[min(m - 1, int(m * 0.90))]
+
+    print(f"🎧 [ASR-SEG] 合并成 {len(runs)} 段（"
+          + "、".join(f"{r['start']:.0f}-{r['end']:.0f}s {r['gender']}"
+                     for r in runs[:8]) + "）", flush=True)
+    return _duet_guards(runs, dur)
+
+
 def process_rvc_mix_task(task_id: str, task: dict):
     """
     翻唱成品：拉人声（+伴奏）→ RVC → 混音 → mp3 回传。
@@ -3118,6 +3345,12 @@ def _mixed_bool(v, default: bool = False) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+# 「用耳朵分段」：整首切窗送 Qwen-Audio 判谁在唱（见 _segments_by_audio）
+MIXED_ASR_SEG = _mixed_bool(os.getenv("MIXED_ASR_SEG"), True)
+MIXED_ASR_WIN = float(os.getenv("MIXED_ASR_WIN", "15"))
+MIXED_ASR_PAR = int(os.getenv("MIXED_ASR_PAR", "4"))
+
+
 def _detect_duet_segments(vocal_path) -> list:
     """
     用 F0 逐帧判男女，返回连续的 [(start,end,gender,p10,p50,p90)]。
@@ -3126,6 +3359,19 @@ def _detect_duet_segments(vocal_path) -> list:
     判不出 / 间隔太久 / 段太短都合并到邻居；同时唱时 F0 只会给一个主导声部，
     所以重叠段自然会被并进女声或男声，不做硬拆。
     """
+    # 2026-12-05（用户）：「这种对唱不要用频率判断，要用语音识别去听，让她去分段」。
+    # 先用耳朵分；听不出/接口挂了再退回 F0。
+    if MIXED_ASR_SEG:
+        try:
+            _by_ear = _segments_by_audio(vocal_path)
+            if _by_ear:
+                print("🎭 [MIXED] 分段来源：Qwen-Audio 听出来的", flush=True)
+                return _by_ear
+            print("🎭 [MIXED] 耳朵分段没结果 → 退回 F0 分段", flush=True)
+        except Exception as e:
+            print(f"⚠️ [MIXED] 耳朵分段异常（退回 F0）: "
+                  f"{type(e).__name__}: {e}", flush=True)
+
     try:
         a, sr = _load_mono8k(vocal_path, seconds=100000)
         if not a:
@@ -3304,27 +3550,7 @@ def _detect_duet_segments(vocal_path) -> list:
             r["p90"] = f0s[min(n - 1, int(n * 0.90))]
             r.pop("f0s", None)
 
-        male = [r for r in runs if r["gender"] == "male"]
-        female = [r for r in runs if r["gender"] == "female"]
-        male_sec = sum(r["end"] - r["start"] for r in male)
-        female_sec = sum(r["end"] - r["start"] for r in female)
-        print(f"🎭 [MIXED] F0 分段：{len(runs)} 段｜男 {len(male)} 段/"
-              f"{male_sec:.1f}s｜女 {len(female)} 段/{female_sec:.1f}s", flush=True)
-        if not male or not female:
-            return []
-        if male_sec < MIXED_MIN_TOTAL_SEC or female_sec < MIXED_MIN_TOTAL_SEC:
-            print("🎭 [MIXED] 男女任一声部不足 "
-                  f"{MIXED_MIN_TOTAL_SEC:.0f}s → 回退单音色", flush=True)
-            return []
-        # 男声占比太小 → 根本不是对唱，是同一个人的低音区（或八度误判）。
-        # 这里判成单音色，比切出几个假男声段硬抬 +12 好听得多。
-        _need = max(MIXED_MIN_MALE_SEC, dur * MIXED_MIN_MALE_RATIO)
-        if male_sec < _need:
-            print(f"🎭 [MIXED] 男声只有 {male_sec:.1f}s（门槛 {_need:.1f}s，"
-                  f"占 {male_sec / max(1e-6, dur) * 100:.1f}%）→ 按单音色处理"
-                  f"（多半是女声低音区 / 八度误判）", flush=True)
-            return []
-        return runs
+        return _duet_guards(runs, dur)
     except Exception as e:
         print(f"⚠️ [MIXED] 分段失败: {type(e).__name__}: {e}", flush=True)
         return []

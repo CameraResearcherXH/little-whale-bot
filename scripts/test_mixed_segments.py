@@ -78,6 +78,8 @@ def main() -> int:
     # node.py 是给 Windows 算力机写的：subprocess 带 creationflags，
     # 在 Linux 上会 ValueError。测试里换成 0（= 不加标志）。
     node.CREATE_NO_WINDOW = 0
+    # 前 5 组只测 F0 那条路：关掉「耳朵分段」，免得真去打 Qwen 接口
+    node.MIXED_ASR_SEG = False
 
     print("=" * 68)
     print("  [MIXED] 分段 / 合并 / 判不判对唱")
@@ -141,6 +143,36 @@ def main() -> int:
     print(f"    段数 {len(segs5)}")
     ok("占比不足 → 按单音色") if not segs5 else \
         bad(f"占比 6.7% 还是被判成对唱：{len(segs5)} 段")
+
+    # ---------- ⑥ 耳朵分段：Qwen 说谁在唱就按谁分 ----------
+    print("\n[6] Qwen-Audio 分段（打桩：15s 窗，男/女/男/女）")
+    _calls = {"n": 0}
+
+    def _fake_b64(path, start, dur, bitrate="32k"):
+        return f"{start:.1f}"
+
+    def _fake_text(b64, prompt):
+        i = int(float(b64) // 15)
+        return '{"gender":"male"}' if i % 2 == 0 else '{"gender":"female"}'
+
+    _old_seg, _old_b64, _old_txt = (node.MIXED_ASR_SEG, node._audio_b64_window,
+                                    node._qwen_audio_text)
+    node.MIXED_ASR_SEG = True
+    node.DASHSCOPE_API_KEY = "test"
+    node._audio_b64_window = _fake_b64
+    node._qwen_audio_text = _fake_text
+    try:
+        p5 = tmp / "ear.wav"
+        make_wav(p5, [(15.0, 120.0), (15.0, 300.0), (15.0, 120.0), (15.0, 300.0)])
+        segs6 = node._detect_duet_segments(p5)
+    finally:
+        node.MIXED_ASR_SEG, node._audio_b64_window, node._qwen_audio_text = (
+            _old_seg, _old_b64, _old_txt)
+    print(f"    段数 {len(segs6)}")
+    ok(f"按耳朵分成 4 段：{[(round(r['start']), r['gender']) for r in segs6]}") \
+        if len(segs6) == 4 else bad(f"耳朵分段结果不对：{len(segs6)} 段")
+    ok("男女交替正确") if [r["gender"] for r in segs6] == [
+        "male", "female", "male", "female"] else bad("性别标签顺序不对")
 
     print("\n" + "=" * 68)
     if _fails:
