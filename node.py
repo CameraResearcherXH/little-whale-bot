@@ -995,7 +995,11 @@ def process_rvc_task(task_id: str, task: dict):
                 "input": str(vocal_path),
                 "input_url": "",
                 "source_url": "",
-                "with_inst": True,
+                # ⚠️ 2026-12-05：**不要**在这里硬写 True。
+                # 「语音复读」下发的是 with_inst=False（纯人声），
+                # 强行开伴奏 → Demucs 从一条人声里"榨"出一轨伪伴奏当 BGM 混回去，
+                # 用户听感就是「BGM 很乱」。有伴奏的翻唱本来就带 True，不用动。
+                "with_inst": bool(task.get("with_inst", True)),
                 "mixed": True,
             })
             process_cover_full_task(task_id, _t)
@@ -3124,13 +3128,30 @@ def _detect_duet_segments(vocal_path) -> list:
 
         items = []
         for t, f in frames:
+            items.append([float(t), float(f), ""])
+
+        # 2026-12-05：先做 5 帧中值平滑再判男女。
+        # 真机：一首对唱被判成 30 段（男 15/女 15），大量是 F0 在阈值附近抖动
+        # 造成的假翻转；段数一多就触发「回退单音色」，男女声全用一套音色 →
+        # 用户听感就是「没分离好就去变声」。平滑掉单帧跳变，段数能少一半。
+        if len(items) >= 5:
+            _fs = [it[1] for it in items]
+            _sm = []
+            for i in range(len(_fs)):
+                lo = max(0, i - 2)
+                hi = min(len(_fs), i + 3)
+                win = sorted(_fs[lo:hi])
+                _sm.append(win[len(win) // 2])
+            for it, f in zip(items, _sm):
+                it[1] = f
+        for it in items:
+            f = it[1]
             if f <= F0_MALE_MAX:
-                g = "male"
+                it[2] = "male"
             elif f >= F0_FEMALE_MIN:
-                g = "female"
+                it[2] = "female"
             else:
-                g = ""
-            items.append([float(t), float(f), g])
+                it[2] = ""
 
         # 交界区（155~185Hz）先跟上一帧；开头没有上一帧就找下一帧。
         last = ""
@@ -3210,6 +3231,37 @@ def _detect_duet_segments(vocal_path) -> list:
                 merged.append(r)
         runs = merged
 
+        # 2026-12-05：段数超上限 → **合并到上限**，不再「回退单音色」。
+        # 用户 2026-12-05：「bgm 很乱，男女声没分离就去变声」——
+        # 真机就是 30 段 > 24 直接回退，整首用一套女声 + pitch=0，
+        # 男声段等于没变。合并虽然会牺牲几处切换点，但比整首错好得多。
+        if len(runs) > MIXED_MAX_SEGMENTS:
+            print(f"🎭 [MIXED] 分段 {len(runs)} 超过上限 {MIXED_MAX_SEGMENTS}"
+                  f" → 合并到上限（不回退单音色）", flush=True)
+            _guard = 0
+            while len(runs) > MIXED_MAX_SEGMENTS and len(runs) > 1 and _guard < 500:
+                _guard += 1
+                # 挑最短的一段，并进同性别的邻居；没有同性别就并进更长的一侧
+                i = min(range(len(runs)),
+                        key=lambda k: runs[k]["end"] - runs[k]["start"])
+                cand = [j for j in (i - 1, i + 1) if 0 <= j < len(runs)]
+                if not cand:
+                    break
+                same = [j for j in cand if runs[j]["gender"] == runs[i]["gender"]]
+                j = (same[0] if same else
+                     max(cand, key=lambda k: runs[k]["end"] - runs[k]["start"]))
+                lo, hi = min(i, j), max(i, j)
+                runs[lo:hi + 1] = [{
+                    "start": runs[lo]["start"],
+                    "end": runs[hi]["end"],
+                    "gender": runs[j]["gender"],
+                    "f0s": runs[lo]["f0s"] + runs[hi]["f0s"],
+                }]
+            print(f"🎭 [MIXED] 合并后 {len(runs)} 段"
+                  f"（男 {sum(1 for r in runs if r['gender'] == 'male')} /"
+                  f" 女 {sum(1 for r in runs if r['gender'] == 'female')}）",
+                  flush=True)
+
         for r in runs:
             f0s = sorted(r["f0s"])
             n = len(f0s)
@@ -3229,11 +3281,6 @@ def _detect_duet_segments(vocal_path) -> list:
         if male_sec < MIXED_MIN_TOTAL_SEC or female_sec < MIXED_MIN_TOTAL_SEC:
             print("🎭 [MIXED] 男女任一声部不足 "
                   f"{MIXED_MIN_TOTAL_SEC:.0f}s → 回退单音色", flush=True)
-            return []
-        if len(runs) > MIXED_MAX_SEGMENTS:
-            print(f"🎭 [MIXED] 分段 {len(runs)} 超过上限 "
-                  f"{MIXED_MAX_SEGMENTS} → 回退单音色（避免 RVC 调用过多）",
-                  flush=True)
             return []
         return runs
     except Exception as e:
