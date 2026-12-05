@@ -521,6 +521,27 @@ def _has_words(s: str) -> bool:
     return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", body)) >= 2
 
 
+# 2026-12-05：这条是不是在问「前面说过的事」。
+# 真机（模拟 15 条之前的事实）：问「我刚才说我猫叫什么来着？」，
+# 她上下文里只有最近 8 条 → 回「这个我还真没听到」，还编了句「你只说了九点半吃饭」。
+# 光靠提示词「接不上就 [[HISTORY|20]]」她不一定会照做，所以这里做**确定性触发**：
+# 认出来就直接把最近 20 条翻好塞进这一轮，不让她自己决定要不要翻。
+_RECALL_RE = re.compile(
+    r"(刚才|刚刚|前面|之前|上次|上回|今天早上|今早|昨天)"
+    r"[^。！？!?\n]{0,12}(说|讲|提|聊|问|叫|发|是|啥|什么|哪)"
+    r"|(刚才|刚刚|前面|之前|上次|上回|昨天)[^。！？!?\n]{0,8}那个"
+    r"|叫什么来着|记不记得|还记得|说过什么|我说过|翻(一下)?(前面|上文|记录)"
+)
+
+
+def _looks_like_recall(text: str) -> bool:
+    """这句是不是在让她回忆前面的内容。"""
+    t = str(text or "")
+    if not t:
+        return False
+    return bool(_RECALL_RE.search(t))
+
+
 def _tool_query_of(text: str) -> str:
     """从「整段群聊」里取最后一条真人消息当检索词（不然会拿提示语去匹配工具）。
 
@@ -4119,6 +4140,21 @@ async def _call_llm_legacy(
                 _line += f"｜群名片是「{_pkt_name}」，回复时用「{_call}」称呼他"
             _dyn_after.append({"role": "system", "content": _line})
 
+        # 2026-12-05：回忆型问题 → 这一轮直接把最近 20 条翻好。
+        # 真机（模拟 15 条之前的事实）：她手里只有最近 8 条，回「这个我还真没听到」，
+        # 还编了句「你只说了九点半吃饭」。靠提示词让她自己 [[HISTORY|20]] 不可靠，
+        # 这里做确定性触发：认出来就先翻，翻完再让她开口。
+        _auto_hist = ""
+        if (not is_vision_context and _looks_like_recall(text)
+                and TOOL_CTX.get("event") is not None):
+            try:
+                _auto_hist = await _history_slice("20")
+                logger.info(f"[RECALL] 这条在问前面的事 → 自动翻 20 条"
+                            f"（{len(str(_auto_hist))} 字）")
+            except Exception as _e:
+                logger.debug(f"[RECALL] 自动翻历史失败: {type(_e).__name__}: {_e}")
+                _auto_hist = ""
+
         if group_context:
             # ⚠️ 这里**不能**把最后一条标成「最新一句，优先接这句」：
             #    group_context 传进来的是 recent[:-1]，最后一条其实是**上一条历史**，
@@ -4183,6 +4219,15 @@ async def _call_llm_legacy(
             msgs.append({"role": "system", "content": _hist_note})
             # 攒够条件就在后台把这轮对话并进状态（失败静默，不影响回复）
             conv_state.maybe_update(key, lines)
+
+        # 回忆型问题：把刚翻出来的 20 条放在历史块后面（离当前消息最近，注意力最高）
+        if _auto_hist:
+            msgs.append({"role": "system", "content": (
+                "▍她主动往前翻的记录（当前这条在问前面的事）\n"
+                + str(_auto_hist)
+                + "\n· 用上面的原话回答：翻到了就直接说是什么（别复述整段）；"
+                  "翻不到才说「往前翻了 20 条也没有」，"
+                  "**不许说「没听到 / 看不到 / 折叠了」**。")})
 
         # 历史之后才放每轮变化的块：背景/记忆/档案/心情都不该插在历史前面。
         msgs.extend(_dyn_after)
