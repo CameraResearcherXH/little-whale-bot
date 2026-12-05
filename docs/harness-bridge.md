@@ -138,52 +138,76 @@ HTTP 接口（可以后续加一个 `/api/harness/push`）。
 
 ## 9. 桌面版（dsh-desktop）怎么接
 
-> 2026-11-24 用户提问：「用户用的 harness 是桌面版，他们拿不到 token、也拿不到我们要的内容吧？」
-> 结论：**对，大概率接不上**，桌面版和 CLI/HTTP 版不是一回事。
+> ⚠️ **2026-12-05 更正**：本节旧版写的是「桌面版大概率接不上，没有 CLI」——**这是错的**。
+> 桌面版**自带一个 CLI**，只是不往 PATH 里装，用绝对路径就能跑：
+>
+> ```text
+> %LOCALAPPDATA%\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd
+> ```
+>
+> （auraBot 的 README 也是用这个路径装插件：`& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add …`）
 
-本桥只认两种后端，都需要 DSH 主动暴露一个「非交互入口」：
+### 9.1 前提：bot 和 IDE 要在**同一台机器**
 
-| 后端 | 需要 DSH 提供 | 桌面版通常有没有 |
+| 部署方式 | CLI 能不能用 | 怎么办 |
 |---|---|---|
-| `cli` | PATH 里能跑 `dsh run --cwd … --prompt …` | ❌ 一般不装 CLI，只装 GUI |
-| `http` | 一个 HTTP 接口 + Bearer token | ❌ 登录 token 存在它自己配置里，不导出；接口多半也没开 |
+| bot 和 IDE 都在同一台 Windows | ✅ 能 | 用下面的绝对路径配置 |
+| bot 在 Linux 服务器，IDE 在用户 Windows | ❌ 不能（跨机器） | 走 HTTP（IDE 开本地 API），或文件桥/MCP |
+| bot 在 WSL / 容器里，IDE 在 Windows 宿主 | ⚠️ 能但要转路径 | 挂载 `/mnt/c/...` 或改用 HTTP |
 
-所以桌面版用户直接填 `HARNESS_BACKEND=cli` 会得到「找不到命令 `dsh`」，
-填 `http` 会卡在「没有 URL / token」。
+### 9.2 填法一：让程序自己找（推荐）
 
-**先自检**（新版）：
+```ini
+HARNESS_BACKEND=cli
+HARNESS_CLI={exe} run --prompt {prompt}
+```
+
+`{exe}` 会自动按顺序找：PATH 里的 `dsh` → `HARNESS_CLI_BIN` → `%LOCALAPPDATA%\Programs\DeepSeek Harness\…\dsh.cmd`
+→ `%PROGRAMFILES%\…` → `D:\deepseek\resources\runtime\cli\bin\dsh.cmd`。
+
+也可以直接钉死：
+
+```ini
+HARNESS_CLI_BIN=C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd
+```
+
+### 9.3 填法二：模板里写绝对路径
+
+```ini
+HARNESS_CLI=cmd /c "C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" run --prompt {prompt}
+```
+
+两个坑已经在代码里处理掉了，不用自己绕：
+
+- **`.cmd` 不能直接 exec** → Windows 下自动套 `cmd /c`；
+- **反斜杠被当转义** → Windows 下改用 `shlex.split(posix=False)` 拆分，`D:\deepseek` 不会变成 `D:deepseek`。
+
+### 9.4 子命令要自己对一下版本
+
+我们不知道你那版 `dsh` 的「非交互跑一条 prompt」到底叫什么（`run` / `exec` / `-p`）。
+先跑一次看帮助，再决定模板：
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" --help
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" run --help
+```
+
+### 9.5 自检会直接告诉你填什么
 
 ```text
 /h 自检
 ```
 
-会逐项告诉你：CLI 命令找不找得到、`--help` 能不能跑、HTTP 地址通不通、token 配没配。
+现在会打印：找到的 CLI 绝对路径、`--help` 的前两行、以及一段可以直接粘进 `.env` 的
+`HARNESS_CLI` / `HARNESS_CLI_BIN`。找不到时也会列出「找过哪些位置」，不用再对着
+「退出码 127」猜。
 
-### 桌面版用户的三条路（按推荐顺序）
+### 9.6 关于 token
 
-1. **不用 harness，用 self_tool（默认）**
-   `.env` 保持 `CODE_AGENT=self_tool`。她能写小脚本、查文件，只是不能改仓库代码。
-   对普通用户够用，也不会因为桌面版接不上而报错。
-
-2. **MCP 路线（推荐给「想让它改代码」的桌面版用户）**
-   让桌面版 DSH 直接打开这个仓库目录，靠 `AGENTS.md` + MCP 工具去读代码/跑命令。
-   QQ 侧不需要 harness 桥 —— 相当于「DSH 自己在电脑上改，QQ 只负责聊天」。
-   这也是 `docs/harness_stack_selection.md` 里 L1/L2 的方案（不自研 IDE，直接用 dsh-desktop）。
-
-3. **桌面版开了「本地 API / 命令行」再用本桥**
-   如果你们那版桌面版设置里能打开：
-   - 本地 HTTP API（给出端口和 token）→ `HARNESS_BACKEND=http` + `HARNESS_URL` + `HARNESS_TOKEN`；
-   - 或者安装 CLI 组件 → `HARNESS_BACKEND=cli` + `HARNESS_CLI`。
-   两个都没有，就只能走第 1/2 条。
-
-### 关于 token 和「我们要的内容」
-
-- **token**：本桥不生产 token，只是把 DSH 给的 token 放进 `Authorization: Bearer`。
-  桌面版不导出 token，就没有可填的东西 —— 这不是配置写错。
-- **内容**：本桥只把「人格/心情/好感/白月光/3 条记忆 + 需求」这 ≤800 字带过去（`HARNESS_CONTEXT=1`），
-  不传聊天记录。桌面版如果只能人工复制粘贴，那这些上下文得用户自己贴。
-
----
+- **CLI 路线不需要 token**：登录态在桌面版自己的配置里，`dsh.cmd` 直接继承。
+- **HTTP 路线才需要 token**：本桥不生产 token，只是把 DSH 给的 token 放进
+  `Authorization: Bearer`。桌面版没开本地 API，就没有可填的东西。
+- **内容**：`HARNESS_CONTEXT=1` 时带「人格/心情/好感/白月光/3 条记忆 + 需求」（≤800 字）。
 
 ## 10. IDE 接管聊天（2026-12-05）
 

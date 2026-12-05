@@ -79,6 +79,67 @@ def _timeout() -> float:
     return float(tuning.f("HARNESS_TIMEOUT") or 300.0)
 
 
+def _cli_candidates() -> list:
+    """DSH 桌面版**自带** CLI，只是不往 PATH 里装。
+
+    2026-12-05 用户实测 + aurabot README 一致：
+        %LOCALAPPDATA%\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd
+    所以「桌面版接不上」这个结论是错的 —— 用绝对路径就能跑。
+    这里列一串常见位置，`{exe}` 占位符会挑第一个存在的。
+    """
+    out = []
+    explicit = _env("HARNESS_CLI_BIN") or _env("HARNESS_CLI_PATH")
+    if explicit:
+        out.append(explicit)
+    for raw in (_env("HARNESS_CLI_CANDIDATES") or "").split(","):
+        raw = raw.strip().strip('"')
+        if raw:
+            out.append(raw)
+
+    la = _env("LOCALAPPDATA")
+    pf = _env("PROGRAMFILES")
+    pf86 = _env("PROGRAMFILES(X86)")
+    for base in (la and Path(la) / "Programs", Path(pf) if pf else None,
+                 Path(pf86) if pf86 else None):
+        if not base:
+            continue
+        for name in ("DeepSeek Harness", "deepseek", "DeepSeek"):
+            out.append(str(base / name / "resources" / "runtime" / "cli" / "bin" / "dsh.cmd"))
+    # 用户机器上装在 D 盘 / 自定义目录的常见写法
+    out += [
+        r"D:\deepseek\resources\runtime\cli\bin\dsh.cmd",
+        r"C:\deepseek\resources\runtime\cli\bin\dsh.cmd",
+    ]
+    return out
+
+
+def _split_cmd(tmpl: str) -> list:
+    """拆命令行。Windows 上必须 posix=False，否则 `D:\\deepseek` 的反斜杠会被当转义吃掉。"""
+    if os.name == "nt":
+        parts = shlex.split(tmpl, posix=False)
+        out = []
+        for p in parts:
+            if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'":
+                p = p[1:-1]
+            out.append(p)
+        return out
+    return shlex.split(tmpl)
+
+
+def resolve_exe() -> str:
+    """找到能用的 dsh 可执行文件（PATH 里的优先，其次桌面版自带的）。"""
+    hit = shutil.which("dsh") or shutil.which("dsh.cmd")
+    if hit:
+        return hit
+    for p in _cli_candidates():
+        try:
+            if p and Path(p).exists():
+                return p
+        except Exception:
+            continue
+    return ""
+
+
 def _max_output() -> int:
     return int(tuning.i("HARNESS_MAX_OUTPUT") or 3000)
 
@@ -191,9 +252,20 @@ async def _call_cli(prompt: str, sess: dict, timeout: float = 0) -> str:
         return ("还没配置 HARNESS_CLI。\n"
                 "在 .env 里写：HARNESS_CLI=dsh run --cwd {cwd} --session {session} --prompt {prompt}\n"
                 "（{prompt} / {cwd} / {session} 会被替换；也可以改成你们自己的 dsh 命令）")
-    argv = shlex.split(tmpl)
+    if "{exe}" in tmpl:
+        _exe = resolve_exe()
+        if not _exe:
+            return ("找不到 dsh 可执行文件（HARNESS_CLI 里用了 {exe}）。\n"
+                    "桌面版**自带** CLI，一般在：\n"
+                    "  %LOCALAPPDATA%\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd\n"
+                    "把它填进 HARNESS_CLI_BIN（或 HARNESS_CLI 直接写绝对路径）就行。")
+        tmpl = tmpl.replace("{exe}", _exe)
+    argv = _split_cmd(tmpl)
     argv = [a.replace("{prompt}", prompt).replace("{cwd}", sess.get("cwd") or str(_cwd()))
                .replace("{session}", sess.get("id") or "") for a in argv]
+    # Windows 下 .cmd/.bat 不能直接 exec，要套一层 cmd /c
+    if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
+        argv = ["cmd", "/c"] + argv
 
     def _run():
         import subprocess
@@ -308,27 +380,44 @@ def probe() -> str:
     lines = ["🧰 Harness 自检", f"· 后端：{backend}"]
 
     exe = ""
+    path = ""
     if tmpl:
         try:
-            exe = (shlex.split(tmpl) or [""])[0]
+            if "{exe}" in tmpl:
+                path = resolve_exe()
+                exe = path or "{exe}"
+            else:
+                exe = (_split_cmd(tmpl) or [""])[0]
+                path = shutil.which(exe) or (exe if Path(exe).exists() else "")
         except Exception:
             exe = ""
-    path = shutil.which(exe) if exe else ""
     if not tmpl:
         lines.append("· CLI 模板：❌ 没配 HARNESS_CLI")
     elif not exe:
         lines.append("· CLI 模板：❌ 解析不出命令")
     else:
-        lines.append(f"· CLI 命令 `{exe}`：{path or '❌ 找不到（桌面版通常不带 CLI，或没加进 PATH）'}")
+        lines.append(f"· CLI 命令 `{exe}`：{path or '❌ 找不到'}")
         if path:
             try:
-                r = subprocess.run([exe, "--help"], capture_output=True,
-                                   text=True, timeout=10)
+                _run = ["cmd", "/c", exe] if (os.name == "nt"
+                                              and exe.lower().endswith((".cmd", ".bat"))) else [exe]
+                r = subprocess.run(_run + ["--help"], capture_output=True,
+                                   text=True, timeout=15)
                 head = (r.stdout or r.stderr or "").strip().splitlines()[:2]
-                lines.append(f"· `{exe} --help`：退出码 {r.returncode}｜"
+                lines.append(f"· `--help`：退出码 {r.returncode}｜"
                              + " / ".join(head)[:160])
             except Exception as e:
-                lines.append(f"· `{exe} --help` 失败：{type(e).__name__}: {str(e)[:100]}")
+                lines.append(f"· `--help` 失败：{type(e).__name__}: {str(e)[:100]}")
+
+    # 桌面版自带 CLI（2026-12-05 更正：不是「接不上」）
+    _det = resolve_exe()
+    lines.append(f"· 桌面版自带 CLI：{_det or '❌ 没找到'}"
+                 + ("" if _det else
+                    "（找过 PATH、%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\"
+                    "resources\\runtime\\cli\\bin\\dsh.cmd、D:\\deepseek\\…）"))
+    if _det and not tmpl:
+        lines.append(f"· 可直接填：HARNESS_CLI={{exe}} run --prompt {{prompt}}"
+                     f"\n  HARNESS_CLI_BIN={_det}")
 
     lines.append(f"· HTTP 地址：{url or '❌ 没配 HARNESS_URL'}")
     lines.append(f"· Token：{'✅ 已配' if token else '❌ 没配（桌面版一般不在设置里给 token）'}")
@@ -349,7 +438,10 @@ def probe() -> str:
     else:
         lines.append("→ " + ("CLI 看起来可用，可以发 `/h 测试一下`"
                              if ok_cli else
-                             "CLI 找不到命令。桌面版只能走 MCP/文件桥，见 docs/harness-bridge.md §9"))
+                             "CLI 找不到命令。桌面版**自带** CLI："
+                             "%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\resources\\runtime\\cli\\bin\\dsh.cmd，"
+                             "把它填进 HARNESS_CLI_BIN；只有「bot 和 IDE 不在同一台机器」时才需要 HTTP/MCP"
+                             "（见 docs/harness-bridge.md §9）"))
     return "\n".join(lines)
 
 
