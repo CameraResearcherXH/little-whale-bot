@@ -109,6 +109,17 @@ DEFAULTS = {
     # 主聊天 / 写歌单次 HTTP 请求超时（秒）。2026-12-02：60s 偶发不够，
     # 中转站抖一下就直接吐「网有点慢」兜底话术；实测正常 7~20s，90s 只兜真卡住。
     'LLM_HTTP_TIMEOUT': 90.0,
+    # ---------- 子 agent 降级（2026-12-05）----------
+    # 用户：「每个子 agent 都要有降级功能，失败或者处理完卡住要对主 LLM 有个汇报，
+    #       否则某个用户某些子 agent 没部署，任务过去之后永远阻塞。」
+    # 普通工具单次硬超时：到点就掐断，回【工具失败·超时】，不再无限等。
+    'SUBAGENT_TIMEOUT': 90.0,
+    # hold 工具（画图/翻唱这种要等成品的）单独放宽，但也必须有上限。
+    'SUBAGENT_HOLD_TIMEOUT': 600.0,
+    # 一个子任务跑多久就记一笔「卡住」写进给主 LLM 的汇报单（只记账，不打断）。
+    'SUBAGENT_STALL_SEC': 60.0,
+    # 回忆型问题打分阈值：>= 这个分才自动翻 20 条（原来用正则硬匹配，太粗糙）。
+    'RECALL_SCORE_MIN': 3,
     'AGENT_REFLECT_QUEUE_TIMEOUT': 600.0,
     'AGENT_REFLECT_TIMEOUT': 180.0,
     # ---------- 部署模式 / 本地兜底（2026-12-02）----------
@@ -709,6 +720,10 @@ DOCS = {
     'LLM_DEFAULT_MAX_TOKENS': '其它角色（判读/审核/表达…）默认输出 token 上限',
     'LLM_MAX_TOKENS': '全局输出 token 覆盖（>0 时压过各角色默认；0=不覆盖）',
     'LLM_HTTP_TIMEOUT': '主聊天/写歌请求超时（秒）。实测 24k 输入 prefill 1.2s、生成 4000 tokens≈30s；90 含工具轮余量',
+    'SUBAGENT_TIMEOUT': '子 agent（工具/子任务）单次硬超时（秒）：到点掐断并回「工具失败·超时」',
+    'SUBAGENT_HOLD_TIMEOUT': 'hold 工具（画图/翻唱等要等成品的）单次硬超时（秒）',
+    'SUBAGENT_STALL_SEC': '子任务跑多久算「卡住」并写进给主 LLM 的汇报单（秒，不打断）',
+    'RECALL_SCORE_MIN': '回忆型问题打分阈值（>= 才自动翻 20 条历史）',
     'AGENT_REFLECT_QUEUE_TIMEOUT': '算力机反思任务排队超时（秒）',
     'AGENT_REFLECT_TIMEOUT': '算力机反思任务执行超时（秒）',
     'API_USAGE_KEEP_DAYS': '旧版用量记录保留天数',

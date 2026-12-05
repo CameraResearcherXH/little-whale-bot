@@ -3546,6 +3546,24 @@ async def _start_anchor_timer(bot):
         logger.debug(f"[ANCHOR] 启动失败: {type(e).__name__}: {e}")
 
 
+@_driver.on_startup
+async def _start_subagent_watch():
+    """2026-12-05：子 agent 卡住检测。
+
+    放在 on_startup 而不是 on_bot_connect：真机验证过，容器重启后
+    napcat 那条反向 WS 重连时 on_bot_connect 不一定再触发，
+    而「卡住要汇报」这件事和有没有连上 QQ 无关，进程起来就该盯着。
+    """
+    if getattr(_start_subagent_watch, "_started", False):
+        return
+    _start_subagent_watch._started = True
+    try:
+        from services import subagent as _sa
+        _sa._ensure_watch()      # 幂等：真正拉起在 subagent 里，只起一份
+    except Exception as e:
+        logger.debug(f"[SUBAGENT] 启动失败: {type(e).__name__}: {e}")
+
+
 @_driver.on_bot_connect
 async def _start_lag_watch(bot):
     if getattr(_start_lag_watch, "_started", False):
@@ -6202,7 +6220,9 @@ async def _session_worker(bot: Bot, session_key: str):
             except Exception:
                 pass
             try:
-                from services import reply_pipeline
+                from services import reply_pipeline, subagent
+                # 2026-12-05：新的一轮 → 清掉上一轮的子任务汇报单
+                subagent.begin(session_key)
                 _pl = await reply_pipeline.build(
                     session_key=session_key,
                     gid=str(getattr(ev, "group_id", "") or ""),

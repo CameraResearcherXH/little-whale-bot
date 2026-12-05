@@ -31,7 +31,7 @@ from collections import Counter, deque
 from pathlib import Path
 
 from core import tuning
-from . import perf_stats, ctx_budget, diag, rag_query as _rq
+from . import perf_stats, ctx_budget, diag, rag_query as _rq, subagent
 
 try:
     from nonebot import logger
@@ -326,13 +326,24 @@ def _mark(name: str, t0: float) -> None:
 
 
 async def _step(name: str, coro, timeout: float, default=None):
-    """跑一步，超时/异常返回 default（并记录耗时）。"""
+    """跑一步，超时/异常返回 default（并记录耗时）。
+
+    2026-12-05：超时/失败也写进 `subagent` 的汇报单 —— 以前只进 trace，
+    主 LLM 看不到，于是「检索超时」和「检索没结果」对她来说是同一件事，
+    她会当成「没查到」直接编。
+    """
     t0 = time.monotonic()
     try:
         out = await asyncio.wait_for(coro, timeout=max(0.2, timeout))
         return out if out is not None else default
+    except asyncio.TimeoutError:
+        subagent.report("", name, "超时", f"{timeout:.0f}s 没回来",
+                        (time.monotonic() - t0) * 1000)
+        return default
     except Exception as e:
         logger.debug(f"[PIPE] {name} 跳过（{type(e).__name__}: {e}）")
+        subagent.report("", name, "失败", f"{type(e).__name__}: {e}",
+                        (time.monotonic() - t0) * 1000)
         return default
     finally:
         _mark(name, t0)
@@ -541,6 +552,8 @@ async def build(
         """失败也要留痕：不然「没拿到」和「没跑」看起来一样。"""
         stages[name] = f"×{type(e).__name__}"
         logger.debug(f"[PIPE] {name} 失败：{type(e).__name__}: {e}")
+        # 2026-12-05：失败要报给主 LLM（她才知道这块是缺的，别当成查到了）
+        subagent.report("", name, "失败", f"{type(e).__name__}: {e}")
 
     # ---------- ⓪ 读气氛（接话前先知道谁在难过；和 ①~③ 并行） ----------
     # 用户 2026-11-26：「群友气氛很压抑，有个人在哭，他忽然进来哈哈哈的」。

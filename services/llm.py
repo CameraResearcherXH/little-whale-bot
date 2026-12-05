@@ -21,6 +21,7 @@ from .persona import persona_for, persona_name
 from . import attention, conv_state, expression, chat_switch, ctx_budget, diag
 from .memory import add_memory
 from . import agent_client, group_tuning, memory_v2, mood, profiles, group_scene
+from . import subagent
 from . import tool_index as _tool_index
 from .prompt_builder import PERSONA_RULE, build_packet, recall_hits
 from .web_search import fetch_web_search
@@ -526,20 +527,46 @@ def _has_words(s: str) -> bool:
 # 她上下文里只有最近 8 条 → 回「这个我还真没听到」，还编了句「你只说了九点半吃饭」。
 # 光靠提示词「接不上就 [[HISTORY|20]]」她不一定会照做，所以这里做**确定性触发**：
 # 认出来就直接把最近 20 条翻好塞进这一轮，不让她自己决定要不要翻。
-_RECALL_RE = re.compile(
-    r"(刚才|刚刚|前面|之前|上次|上回|今天早上|今早|昨天)"
-    r"[^。！？!?\n]{0,12}(说|讲|提|聊|问|叫|发|是|啥|什么|哪)"
-    r"|(刚才|刚刚|前面|之前|上次|上回|昨天)[^。！？!?\n]{0,8}那个"
-    r"|叫什么来着|记不记得|还记得|说过什么|我说过|翻(一下)?(前面|上文|记录)"
+#
+# ⚠️ 用户 2026-12-05：「上一个问题用了正则去匹配，这样很粗糙，还是搞个打分，
+#    不要硬逻辑」。所以这里改成**加权打分**：线索词各有权重，凑够
+#    `RECALL_SCORE_MIN` 分才翻。好处是「刚才那个键盘」这种模糊说法能靠多个弱线索
+#    累加触发，而「今天吃啥」这种只沾一个「啥」的不会被误伤；阈值还能按真机日志调。
+_RECALL_CUES = (
+    ("叫什么来着", 5), ("记不记得", 5), ("还记得", 4), ("说过什么", 4),
+    ("提过", 3), ("聊过", 3), ("我说过", 3), ("翻一下", 3),
+    ("刚才", 2), ("刚刚", 2), ("前面", 2), ("之前", 2), ("上次", 2),
+    ("上回", 2), ("我说", 2), ("发过", 2), ("昨天", 1), ("那个", 1),
 )
+# 疑问尾巴：光有线索词但不是在问，多半是叙述（「刚才下雨了」）
+_RECALL_ASKS = ("什么", "啥", "哪", "谁", "多少", "怎么", "吗", "呢", "？", "?")
+
+
+def recall_score(text: str) -> int:
+    """给「是不是在问前面的事」打分（0~12）。分越高越像回忆型追问。"""
+    t = str(text or "").strip()
+    if not t:
+        return 0
+    score = sum(w for cue, w in _RECALL_CUES if cue in t)
+    if any(a in t for a in _RECALL_ASKS):
+        score += 1
+    if len(t) > 60:
+        # 一长段多半是在说事/复述，不是在追问
+        score -= 2
+    return max(0, score)
 
 
 def _looks_like_recall(text: str) -> bool:
-    """这句是不是在让她回忆前面的内容。"""
-    t = str(text or "")
-    if not t:
-        return False
-    return bool(_RECALL_RE.search(t))
+    """这句是不是在让她回忆前面的内容（打分过阈值）。"""
+    try:
+        need = int(tuning.i("RECALL_SCORE_MIN"))
+    except Exception:
+        need = 3
+    s = recall_score(text)
+    if s >= need:
+        logger.info(f"[RECALL] 回忆型问题打分 {s}≥{need}：{str(text)[:40]}")
+        return True
+    return False
 
 
 def _tool_query_of(text: str) -> str:
@@ -787,7 +814,7 @@ def _msg_brief(message) -> str:
     except Exception:
         return str(message)[:80]
     # 2026-12-03：塔罗牌面要带上「谁 / 什么牌」。以前 @ 段直接渲染成
-    #   「@100000009」，模型很容易把这串号当成人名写进回复里。
+    #   「@3302581665」，模型很容易把这串号当成人名写进回复里。
     _tarot = {}
     try:
         _tp = TOOL_CTX.get("tarot_pending") or {}
@@ -1029,7 +1056,7 @@ def _take_tool_slot() -> bool:
     return True
 
 
-async def _run_tool_calls(calls: list) -> list:
+async def _run_tool_calls(calls: list, key: str = "") -> list:
     """执行模型请求的工具，返回 [{"role":"tool", ...}] 供回填。"""
     out = []
     for c in calls or []:
@@ -1071,10 +1098,31 @@ async def _run_tool_calls(calls: list) -> list:
                 if _tool_exec_mode() == "registry" and name in TOOL_MANIFESTS:
                     _tr = await _registry_call(name, args)
                 if _tr is None:
-                    result = await handler(args)
+                    # 2026-12-05（用户）：「每个子 agent 都要有降级功能，失败或卡住
+                    # 要对主 LLM 汇报，否则某些子 agent 没部署，任务过去就永远阻塞。」
+                    # 以前这里是裸 await —— 对端不返回就整轮卡死，日志里啥也没有。
+                    # 现在：硬超时 + 记账，超时/异常都变成一句【工具失败】回给模型。
+                    _to = (tuning.f("SUBAGENT_HOLD_TIMEOUT")
+                           if name in HOLD_TOOLS
+                           else tuning.f("SUBAGENT_TIMEOUT"))
+                    _sr = await subagent.run(name, handler(args),
+                                             timeout=_to, key=key)
+                    if _sr.ok:
+                        result = _sr.value
+                    else:
+                        outcome = "fail"
+                        _FAILED_TURN.add(name)
+                        result = (f"【工具失败】{name} {_sr.status}"
+                                  f"（{_sr.note}）。这一轮不要再调它；"
+                                  f"也不要跟对方说已经做好了 —— "
+                                  f"要么换个办法，要么直说没弄成。")
                 elif _tr.status in ("failed", "timeout", "rejected"):
                     outcome = "fail"
                     _FAILED_TURN.add(name)
+                    # 2026-12-05：registry 那条路的超时也要进汇报单
+                    subagent.report(key, name,
+                                    "超时" if _tr.status == "timeout" else "失败",
+                                    str(_tr.error or _tr.status))
                     result = (f"【工具失败】{name} 没跑起来"
                               f"（{_tr.error or _tr.status}）。"
                               f"这一轮不要再调它；也不要跟对方说已经做好了 —— "
@@ -1661,12 +1709,32 @@ async def _private_history_slice(ev, n: int) -> str:
             # ⚠️ 不能边取边 [:70]：私聊里发一段长需求，会被砍成 70 字开头，
             #    她只能靠那 70 字猜，等于没看到（2026-11-13 群聊同款事故）。
             picked = []
+            # 2026-12-05：NapCat 的历史里图片只有「[图]」，图里的字全丢。
+            # 用本地 dialogue_log 的 vision 按「同一人 + ±2 分钟」补上，
+            # 否则翻历史也救不了「截图里写了啥」。
+            _vis_idx = []
+            try:
+                from . import dialogue_log as _dl_v
+                _vis_idx = [r for r in _dl_v.load_recent(f"private_{uid}",
+                                                         limit=max(20, n * 2))
+                            if str(r.get("vision") or "").strip()]
+            except Exception:
+                _vis_idx = []
             for m in msgs[-n:]:
                 ts = float(m.get("time") or 0)
                 t = time.strftime("%H:%M", time.localtime(ts)) if ts else ""
                 body = re.sub(r"\s+", " ", _seg_text(m.get("message") or m.get("raw_message")))
                 if not body:
                     continue
+                if body.strip() in ("[图]", "[图片]") and _vis_idx:
+                    _uid_m = str(m.get("user_id") or "")
+                    for _r in _vis_idx:
+                        if str(_r.get("qq") or "") != _uid_m:
+                            continue
+                        if abs(float(_r.get("ts") or 0) - ts) > 120:
+                            continue
+                        body = "[图片] " + str(_r.get("vision") or "").strip()
+                        break
                 picked.append((t, m, body))
             quotas = _alloc_history_quota([p[2] for p in picked])
             lines = []
@@ -4229,6 +4297,13 @@ async def _call_llm_legacy(
                   "翻不到才说「往前翻了 20 条也没有」，"
                   "**不许说「没听到 / 看不到 / 折叠了」**。")})
 
+        # 子 agent 汇报：这一轮哪些工具/子任务超时、失败、卡住了。
+        # 用户 2026-12-05：「失败或卡住要对主 LLM 有个汇报」—— 不汇报她就会
+        # 以为画图成功了，接着编一段画面描述发出去。
+        _sub_rep = subagent.render(key)
+        if _sub_rep:
+            msgs.append({"role": "system", "content": _sub_rep})
+
         # 历史之后才放每轮变化的块：背景/记忆/档案/心情都不该插在历史前面。
         msgs.extend(_dyn_after)
 
@@ -4690,7 +4765,7 @@ async def _call_llm_legacy(
                 # 模型要调工具 → 执行 + 回填，再让它继续生成
                 logger.info(f"[TOOL] 第 {_turn + 1} 轮，模型请求 {len(calls)} 个工具")
                 msgs.append(msg)
-                msgs.extend(await _run_tool_calls(calls))
+                msgs.extend(await _run_tool_calls(calls, key=key))
                 # 👇 她调了 stay_silent（自己不想说，或安静状态被强制）→ 立刻收工。
                 #    不能让它继续生成正文，否则「不想说」等于白说。
                 if TOOL_CTX.get("silent"):

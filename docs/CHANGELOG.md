@@ -33,10 +33,26 @@
   模拟测试（`scripts/test_history_recall.py`，假群 25 条 + 事实埋在第 15 条）——
   改前 prompt 里**根本没有**那条事实（历史块只有 8 条），真模型回
   「这个我还真没听到」还编了一句；`_history_slice('20')` 本身翻得到。
-  改后：`_looks_like_recall()` 认出「刚才/之前/上次…说/叫/那个」「叫什么来着」
-  「还记得」这类回忆型问题 → **这一轮自动翻 20 条**塞进 prompt（离当前消息最近），
+  改后：`recall_score()` **加权打分**（「叫什么来着」5 分、「还记得」4 分、
+  「刚才/之前/上次」2 分、「那个」1 分、疑问尾巴 +1、长段落 −2，
+  阈值 `RECALL_SCORE_MIN=3`，用户：「别用正则硬匹配，搞个打分」）命中
+  → **这一轮自动翻 20 条**塞进 prompt（离当前消息最近），
   并明令「翻到了就说、翻不到才说往前翻了 20 条也没有，不许说没听到/折叠了」。
   实测回复：「布丁呀，三岁的橘猫，你刚还嘴硬说它不胖，就是毛厚」。
+- **子 agent 没有降级 / 失败不汇报**（用户：「每个子 agent 都要有降级功能，
+  处理失败或者卡住要对主 LLM 有个汇报，否则某些子 agent 没部署，任务过去永远阻塞」）：
+  新增 `services/subagent.py` —— `run()`（硬超时 + 异常兜底 + 记账，永远有返回值）、
+  `report()`/`render()`（本轮的失败单渲染成 prompt 段，由 `call_llm` 注入）、
+  `watch_loop()`（跑超 `SUBAGENT_STALL_SEC=60s` 记「卡住」，只记账不杀任务；
+  用 `on_startup` + 首次 `begin()` 懒启动 —— 真机验证容器重启后
+  `on_bot_connect` 不一定再触发，只挂那个会永远不启动）。
+  接入：`_run_tool_calls` 的裸 `await handler(args)` 改成 `subagent.run`
+  （普通工具 `SUBAGENT_TIMEOUT=90s`，hold 工具 `SUBAGENT_HOLD_TIMEOUT=600s`，
+  超时回【工具失败·超时】）；`reply_pipeline._step` / `fail` 的每个阶段
+  超时和异常都写汇报单；registry 超时也记一笔。
+  回归：`scripts/test_subagent_degrade.py`（sleep 60 的假工具 2s 被掐断、
+  抛异常的变【工具失败】、汇报单含超时/失败不含成功、inflight 可见、
+  「卡住」可写入、打分判定 8 条全对）。
 - **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
   `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
   `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。
