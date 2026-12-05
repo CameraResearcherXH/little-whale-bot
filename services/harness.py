@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -77,6 +78,24 @@ def owner_only() -> bool:
 
 def _timeout() -> float:
     return float(tuning.f("HARNESS_TIMEOUT") or 300.0)
+
+
+def default_template() -> str:
+    """没配 HARNESS_CLI 时的默认模板。
+
+    2026-12-05 用户实测：DSH 的**非交互入口是 `dsh headless`**（不是 `dsh run`），
+    任务文本是**位置参数**（`dsh headless "把测试跑一遍"`），不是 `--prompt`。
+    所以默认就按这个来；参数名如果版本不同，改 HARNESS_CLI 覆盖即可。
+    """
+    return _env("HARNESS_CLI_DEFAULT") or "{exe} headless {prompt}"
+
+
+def _strip_ansi(text: str) -> str:
+    """去掉终端颜色码 —— headless 会把日志和答案一起打到 stdout。"""
+    try:
+        return re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", str(text or ""))
+    except Exception:
+        return str(text or "")
 
 
 def _cli_candidates() -> list:
@@ -247,11 +266,10 @@ def build_context(session_key: str, speaker_qq: str = "", speaker_name: str = ""
 
 
 async def _call_cli(prompt: str, sess: dict, timeout: float = 0) -> str:
-    tmpl = _env("HARNESS_CLI")
+    tmpl = _env("HARNESS_CLI") or default_template()
     if not tmpl:
-        return ("还没配置 HARNESS_CLI。\n"
-                "在 .env 里写：HARNESS_CLI=dsh run --cwd {cwd} --session {session} --prompt {prompt}\n"
-                "（{prompt} / {cwd} / {session} 会被替换；也可以改成你们自己的 dsh 命令）")
+        return ("还没配置 HARNESS_CLI，也没找到 dsh。\n"
+                "在 .env 里写：HARNESS_CLI={exe} headless {prompt}")
     if "{exe}" in tmpl:
         _exe = resolve_exe()
         if not _exe:
@@ -286,8 +304,8 @@ async def _call_cli(prompt: str, sess: dict, timeout: float = 0) -> str:
                     f"（docs/harness-bridge.md §9）。\n"
                     f"· 也可以先 `/h 自检` 看缺哪一项。")
         return f"harness 启动失败：{type(e).__name__}: {e}"
-    out = (r.stdout or "").strip()
-    err = (r.stderr or "").strip()
+    out = _strip_ansi(r.stdout or "").strip()
+    err = _strip_ansi(r.stderr or "").strip()
     if r.returncode != 0 and not out:
         return f"harness 退出码 {r.returncode}：{(err or '(无输出)')[:800]}"
     return out or err or "（harness 没有输出）"
@@ -381,19 +399,19 @@ def probe() -> str:
 
     exe = ""
     path = ""
-    if tmpl:
-        try:
-            if "{exe}" in tmpl:
-                path = resolve_exe()
-                exe = path or "{exe}"
-            else:
-                exe = (_split_cmd(tmpl) or [""])[0]
-                path = shutil.which(exe) or (exe if Path(exe).exists() else "")
-        except Exception:
-            exe = ""
+    _eff = tmpl or default_template()
+    try:
+        if "{exe}" in _eff:
+            path = resolve_exe()
+            exe = path or "{exe}"
+        else:
+            exe = (_split_cmd(_eff) or [""])[0]
+            path = shutil.which(exe) or (exe if Path(exe).exists() else "")
+    except Exception:
+        exe = ""
     if not tmpl:
-        lines.append("· CLI 模板：❌ 没配 HARNESS_CLI")
-    elif not exe:
+        lines.append(f"· CLI 模板：未配置，用默认 `{_eff}`")
+    if not exe:
         lines.append("· CLI 模板：❌ 解析不出命令")
     else:
         lines.append(f"· CLI 命令 `{exe}`：{path or '❌ 找不到'}")
@@ -403,11 +421,20 @@ def probe() -> str:
                                               and exe.lower().endswith((".cmd", ".bat"))) else [exe]
                 r = subprocess.run(_run + ["--help"], capture_output=True,
                                    text=True, timeout=15)
-                head = (r.stdout or r.stderr or "").strip().splitlines()[:2]
+                head = _strip_ansi(r.stdout or r.stderr or "").strip().splitlines()[:2]
                 lines.append(f"· `--help`：退出码 {r.returncode}｜"
                              + " / ".join(head)[:160])
             except Exception as e:
                 lines.append(f"· `--help` 失败：{type(e).__name__}: {str(e)[:100]}")
+            # 2026-12-05：非交互入口是 `dsh headless`，单独探一次
+            try:
+                r2 = subprocess.run(_run + ["headless", "--help"], capture_output=True,
+                                    text=True, timeout=15)
+                head2 = _strip_ansi(r2.stdout or r2.stderr or "").strip().splitlines()[:3]
+                lines.append(f"· `headless --help`：退出码 {r2.returncode}｜"
+                             + " / ".join(head2)[:200])
+            except Exception as e:
+                lines.append(f"· `headless --help` 失败：{type(e).__name__}: {str(e)[:100]}")
 
     # 桌面版自带 CLI（2026-12-05 更正：不是「接不上」）
     _det = resolve_exe()
@@ -415,8 +442,10 @@ def probe() -> str:
                  + ("" if _det else
                     "（找过 PATH、%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\"
                     "resources\\runtime\\cli\\bin\\dsh.cmd、D:\\deepseek\\…）"))
+    lines.append(f"· 当前模板：{tmpl or default_template()}"
+                 + ("（默认）" if not tmpl else ""))
     if _det and not tmpl:
-        lines.append(f"· 可直接填：HARNESS_CLI={{exe}} run --prompt {{prompt}}"
+        lines.append(f"· 可直接填：HARNESS_CLI={{exe}} headless {{prompt}}"
                      f"\n  HARNESS_CLI_BIN={_det}")
 
     lines.append(f"· HTTP 地址：{url or '❌ 没配 HARNESS_URL'}")
@@ -450,6 +479,8 @@ def status(session_key: str) -> str:
     return (
         "🧰 Harness 桥\n"
         f"· 后端：{_env('HARNESS_BACKEND', 'cli')}\n"
+        f"· 模板：{_env('HARNESS_CLI') or default_template()}"
+        f"{'' if _env('HARNESS_CLI') else '（默认 headless）'}\n"
         f"· 会话：{sess.get('id')}\n"
         f"· 工作目录：{sess.get('cwd')}\n"
         f"· 超时：{_timeout():.0f}s｜最大输出：{_max_output()} 字\n"

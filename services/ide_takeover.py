@@ -282,7 +282,7 @@ def status() -> str:
         + f"\n· 范围：{scope()}｜超时：{_timeout():.0f}s｜最多 {_max_chars()} 字"
         + f"\n· 失败回退 API：{'是' if _fallback() else '否'}"
         + f"\n· 后端：{_env('HARNESS_BACKEND', 'cli')}"
-        + (f"｜命令：{_env('HARNESS_CLI')[:60]}" if _env("HARNESS_CLI") else "")
+        + (f"｜命令：{(_env('HARNESS_CLI') or '{exe} headless {prompt}')[:60]}")
         + (f"｜地址：{_env('HARNESS_URL')}" if _env("HARNESS_URL") else "")
         + ("" if backend_ready() else
            "\n⚠️ 后端还没配：打开接管后会全部回退 API"

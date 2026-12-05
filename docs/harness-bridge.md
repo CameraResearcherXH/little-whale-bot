@@ -50,7 +50,7 @@ CODE_AGENT=harness
 
 # 后端一：本地 CLI（推荐）
 HARNESS_BACKEND=cli
-HARNESS_CLI=dsh run --cwd {cwd} --session {session} --prompt {prompt}
+HARNESS_CLI={exe} headless {prompt}
 
 # 后端二：HTTP（DSH 暴露了接口时用）
 # HARNESS_BACKEND=http
@@ -65,7 +65,11 @@ HARNESS_CONTEXT=1
 HARNESS_OWNER_ONLY=1
 ```
 
-`{prompt}` / `{cwd}` / `{session}` 会被替换；命令用 `shlex.split` 解析，**不经过 shell**。
+`{prompt}` / `{cwd}` / `{session}` / `{exe}` 会被替换；命令用 `shlex.split` 解析，**不经过 shell**。
+
+> **2026-12-05：非交互入口是 `dsh headless`，不是 `dsh run`。**
+> 任务文本是**位置参数**（`dsh headless "把测试跑一遍"`），不是 `--prompt`。
+> 所以默认模板就是 `{exe} headless {prompt}`；你那版要是支持 `--prompt`，改 `HARNESS_CLI` 覆盖即可。
 
 > 不同 DSH 版本的 CLI 参数可能不一样。先用 `dsh --help` 看你们那版的
 > 「非交互执行一条 prompt」怎么写，再把模板填进 `HARNESS_CLI`。
@@ -159,7 +163,7 @@ HTTP 接口（可以后续加一个 `/api/harness/push`）。
 
 ```ini
 HARNESS_BACKEND=cli
-HARNESS_CLI={exe} run --prompt {prompt}
+HARNESS_CLI={exe} headless {prompt}
 ```
 
 `{exe}` 会自动按顺序找：PATH 里的 `dsh` → `HARNESS_CLI_BIN` → `%LOCALAPPDATA%\Programs\DeepSeek Harness\…\dsh.cmd`
@@ -174,7 +178,7 @@ HARNESS_CLI_BIN=C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Harness
 ### 9.3 填法二：模板里写绝对路径
 
 ```ini
-HARNESS_CLI=cmd /c "C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" run --prompt {prompt}
+HARNESS_CLI=cmd /c "C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" headless {prompt}
 ```
 
 两个坑已经在代码里处理掉了，不用自己绕：
@@ -184,12 +188,12 @@ HARNESS_CLI=cmd /c "C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Har
 
 ### 9.4 子命令要自己对一下版本
 
-我们不知道你那版 `dsh` 的「非交互跑一条 prompt」到底叫什么（`run` / `exec` / `-p`）。
-先跑一次看帮助，再决定模板：
+入口是 `dsh headless`（用户 2026-12-05 确认）。但它**接不接受额外参数**（`--cwd` / `--session` / `--json`）
+各版本可能不同，先跑一次看帮助：
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" --help
-& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" run --help
+& "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\runtime\cli\bin\dsh.cmd" headless --help
 ```
 
 ### 9.5 自检会直接告诉你填什么
@@ -230,7 +234,7 @@ HARNESS_CLI=cmd /c "C:\Users\你的用户名\AppData\Local\Programs\DeepSeek Har
 ```ini
 # 用哪个后端（你来定）
 HARNESS_BACKEND=cli            # cli | http
-HARNESS_CLI=...                # cli：IDE 的非交互命令，支持 {prompt} {cwd} {session}
+HARNESS_CLI=...                # cli：默认 {exe} headless {prompt}，一般不用填
 # HARNESS_URL=http://127.0.0.1:8787/api/chat
 # HARNESS_TOKEN=
 
