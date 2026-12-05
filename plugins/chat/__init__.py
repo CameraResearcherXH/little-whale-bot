@@ -4267,33 +4267,75 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
 # 覆盖原有的。在这个基础上去累计。只有主人可以用」
 # 为什么要「写入」而不是「加」：调试/校准的时候要一个确定起点，
 # bump_affinity 只会在旧值上加，而且受每日上限约束，压不到想要的值。
-affinity_write_cmd = on_command("好感写入", aliases={"写好感", "设置好感"},
+_AFFINITY_CMDS = ("好感写入", "写好感", "设置好感")
+
+
+def _affinity_write_rule(event: MessageEvent) -> bool:
+    """2026-12-05：不用 on_command —— 群里习惯「@她 再打字」，
+    plaintext 会以空格开头，CommandRule 的前缀匹配直接失配，
+    于是 `/好感写入` 永远不触发（用户：「写不进去」）。"""
+    t = str(event.get_plaintext() or "").strip()
+    # 「@某人 /好感写入」：真 at 段不进 plaintext，但有人会手打 @名字
+    while t.startswith("@"):
+        t = (t.split(None, 1)[1] if len(t.split(None, 1)) > 1 else "").strip()
+    for _p in ("/", "／", "!"):
+        t = t.lstrip(_p).lstrip()
+    return any(t.startswith(c) for c in _AFFINITY_CMDS)
+
+
+affinity_write_cmd = on_message(rule=Rule(_affinity_write_rule),
                                 priority=4, block=True)
 
 
 @affinity_write_cmd.handle()
-async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+async def _(bot: Bot, event: MessageEvent):
     if not is_owner(str(event.user_id)):
         await affinity_write_cmd.finish("这个只有主人能改。")
 
     target = ""
-    for seg in args:
+    for seg in event.get_message():
         if seg.type == "at":
             target = str(seg.data.get("qq") or "")
             break
 
-    raw = args.extract_plain_text().strip()
-    m = re.search(r"[-+]?\d+(?:\.\d+)?", raw)
+    raw = str(event.get_plaintext() or "").strip()
+    for _p in ("/", "／", "!"):
+        raw = raw.lstrip(_p).lstrip()
+    for c in _AFFINITY_CMDS:
+        if raw.startswith(c):
+            raw = raw[len(c):].strip()
+            break
+
+    nums = re.findall(r"[-+]?\d+(?:\.\d+)?", raw)
     if not target:
-        target = await _resolve_name_in_group(bot, event, raw.split()[0] if raw else "")
+        # 6~12 位纯数字当 QQ；否则把第一个非数字词当群名片
+        for x in nums:
+            _x = x.lstrip("-+")
+            if _x.isdigit() and 5 <= len(_x) <= 12:
+                target = _x
+                break
+        if not target:
+            _name = next((w for w in raw.split() if not re.fullmatch(
+                r"[-+]?\d+(?:\.\d+)?", w)), "")
+            if _name:
+                target = await _resolve_name_in_group(bot, event, _name)
     if not target or not str(target).isdigit():
         await affinity_write_cmd.finish(
             "格式：/好感写入 @某人 0.99　（也可以写 QQ 号，范围 -1 ~ 1）")
+
+    # 数值：优先带小数点的（0.99），否则取不是 target 的最后一个数
+    m = None
+    for x in reversed(nums):
+        if x.lstrip("-+") == str(target):
+            continue
+        m = x
+        if "." in x:
+            break
     if not m:
         await affinity_write_cmd.finish(
             "还差一个数值：/好感写入 @某人 0.99　（范围 -1 ~ 1）")
 
-    val = float(m.group())
+    val = float(m)
     if val < -1.0 or val > 1.0:
         val = max(-1.0, min(1.0, val))
         _clamped = "（超出 -1~1，已夹到边界）"

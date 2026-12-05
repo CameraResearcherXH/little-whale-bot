@@ -181,9 +181,34 @@ async def _unmute_member(args: dict) -> str:
 
 async def _set_member_title(args: dict) -> str:
     who = args.get("user") or args.get("user_id") or ""
-    return await _admin_call("set_group_special_title",
-                             {"user_id": who,
-                              "special_title": str(args.get("title") or "")})
+    title = str(args.get("title") or "")
+    out = await _admin_call("set_group_special_title",
+                            {"user_id": who, "special_title": title})
+    # 2026-12-05 真机：她回「头衔挂上了」，群友当场指出「群头衔只有群主能给」。
+    # QQ 的专属头衔**只有群主**能设，管理员调接口不报错但不生效 ——
+    # 所以这里查一次成员信息，按事实说话，别让她空口答应。
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    try:
+        _gid = getattr(ev, "group_id", None)
+        _uid = str(who)
+        if _uid.strip().lower() in ("我", "自己", "本人", "me", "myself", "俺", "咱"):
+            _uid = str(getattr(ev, "user_id", "") or "")
+        if bot and _gid and _uid.isdigit():
+            info = await bot.call_api("get_group_member_info",
+                                      group_id=int(_gid),
+                                      user_id=int(_uid), no_cache=True)
+            got = str((info or {}).get("title")
+                      or (info or {}).get("special_title") or "")
+            if title and got == title:
+                return f"改好了：头衔「{title}」已生效。"
+            if title:
+                return (f"没改成（现在还是「{got or '无头衔'}」）。"
+                        f"QQ 的群头衔只有**群主**能设，管理员改不动；"
+                        f"要么让群主来改，要么我给他改群名片。")
+    except Exception as e:
+        logger.debug(f"[NAPCAT] 头衔复核失败: {type(e).__name__}: {e}")
+    return out
 
 
 llm_mod.register_tool(
@@ -238,10 +263,11 @@ llm_mod.register_tool(
         "function": {
             "name": "set_member_title",
             "description": (
-                "给群成员设专属头衔（她得是管理员）。"
+                "给群成员设专属头衔（QQ 规定**只有群主**能设，管理员调了也不生效）。"
                 "「给我个头衔」「给他个『摸鱼王』头衔」都走这个；"
                 "user 填「我」= 刚才说话的人；留空 title = 取消头衔。"
-                "**用户要头衔时必须真的调这个**，别只在嘴上答应。"
+                "**用户要头衔时必须真的调这个**，别只在嘴上答应；"
+                "调用后按返回结果说，没成功就说没权限，别编。"
             ),
             "parameters": {
                 "type": "object",

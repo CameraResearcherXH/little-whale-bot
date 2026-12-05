@@ -651,6 +651,21 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         f"{direct_url.split('?')[0][:120]}）"
                     )
                 else:
+                    # 2026-12-05：点歌名里塞了 B 站短链（b23.tv）→ 以前直接拿去
+                    # 当歌名搜网易云，搜不到就喊「找不到《https://b23.tv/xxx》」，
+                    # 用户看到一句莫名其妙的找不到、然后歌又出来了。
+                    # 这里先把链接解析成标题，再按标题搜。
+                    if re.match(r"^https?://", str(song_name or "")):
+                        try:
+                            from services import link_preview as _lp
+                            _d = await _lp.bili_detail(str(song_name)) or {}
+                            _t = str(_d.get("title") or "").strip()
+                            if _t:
+                                logger.info(f"[SONG] 链接解析出标题《{_t}》，按标题搜")
+                                song_name = _t
+                        except Exception as _le:
+                            logger.debug(f"[SONG] 链接解析标题失败: "
+                                         f"{type(_le).__name__}: {_le}")
                     wanted_id = await resolve_song_id(song_name)
                     songs = []
                     if wanted_id:
