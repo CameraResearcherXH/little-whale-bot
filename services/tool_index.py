@@ -49,7 +49,10 @@ _ALIAS = {
     "steam_judge": "steam 游戏评测 值不值",
     # 2026-12-04：用户说「给我p一张手枪图」时 petpet 完全没进候选 ——
     # 别名里只有「摸摸/摸头」，模型根本没看到这个工具，只能回「P图我不会」。
-    "petpet": "摸摸 摸头 拍一拍 揉一揉 头像表情包 P图 做表情 表情包",
+    # 2026-12-05：反过来又踩了另一头 —— 「摸摸头/贴贴」这类亲昵说法也命中，
+    # 她就现场做一张头像表情包。用户要求「只有我要求 p 再 p」，
+    # 所以别名只留「明确要做图」的说法。
+    "petpet": "头像表情包 P图 做表情 表情包",
     "api_usage": "额度 用量 花费 token",
     "hash_decode": "哈希 md5 base64 解码 解密",
     "chat_switch": "安静 休息 别说话",
@@ -78,8 +81,10 @@ _KEYWORDS = {
     "steam_judge": "steam 游戏 评测 好不好玩 值不值",
     # 2026-12-04：把 petpet 支持的 15 个动作全写进触发词。
     # 「手枪」以前不在里面，用户要手枪图时它一分都拿不到。
-    "petpet": ("摸 拍 揉 头 贴贴 亲 抱 捏 戳 打拳 锤 砸 吸 顶 撕 丢 舔 追火车 "
-               "手枪 头像 表情 表情包 P图"),
+    # 2026-12-05：去掉「摸/拍/揉/头/贴贴/亲/抱/戳」——这些是日常亲昵词，
+    # 不是「要做图」的信号（用户：「只有我要求 p 再 p 才合适」）。
+    "petpet": ("P图 表情包 做表情 头像表情 捏 打拳 锤 砸 吸 顶 撕 丢 舔 "
+               "追火车 手枪"),
     "api_usage": "额度 用量 花了 多少 token",
     "hash_decode": "哈希 md5 sha base64 解码 解密 编码",
     "chat_switch": "安静 闭嘴 休息 别回",
@@ -94,7 +99,9 @@ _KIND_BOOST = {
             "profile_card", "api_usage", "hash_decode", "steam_judge", "daily_luck"),
     "command": ("sing", "petpet", "rollpig", "sticker_save", "girls_2d",
                 "set_call", "remember", "web_fetch", "daily_luck"),
-    "vent": ("petpet", "sticker_save"),
+    # 2026-12-05：倾诉/吐槽轮不再给 petpet 加分（以前「今天好累」也可能
+    # 被她做成一张摸头表情包，很突兀）。安慰用表情包就够了。
+    "vent": ("sticker_save",),
 }
 
 # 建好的索引：{"fp": 指纹, "docs": {工具名: 词集}, "idf": {词: 权重}}
