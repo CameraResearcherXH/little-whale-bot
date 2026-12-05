@@ -11098,6 +11098,15 @@ async def _tool_look_image(args: dict) -> str:
     from services import dialogue_log as _dl
     from plugins import vision_agent as _va
 
+    # 2026-12-05：这条之前已经识过 → 直接给旧结论，别重新识图
+    # （省一次视觉调用 + 十几秒；用户：「也不用重新识图」）。
+    if mid:
+        _hit = _dl.vision_of(mid)
+        if _hit:
+            return (f"（消息 {mid} 这张之前已经看过了）"
+                    f"{str(_hit.get('vision') or '')[:300]}\n"
+                    "（要查出处用 vision_source，不用再看一遍画面。）")
+
     local = ""          # 本地图片路径
     url = ""            # 兜底直链
     where = ""
@@ -11136,10 +11145,16 @@ async def _tool_look_image(args: dict) -> str:
             rows = []
         if rows:
             rec = rows[0]
-            local = str(Path(_dl.IMG_DIR).parent / str(rec.get("img") or ""))
             _who = str(rec.get("who") or _qq or "他")
             _ago = int((time.time() - float(rec.get("ts") or time.time())) / 60)
             where = f"{_who} {_ago} 分钟前发的那张"
+            # 识图结果已经在对话日志里 → 直接用，不用再跑一遍视觉
+            if str(rec.get("vision") or "").strip():
+                _mid_hit = str(rec.get("mid") or "")
+                return (f"（{where} 之前看过）{str(rec.get('vision'))[:300]}"
+                        + (f"\n（消息号 {_mid_hit}；要查出处直接交给 vision_source。）"
+                           if _mid_hit else ""))
+            local = str(Path(_dl.IMG_DIR).parent / str(rec.get("img") or ""))
 
     # ④ 会话最近一张
     if not url and not local:

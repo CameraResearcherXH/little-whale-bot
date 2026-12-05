@@ -1030,6 +1030,13 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
     except Exception:
         pass
 
+    # 2026-12-05 用户：「图片消息 id 的内容写上……下一轮看到的历史消息就知道内容了，
+    # 也不用重新识图」。给摘要带上消息号：历史里就是「[图片#1966xxx] 内容…」，
+    # 她要再看/查出处可以直接把这个号交给 look_image / vision_source。
+    _mid_now = str(getattr(event, "message_id", "") or "")
+    if _mid_now:
+        _brief = f"[图片#{_mid_now}] {_brief}"
+
     # 👇 也写进群聊上下文：否则后续对话她完全不记得「刚才有人发了张图」，
     #    只靠一次性的 [图片识别结果] 推入队列，聊两句就忘了。
     if isinstance(event, GroupMessageEvent):
@@ -1077,7 +1084,10 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
             gid, _who_label, uid, "[图片]",
             kind="user", img=img_rel, vision=desc,
             extra={"anime": rec.get("work", ""), "char": rec.get("char", ""),
-                   "source": rec.get("source", "")},
+                   "source": rec.get("source", ""),
+                   # 消息号：下一轮历史里带上「[图片#mid] 内容…」，
+                   # 也能按号命中缓存，不用重新识图
+                   "mid": _mid_now},
         )
     except Exception as e:
         logger.debug(f"[VISION] 落盘失败: {e}")

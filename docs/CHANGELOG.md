@@ -14,6 +14,11 @@
   新增 `dialogue_log.media_text()`（占位符 + 识图内容），`group_scene.seed_from_log`、
   `[[HISTORY]]` 的日志兜底、私聊 `_db_history`、NapCat 私聊历史（同人 ±2 分钟补 vision）
   全部改走它；`_db_history` 对识图报告先取 `图里文字：` 再截断（110 → 240 字）。
+- **图片消息带号 + 识图缓存复用**（用户：「图片消息 id 的内容写上……下一轮看到的历史消息
+  就知道内容了，也不用重新识图」）：识图落盘时把 `mid` 一起写进 `dialogue_log`，
+  历史里渲染成「[图片#1966xxx] 内容：…」，她能直接拿这个号再查；
+  `look_image` 先按 mid 查 `dialogue_log.vision_of()`，命中就回旧结论，
+  不再跑视觉模型（省一次调用 + 十几秒）；「按人找图」那条路同样先用缓存。
 - **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
   `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
   `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。

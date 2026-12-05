@@ -93,8 +93,32 @@ def media_text(rec: dict, vision_max: int = 120) -> str:
     if not vis:
         return txt
     if txt in _MEDIA_ONLY:
-        return f"{txt or '[图片]'} {vis[:vision_max]}"
+        # 带上消息号：下一轮看到「图片消息 1966xxx：内容…」就知道是哪张，
+        # 想再看/查出处可以直接拿这个号，不用重新识图。
+        _mid = str((rec or {}).get("mid") or "").strip()
+        _tag = f"[图片#{_mid}]" if _mid else (txt or "[图片]")
+        return f"{_tag} 内容：{vis[:vision_max]}"
     return txt
+
+
+def vision_of(mid: str, limit: int = 600, days: int = 3) -> dict:
+    """按消息号找**已经识别过**的图（返回那条记录，找不到返回 {}）。
+
+    2026-12-05 用户：「图片消息id的内容写上……这样下一轮看到的历史消息就知道内容了，
+    也不用重新识图」。look_image / 翻历史都可以先来这里查一次，
+    命中就直接用旧结论，省一次视觉调用（也省十几秒）。
+    """
+    mid = str(mid or "").strip()
+    if not mid:
+        return {}
+    try:
+        rows = load_recent("", limit=limit, days=days)
+    except Exception:
+        return {}
+    for r in reversed(rows):
+        if str(r.get("mid") or "") == mid and str(r.get("vision") or "").strip():
+            return r
+    return {}
 
 
 def save_image(image_bytes: bytes, fp: str = "") -> str:
