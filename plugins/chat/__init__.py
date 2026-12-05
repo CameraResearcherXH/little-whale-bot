@@ -1142,7 +1142,14 @@ def _append_self_line(gid, text, ts: float | None = None) -> bool:
 
 
 def _at_targets(event) -> set:
-    """消息里 @ 了谁（QQ 号集合）。"""
+    """消息里 @ 了谁（QQ 号集合）。
+
+    2026-12-05：有些消息（尤其「引用 + @」同时出现）在 NapCat 上
+    `message` 段里**拿不到 at**，但 `raw_message` 里明明有 `[at:qq=…]`。
+    真机：`[reply:id=47610816][at:qq=3877453062] 杂鱼，杂鱼` 被记成
+    「姐姐 → 大家：杂鱼，杂鱼」，她以为在说自己。
+    所以段里拿不到就退回 raw_message 正则。
+    """
     out = set()
     try:
         for seg in event.get_message():
@@ -1152,6 +1159,13 @@ def _at_targets(event) -> set:
                     out.add(qq)
     except Exception:
         pass
+    if not out:
+        try:
+            for qq in re.findall(r"\[(?:CQ:)?at[,:]qq=(\d+)\]",
+                                 str(getattr(event, "raw_message", "") or "")):
+                out.add(qq)
+        except Exception:
+            pass
     return out
 
 
@@ -1410,11 +1424,29 @@ async def _at_text(event: MessageEvent) -> str:
     带上**完整 QQ 号**（不是尾 4 位）：她要拿这个号去 [[[POKE|QQ号]]]，
     尾 4 位不够用。
     """
+    qqs = []
     try:
-        segs = [s for s in event.get_message() if s.type == "at"]
+        for s in event.get_message():
+            if s.type == "at":
+                q = str((s.data or {}).get("qq") or "").strip()
+                if q:
+                    qqs.append(q)
     except Exception:
-        return ""
-    if not segs:
+        qqs = []
+    # 段里拿不到 → 退回 raw_message（「引用 + @」同现时真机踩过）
+    if not qqs:
+        try:
+            qqs = re.findall(r"\[(?:CQ:)?at[,:]qq=(\d+)\]",
+                             str(getattr(event, "raw_message", "") or ""))
+        except Exception:
+            qqs = []
+    if not qqs:
+        try:
+            _raw0 = str(getattr(event, "raw_message", "") or "")
+            if "[at:" in _raw0 or "[CQ:at" in _raw0:
+                logger.warning(f"[AT] raw 里有 @ 但解析不出来：{_raw0[:80]!r}")
+        except Exception:
+            pass
         return ""
 
     gid = getattr(event, "group_id", None)
@@ -1426,8 +1458,8 @@ async def _at_text(event: MessageEvent) -> str:
             members = []
 
     out = []
-    for s in segs:
-        qq = str((s.data or {}).get("qq") or "").strip()
+    for qq in qqs:
+        qq = str(qq or "").strip()
         if not qq:
             continue
         if qq in ("all", "everyone"):
