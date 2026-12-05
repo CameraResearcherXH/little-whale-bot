@@ -739,6 +739,49 @@ def set_affinity(qq: str, value: float, reason: str = "主人写入") -> tuple:
     return old, target
 
 
+def set_intimacy(qq: str, value: float, reason: str = "主人写入") -> tuple:
+    """**硬写**亲密度（主人用 `/亲密度写入 @某人 0.8`）。
+
+    和 `set_affinity` 的区别：亲密度是**派生量**（bond 记录 + 好感×0.25 算出来的），
+    没有可写的落点。所以这里写一个 `intimacy_override`：
+      · 刚写完读出来就是 target；
+      · 之后按 30 天半衰滑回「自然算出来的值」，真实相处照常往里加。
+    返回 (旧值, 新值)。
+    """
+    qq = str(qq or "").strip()
+    if not qq.isdigit():
+        return 0.0, 0.0
+    old = float(intimacy(qq))
+    try:
+        target = max(0.0, min(1.0, float(value)))
+    except Exception:
+        return old, old
+    p = get_profile(qq)
+    p["intimacy_override"] = {"v": round(target, 3), "at": time.time(),
+                              "why": str(reason or "")[:40]}
+    hist = p.get("intimacy_log") or []
+    hist.append({"at": time.time(), "from": round(old, 3),
+                 "to": round(target, 3), "why": str(reason or "")[:40]})
+    p["intimacy_log"] = hist[-50:]
+    _save("profile", qq, p)
+    logger.info(f"[PROFILE] 主人写入亲密度 {qq}: {old:+.3f} → {target:+.3f}")
+    return old, target
+
+
+def clear_intimacy_override(qq: str) -> bool:
+    """去掉手写的亲密度，回到纯自然计算。"""
+    qq = str(qq or "").strip()
+    if not qq.isdigit():
+        return False
+    p = get_profile(qq)
+    if "intimacy_override" not in p:
+        return False
+    p.pop("intimacy_override", None)
+    _save("profile", qq, p)
+    logger.info(f"[PROFILE] 清除亲密度覆盖 {qq}")
+    return True
+
+
 def decay_affinity(qq: str, tau_days: float, now: float = 0) -> float:
     """按半衰期把 affinity 往基线 0 拉（τ_eff 由 relationship 按深度系数给）。
 
@@ -1257,7 +1300,19 @@ def intimacy(qq: str) -> float:
         base += get_affinity(qq) * 0.25
     except Exception:
         pass
-    return max(0.0, min(1.0, base))
+    natural = max(0.0, min(1.0, base))
+    # 2026-12-05：主人手写的亲密度（/亲密度写入）。
+    # 不是永久覆盖：按 30 天半衰从「写的值」滑回「自然算出来的值」，
+    # 这样既能把起点钉准，又不会让之后真实的相处记录白攒。
+    try:
+        ov = (get_profile(str(qq)) or {}).get("intimacy_override")
+        if isinstance(ov, dict) and ov.get("v") is not None:
+            age_d = max(0.0, (time.time() - float(ov.get("at") or 0)) / 86400.0)
+            w = 0.5 ** (age_d / max(1.0, float(INTIMACY_HL_D or 30.0)))
+            return max(0.0, min(1.0, float(ov["v"]) * w + natural * (1.0 - w)))
+    except Exception:
+        pass
+    return natural
 
 
 def intimacy_label(v: float) -> str:

@@ -4370,6 +4370,97 @@ async def _(bot: Bot, event: MessageEvent):
         f"之后的事件会在这个值上照常累计。")
 
 
+# ================= /亲密度写入：主人硬写亲密度（0~1）=================
+# 用户 2026-12-05：「我一直以为好感和亲密度是同一套」。不是：
+#   好感 affinity(-1~1) = 喜不喜欢，心情判读写；亲密度 intimacy(0~1) = 熟不熟，
+#   由相处记录 + 好感×0.25 算出来的**派生量**。这里给主人一个写入入口。
+_INTIMACY_CMDS = ("亲密度写入", "写亲密度", "设置亲密度")
+
+
+def _intimacy_write_rule(event: MessageEvent) -> bool:
+    t = str(event.get_plaintext() or "").strip()
+    while t.startswith("@"):
+        t = (t.split(None, 1)[1] if len(t.split(None, 1)) > 1 else "").strip()
+    for _p in ("/", "／", "!"):
+        t = t.lstrip(_p).lstrip()
+    return any(t.startswith(c) for c in _INTIMACY_CMDS)
+
+
+intimacy_write_cmd = on_message(rule=Rule(_intimacy_write_rule),
+                                priority=4, block=True)
+
+
+@intimacy_write_cmd.handle()
+async def _(bot: Bot, event: MessageEvent):
+    if not is_owner(str(event.user_id)):
+        await intimacy_write_cmd.finish("这个只有主人能改。")
+
+    target = ""
+    for seg in event.get_message():
+        if seg.type == "at":
+            target = str(seg.data.get("qq") or "")
+            break
+
+    raw = str(event.get_plaintext() or "").strip()
+    for _p in ("/", "／", "!"):
+        raw = raw.lstrip(_p).lstrip()
+    for c in _INTIMACY_CMDS:
+        if raw.startswith(c):
+            raw = raw[len(c):].strip()
+            break
+
+    nums = re.findall(r"[-+]?\d+(?:\.\d+)?", raw)
+    if not target:
+        for x in nums:
+            _x = x.lstrip("-+")
+            if _x.isdigit() and 5 <= len(_x) <= 12:
+                target = _x
+                break
+        if not target:
+            _name = next((w for w in raw.split() if not re.fullmatch(
+                r"[-+]?\d+(?:\.\d+)?", w)), "")
+            if _name:
+                target = await _resolve_name_in_group(bot, event, _name)
+    if not target or not str(target).isdigit():
+        await intimacy_write_cmd.finish(
+            "格式：/亲密度写入 @某人 0.8　（也可以写 QQ 号，范围 0 ~ 1）")
+
+    m = None
+    for x in reversed(nums):
+        if x.lstrip("-+") == str(target):
+            continue
+        m = x
+        if "." in x:
+            break
+    if not m:
+        await intimacy_write_cmd.finish(
+            "还差一个数值：/亲密度写入 @某人 0.8　（范围 0 ~ 1）")
+
+    val = float(m)
+    _clamped = ""
+    if val < 0 or val > 1:
+        val = max(0.0, min(1.0, val))
+        _clamped = "（超出 0~1，已夹到边界）"
+    old, new = profiles.set_intimacy(target, val, reason="主人写入")
+    _clear_label(target)
+    _who = ""
+    try:
+        _p = profiles.get_profile(target) or {}
+        _who = str(_p.get("call_name") or _p.get("name") or "").strip()
+    except Exception:
+        pass
+    _who = f"{_who}({target})" if _who else f"QQ {target}"
+    _aff = 0.0
+    try:
+        _aff = float(profiles.get_affinity(target) or 0.0)
+    except Exception:
+        pass
+    await intimacy_write_cmd.finish(
+        f"✅ {_who} 的亲密度：{old:.2f} → {new:.2f}{_clamped}\n"
+        f"（好感 {_aff:+.2f} 不受影响）\n"
+        f"之后按 30 天半衰滑回自然值，真实相处照常往上加。")
+
+
 # ================= /好感查：把好感在各个存储里的值都打出来（仅主人）=================
 # 2026-12-05 用户：「写入后档案还是 0.46」。写入日志明明是 0.99，
 # 说明**显示路径和存储路径不是同一个数**（衰减/镜像/缓存各一份）。
@@ -4399,6 +4490,10 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     try:
         lines.append(f"· 亲密度 intimacy = {float(profiles.intimacy(target) or 0):.3f}"
                      f"（档案里那个「关系温度」，和好感是两套数）")
+        _ov = (p.get("intimacy_override") or {})
+        if _ov:
+            lines.append(f"　└ 手写覆盖 {_ov.get('v')}"
+                         f"（{_ov.get('at')}，按 30 天半衰滑回自然值）")
     except Exception:
         pass
     try:
