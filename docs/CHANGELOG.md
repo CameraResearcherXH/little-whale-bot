@@ -72,6 +72,14 @@
   改：**逐段**判而不是只看全局 median —— 每段算 `p50 * 2^(pitch/12)`，
   仍在男声区（< `F0_FEMALE_MIN`）就再抬一个八度，最多抬 3 次。
   实测该组：276/309Hz 保持 +0，152Hz 那段 +0 → **+12**。
+- **复读能跑、翻唱跑不了**（用户 2026-12-05：「明明这条链路跟复读完全一样」）：
+  日志 `[SONG] 本地翻唱异常: ImportError: cannot import name 'capabilities'`。
+  根因：服务器上**漏部署了 6 个 services 模块**
+  （`capabilities` / `local_cover` / `local_draw` / `local_rag` / `local_reflect` /
+  `local_tts`）—— 之前只按「改动过的文件」同步，从没全量比对过。
+  翻唱第一步就要 `from services import capabilities`，直接炸；复读不走这段，所以只有翻唱坏。
+  处理：① 补部署 6 个模块（都是标准库依赖，不会拖慢启动）；② 把这段改成
+  **开关缺失就当走算力机**，不再 `return` 掉整条翻唱；③ 清单从 126 补到 132 条。
 - **卡片音频复读「卡住了」**（`rvc_1796455915_289`，用户 2026-12-05）：
   算力机日志 `📥 [vocal] 下载中` → `❌ [inst] 服务器 404` → 任务失败。
   根因：`rvc_convert_file(with_inst=True)` 把任务类型写成 `rvc_mix`，

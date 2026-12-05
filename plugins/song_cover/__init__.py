@@ -744,9 +744,19 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
             logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}）")
 
             # ---------- 1.5 本地翻唱（NODE_COVER=0）：交给 LOCAL_COVER_CMD ----------
+            # 2026-12-05 真机：服务器上**漏部署了 services/capabilities.py**，
+            # `from services import capabilities` 抛 ImportError → 以前直接
+            # `return res`「本地翻唱异常」，整条翻唱挂掉（复读不走这段，所以只有翻唱坏）。
+            # 它只是个「要不要本地跑」的开关，缺了就当走算力机，别把主流程带崩。
             try:
                 from services import capabilities as _capc
-                if not _capc.use_node("cover"):
+                _local_cover = not _capc.use_node("cover")
+            except Exception as _ce:
+                logger.warning(f"[SONG] capabilities 不可用，按走算力机处理: "
+                               f"{type(_ce).__name__}: {_ce}")
+                _local_cover = False
+            if _local_cover:
+                try:
                     from services import local_cover as _lcv
                     if not _lcv.enabled():
                         res["error"] = "本地翻唱未配置（LOCAL_COVER_CMD 为空）"
@@ -770,13 +780,14 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         _mb = 0.0
                     res.update({"ok": True, "path": _p, "title": song_title,
                                 "song_id": song_id, "size_mb": _mb,
-                                "stage": "local", "gender": str((gender_info or {}).get("gender") or "")})
+                                "stage": "local",
+                                "gender": str((gender_info or {}).get("gender") or "")})
                     logger.info(f"[SONG] 本地翻唱完成：{_p}（{_mb} MB）")
                     return res
-            except Exception as _lce:
-                logger.warning(f"[SONG] 本地翻唱异常: {type(_lce).__name__}: {_lce}")
-                res["error"] = f"本地翻唱异常：{type(_lce).__name__}: {_lce}"
-                return res
+                except Exception as _lce:
+                    logger.warning(f"[SONG] 本地翻唱异常: {type(_lce).__name__}: {_lce}")
+                    res["error"] = f"本地翻唱异常：{type(_lce).__name__}: {_lce}"
+                    return res
 
             # ---------- 2. 单段式：分离 + 测音高 + RVC + 混音 全在算力机 ----------
             # 为什么：两段式（split → rvc_mix）要在算力机和服务器之间**往返两次
