@@ -5047,7 +5047,26 @@ async def _call_llm_on(*args, **kwargs):
 
 
 async def call_llm(*args, **kwargs):
-    """对外统一入口：on 走 hybrid，其余走旧链路。"""
+    """对外统一入口：IDE 接管 > on hybrid > 旧 API 链路。
+
+    2026-12-05：加了「IDE 接管」开关（`services/ide_takeover.py`）。
+    打开时这条回复由 harness/IDE 写；它失败或超时就回退到下面的 API 链路，
+    不会让群里干等（日志有 `[IDE] … → 回退 API`）。
+    """
+    if not kwargs.get("_no_ide"):
+        try:
+            from . import ide_takeover
+            if ide_takeover.enabled():
+                _key = str(args[0] if args else kwargs.get("key") or "")
+                _text = str(args[1] if len(args) > 1 else kwargs.get("text") or "")
+                _out = await ide_takeover.take_reply(_key, _text, **kwargs)
+                if _out:
+                    return _out, False
+                if not ide_takeover.should_fallback():
+                    return "", True
+        except Exception as e:
+            logger.debug(f"[IDE] 接管入口异常，走 API: "
+                         f"{type(e).__name__}: {e}")
     try:
         from .agent_flow_shadow import mode as _af_mode
         if _af_mode() == "on":

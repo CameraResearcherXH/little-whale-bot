@@ -4366,7 +4366,8 @@ async def _(bot: Bot, event: MessageEvent):
         pass
     await affinity_write_cmd.finish(
         f"✅ {_who} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
-        f"（亲密度/关系温度 {_intim:.2f} 不受影响，那是另一套数）\n"
+        f"（亲密度跟着变成 {_intim:.2f} —— 2026-12-05 起两套合并，"
+        f"亲密度 = (好感+1)/2）\n"
         f"之后的事件会在这个值上照常累计。")
 
 
@@ -4457,8 +4458,8 @@ async def _(bot: Bot, event: MessageEvent):
         pass
     await intimacy_write_cmd.finish(
         f"✅ {_who} 的亲密度：{old:.2f} → {new:.2f}{_clamped}\n"
-        f"（好感 {_aff:+.2f} 不受影响）\n"
-        f"之后按 30 天半衰滑回自然值，真实相处照常往上加。")
+        f"（两套已合并，等价于把好感写成 {_aff:+.2f}）\n"
+        f"之后按日常事件照常累计。")
 
 
 # ================= /好感查：把好感在各个存储里的值都打出来（仅主人）=================
@@ -4485,8 +4486,15 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
 
     p = profiles.get_profile(target) or {}
     lines = [f"📊 QQ {target} 的好感（各处取值）"]
-    lines.append(f"· 存储 affinity = {p.get('affinity')}"
+    lines.append(f"· 存储事件段 = {p.get('affinity')}"
                  f"（写入时间 {p.get('affinity_at')}）")
+    try:
+        _nt = float(profiles._notes_affinity(target) or 0.0)
+        lines.append(f"· 相处积累段 = +{_nt:.3f}"
+                     f"（上限 {profiles.AFF_NOTES_CAP}）")
+        lines.append(f"· 合计好感 = {profiles.get_affinity(target):+.3f}")
+    except Exception:
+        pass
     try:
         lines.append(f"· 亲密度 intimacy = {float(profiles.intimacy(target) or 0):.3f}"
                      f"（档案里那个「关系温度」，和好感是两套数）")
@@ -5449,7 +5457,7 @@ async def _handle_sing(bot: Bot, event: MessageEvent, session_key: str, text: st
         f"词里要多用逗号、句号、省略号制造停顿节奏。"
     )
     try:
-        raw_lyrics, _ = await call_llm(f"rap_{session_key}", prompt)
+        raw_lyrics, _ = await call_llm(f"rap_{session_key}", prompt, _no_ide=True)
         raw_lyrics = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9，。！？、：；\n]", "", raw_lyrics)
         last_lyrics[session_key] = raw_lyrics
         await bot.send(event, f"看好词了，这是本小姐为你写的 Rap：\n{raw_lyrics}")
@@ -13830,7 +13838,7 @@ async def _shadow_answer(
     try:
         reply, _ = await call_llm(
             sk, prompt_text, group_context=context or None,
-            speaker_qq=qq, speaker_name=name,
+            speaker_qq=qq, speaker_name=name, _no_ide=True,
         )
     except Exception as e:
         logger.warning(f"[SHADOW] 生成失败: {type(e).__name__}: {e}")

@@ -289,8 +289,11 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
         try:
             trim = _provider("trim")
             max_mb = tuning.f("COVER_VOICE_MAX_MB") or 1.0
-            max_sec = min(90.0, tuning.f("COVER_VOICE_MAX_SEC") or 90.0)
-            too_long = dur > 90.0
+            # 2026-12-05：**不要再 min(90)**。算力机已经按 tuning 的值截过一次，
+            # 这里再截一刀就是「100 → 90」，白掉 10 秒、还切在半句上。
+            # 服务器只在算力机没截（老版本 node.py）或文件超大时兜底。
+            max_sec = tuning.f("COVER_VOICE_MAX_SEC") or 90.0
+            too_long = dur > max_sec + 0.5
             need_trim = too_long or Path(final).stat().st_size / 1048576 > max_mb
             if trim and need_trim:
                 cut = d / "cut.mp3"
@@ -309,7 +312,7 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
             cut = d / "cut.mp3"
             rr = await asyncio.to_thread(
                 subprocess.run,
-                ["ffmpeg", "-y", "-i", str(final), "-t", "90",
+                ["ffmpeg", "-y", "-i", str(final), "-t", f"{max_sec:.0f}",
                  "-acodec", "libmp3lame", "-b:a", "64k", str(cut)],
                 capture_output=True, timeout=120)
             if rr.returncode == 0 and cut.exists() and cut.stat().st_size > 1024:

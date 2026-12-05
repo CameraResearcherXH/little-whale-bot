@@ -336,6 +336,13 @@ def trim_for_voice(src_path: str, max_mb: float, output_path: str,
             logger.warning("[VOICE] 拿不到时长，没法截断")
             return False, 0.0
 
+        # 2026-12-05：算力机已经截过一次（按 tuning 的 COVER_VOICE_MAX_SEC），
+        # 这里再按「高潮收尾」截第二刀只会更短（真机：90s → 88s），
+        # 所以已经够短就直接用，别再动。
+        if max_sec and max_sec > 0 and dur <= float(max_sec) + 0.5:
+            logger.info(f"[VOICE] {dur:.1f}s 已在 {max_sec:.0f}s 内，不再截断")
+            return False, dur
+
         bitrate = os.getenv("COVER_VOICE_BITRATE", "192k")
         try:
             kbps = int(str(bitrate).lower().rstrip("k"))
@@ -348,7 +355,8 @@ def trim_for_voice(src_path: str, max_mb: float, output_path: str,
 
         climax = find_climax_end(src_path)
         if climax > 0:
-            logger.info(f"[VOICE] 高潮收尾约 {climax:.1f}s（全曲 {dur:.1f}s）")
+            logger.info(f"[VOICE] 高潮收尾约 {climax:.1f}s"
+                        f"（待截音频 {dur:.1f}s，注意这不是整首时长）")
             limit = min(limit, climax)
 
         limit = max(30.0, min(limit, dur))
@@ -512,6 +520,57 @@ async def _is_full_reply(event: MessageEvent) -> bool:
     return len(txt) <= 12 and "整首" in txt
 
 
+def _split_for_voice(src: Path, out_dir: Path, seg_sec: float = 58.0) -> list:
+    """把整首切成若干段（默认 58 秒，给语音条留余量）。"""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-f", "segment",
+             "-segment_time", str(seg_sec),
+             "-acodec", "libmp3lame", "-b:a", "96k",
+             str(out_dir / "part_%02d.mp3")],
+            capture_output=True, timeout=600)
+        if r.returncode != 0:
+            logger.warning(f"[SONG] 切段失败: {(r.stderr or b'')[-200:]}")
+            return []
+        return sorted(out_dir.glob("part_*.mp3"))
+    except Exception as e:
+        logger.warning(f"[SONG] 切段异常: {type(e).__name__}: {e}")
+        return []
+
+
+async def _send_as_voice_parts(bot: Bot, event: MessageEvent, p: Path) -> bool:
+    """整首发不出去时的兜底：切成多条语音条连发。
+
+    为什么需要：真机日志 `整首文件发送失败: ApiNotAvailable` ——
+    NapCat 那边 `upload_group_file` 没开/没实现，7MB 的 mp3 永远发不出去。
+    语音条走的是 record 接口，一直可用，只是要自己切段。
+    """
+    d = Path(tempfile.mkdtemp(prefix="fullsplit_"))
+    parts = await asyncio.to_thread(_split_for_voice, p, d)
+    if not parts:
+        return False
+    if len(parts) > 12:
+        logger.warning(f"[SONG] 整首切出 {len(parts)} 段，只发前 12 段")
+        parts = parts[:12]
+    ok = 0
+    for f in parts:
+        try:
+            await bot.send(event, MessageSegment.record(
+                f"file://{os.path.abspath(f)}"))
+            ok += 1
+        except Exception as e:
+            logger.warning(f"[SONG] 语音段发送失败 {f.name}: "
+                           f"{type(e).__name__}: {e}")
+        await asyncio.sleep(1.2)   # 连着发太快 NapCat 会丢
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+    logger.info(f"[SONG] 整首降级为语音条：{ok}/{len(parts)} 段")
+    return ok > 0
+
+
 # priority=1：比所有对话/指令都高，问完立刻拦，避免「要」被别的插件吃掉
 full_reply = on_message(rule=Rule(_is_full_reply), priority=1, block=True)
 
@@ -545,7 +604,9 @@ async def _(bot: Bot, event: MessageEvent):
             logger.info("[SONG] 整首文件已发出（ACK 超时，按成功处理）")
         else:
             logger.warning(f"[SONG] 整首文件发送失败: {type(e).__name__}: {e}")
-            await full_reply.finish("整首太大发不出去……你先听短的算了。")
+            # 2026-12-05：NapCat 不支持 upload_group_file 时，降级切语音条
+            if not await _send_as_voice_parts(bot, event, p):
+                await full_reply.finish("整首太大发不出去……你先听短的算了。")
     try:
         p.unlink(missing_ok=True)
     except Exception:
@@ -756,7 +817,14 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         async for chunk in resp.aiter_bytes():
                             f.write(chunk)
 
-            logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}）")
+            # 把源曲时长打出来：用户怀疑「下载的时候就被剪成 90 秒」，
+            # 有这行就能直接对账（下载是整条流，不做任何裁剪）。
+            try:
+                _src_dur = audio_duration(str(audio_path))
+            except Exception:
+                _src_dur = 0.0
+            logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}，"
+                        f"源曲 {_src_dur:.1f}s，未裁剪）")
 
             # ---------- 1.5 本地翻唱（NODE_COVER=0）：交给 LOCAL_COVER_CMD ----------
             # 2026-12-05 真机：服务器上**漏部署了 services/capabilities.py**，

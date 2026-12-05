@@ -198,7 +198,9 @@ DEFAULTS = {
     'COVER_RVC_WAIT_SEC': 900.0,
     'COVER_SPLIT_WAIT_SEC': 900.0,
     'COVER_VOICE_MAX_MB': 3.0,
-    'COVER_VOICE_MAX_SEC': 100.0,
+    # 语音条版的时长上限。**只在这里配一次**：算力机按这个值截，
+    # 服务器不再截第二刀（以前 100 → 再截 90，白掉 10 秒还切在半句上）。
+    'COVER_VOICE_MAX_SEC': 90.0,
     'COVER_PITCH_MAX_TOLERANCE': 0.1,
 
     # ---------- 回复 / 限流 / 主动插话 ----------

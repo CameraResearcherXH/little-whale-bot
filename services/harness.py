@@ -185,7 +185,7 @@ def build_context(session_key: str, speaker_qq: str = "", speaker_name: str = ""
     return "\n".join(lines)
 
 
-async def _call_cli(prompt: str, sess: dict) -> str:
+async def _call_cli(prompt: str, sess: dict, timeout: float = 0) -> str:
     tmpl = _env("HARNESS_CLI")
     if not tmpl:
         return ("还没配置 HARNESS_CLI。\n"
@@ -198,7 +198,7 @@ async def _call_cli(prompt: str, sess: dict) -> str:
     def _run():
         import subprocess
         return subprocess.run(argv, cwd=sess.get("cwd") or str(_cwd()),
-                              capture_output=True, text=True, timeout=_timeout())
+                              capture_output=True, text=True, timeout=(timeout or _timeout()))
 
     try:
         r = await asyncio.to_thread(_run)
@@ -221,7 +221,7 @@ async def _call_cli(prompt: str, sess: dict) -> str:
     return out or err or "（harness 没有输出）"
 
 
-async def _call_http(prompt: str, sess: dict) -> str:
+async def _call_http(prompt: str, sess: dict, timeout: float = 0) -> str:
     url = _env("HARNESS_URL")
     if not url:
         return "还没配置 HARNESS_URL（或者把 HARNESS_BACKEND 改成 cli）。"
@@ -231,7 +231,7 @@ async def _call_http(prompt: str, sess: dict) -> str:
         headers["Authorization"] = f"Bearer {token}"
     payload = {"prompt": prompt, "session_id": sess.get("id"), "cwd": sess.get("cwd")}
     try:
-        async with httpx.AsyncClient(timeout=_timeout()) as c:
+        async with httpx.AsyncClient(timeout=(timeout or _timeout())) as c:
             r = await c.post(url, json=payload, headers=headers)
         if r.status_code >= 400:
             return f"harness HTTP {r.status_code}：{r.text[:400]}"
@@ -249,27 +249,46 @@ async def _call_http(prompt: str, sess: dict) -> str:
         return f"harness 请求失败：{type(e).__name__}: {e}"
 
 
+async def run_prompt(session_key: str, prompt: str, *, with_context: bool = False,
+                     speaker_qq: str = "", speaker_name: str = "",
+                     gid: str = "", max_chars: int = 0,
+                     tag: str = "", timeout: float = 0) -> str:
+    """把一段 prompt 交给 harness 跑，返回原文（不加工、不兜底文案）。
+
+    2026-12-05 从 `ask()` 里拆出来，给「IDE 接管聊天」复用：
+    接管那条路要自己拼 prompt、自己决定超时和截断，不能吃 `ask()` 的
+    「要改什么？」兜底文案。
+    """
+    sess = session_of(session_key)
+    ctx = build_context(session_key, speaker_qq, speaker_name, gid) if with_context else ""
+    full = f"{ctx}\n\n{prompt}" if ctx else prompt
+    backend = _env("HARNESS_BACKEND", "cli").lower()
+    if backend == "http":
+        out = await _call_http(full, sess, timeout=timeout)
+    else:
+        out = await _call_cli(full, sess, timeout=timeout)
+    out = redact(out).strip()
+    sess["last"] = time.time()
+    if tag:
+        sess["last_tag"] = str(tag)[:40]
+    d = _load()
+    d.setdefault("sessions", {})[str(session_key)] = sess
+    _save(d)
+    cap = int(max_chars or _max_output())
+    if len(out) > cap:
+        out = out[:cap] + f"\n…（输出太长，截到 {cap} 字）"
+    return out
+
+
 async def ask(session_key: str, prompt: str, *, speaker_qq: str = "",
               speaker_name: str = "", gid: str = "") -> str:
     """把一条需求交给 harness，返回可以直接发到 QQ 的文本。"""
     p = str(prompt or "").strip()
     if not p:
         return "要改什么？把需求写清楚一点。"
-    sess = session_of(session_key)
-    ctx = build_context(session_key, speaker_qq, speaker_name, gid)
-    full = (f"{ctx}\n\n【任务】{p}" if ctx else p)
-    backend = _env("HARNESS_BACKEND", "cli").lower()
-    if backend == "http":
-        out = await _call_http(full, sess)
-    else:
-        out = await _call_cli(full, sess)
-    out = redact(out).strip()
-    sess["last"] = time.time()
-    d = _load()
-    d.setdefault("sessions", {})[str(session_key)] = sess
-    _save(d)
-    if len(out) > _max_output():
-        out = out[: _max_output()] + f"\n…（输出太长，截到 {_max_output()} 字）"
+    out = await run_prompt(
+        session_key, f"【任务】{p}", with_context=True,
+        speaker_qq=speaker_qq, speaker_name=speaker_name, gid=gid, tag="ask")
     return out or "（harness 没有输出）"
 
 

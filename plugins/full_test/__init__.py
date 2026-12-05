@@ -238,7 +238,7 @@ async def t_llm_call(bot, ev, ctx):
     t0 = time.time()
     try:
         reply, _ = await asyncio.wait_for(
-            L.call_llm(TEST_KEY, "（系统自检，不用查资料）只回复四个字：链路正常",
+            L.call_llm(TEST_KEY, "（系统自检，不用查资料）只回复四个字：链路正常", _no_ide=True,
                        group_context=[], speaker_qq=str(ev.user_id),
                        speaker_name="测试", no_tools=True, no_library=True),
             90,

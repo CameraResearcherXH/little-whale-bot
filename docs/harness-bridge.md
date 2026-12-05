@@ -182,3 +182,73 @@ HTTP 接口（可以后续加一个 `/api/harness/push`）。
   桌面版不导出 token，就没有可填的东西 —— 这不是配置写错。
 - **内容**：本桥只把「人格/心情/好感/白月光/3 条记忆 + 需求」这 ≤800 字带过去（`HARNESS_CONTEXT=1`），
   不传聊天记录。桌面版如果只能人工复制粘贴，那这些上下文得用户自己贴。
+
+---
+
+## 10. IDE 接管聊天（2026-12-05）
+
+> 和前面 1~9 节的区别：前面是「**主人发 `/h 需求`**，交给 IDE 改代码」；
+> 这一节是「**整段聊天由 IDE 来写**」—— 打开后每一句回复都是 IDE 产的，关掉就回到 API。
+
+### 10.1 开关
+
+| 命令 | 作用 |
+|---|---|
+| `/接管` | 看状态（开关 / 后端 / 超时 / 工具口） |
+| `/接管 开` | 回复改由 IDE 写（群聊、私聊都走） |
+| `/接管 关` | 回复改回 API |
+| `/接管 试 在吗` | 试跑一次，只回显 IDE 会怎么回，不真的发出去 |
+
+状态存 `data/ide_takeover.json`，切完立刻生效，不用重启。只有主人能切。
+
+### 10.2 配置
+
+```ini
+# 用哪个后端（你来定）
+HARNESS_BACKEND=cli            # cli | http
+HARNESS_CLI=...                # cli：IDE 的非交互命令，支持 {prompt} {cwd} {session}
+# HARNESS_URL=http://127.0.0.1:8787/api/chat
+# HARNESS_TOKEN=
+
+IDE_TAKEOVER=0                 # 初始是否打开（之后用 /接管 切）
+IDE_TAKEOVER_TIMEOUT=120       # 单条最长等待
+IDE_TAKEOVER_MAX_CHARS=300     # 回复最多多少字
+IDE_TAKEOVER_SCOPE=all         # all | private
+IDE_TAKEOVER_FALLBACK=1        # 失败/超时是否回退 API
+```
+
+> ⚠️ 改 `.env` 后要 `docker compose up -d --no-deps --no-build bot` 重建容器，
+> `docker restart` 不会重读 env。
+
+### 10.3 失败就回退，不会卡住
+
+| 情况 | 行为 |
+|---|---|
+| IDE 超时（默认 120s） | 日志 `[IDE] 接管失败 → 回退 API`，这句用 API 回 |
+| 后端没配 / 命令不存在 | 同样回退，不会把配置错误当回复发出去 |
+| 同一会话上一条还没跑完 | 这条直接走 API，不排队堆积 |
+
+### 10.4 给她调工具（对标 aurabot 的 `aurabot_*`）
+
+aurabot 和 DSH 在**同一个进程**里，所以能 `ctx.get('tools').register(...)`
+把工具注册成 IDE 的原生 function。本项目是另一个进程，注册不进去，
+于是开一条带 token 的本地 HTTP 口（配了 `IDE_TOOL_TOKEN` 才挂）：
+
+```ini
+IDE_TOOL_TOKEN=<随便一串>
+IDE_TOOL_URL=http://127.0.0.1:8080
+```
+
+```text
+GET  /ide/tools                        工具清单（name + 一句话说明）
+POST /ide/tool  {"name":"…","args":{}}  直接执行，返回结果
+Header: Authorization: Bearer <IDE_TOOL_TOKEN>
+```
+
+prompt 里会自动多一段告诉 IDE 这两个地址；没配 token 就不会出现。
+
+### 10.5 和 API 链路的差别
+
+接管后 IDE 的输出**就是**最终文本：不走工具路由、不走表情协议、不做二次改写。
+所以 prompt 里固定加了一条「别想太多：不要分析意图、不要列方案、不要自检、不要写代码」——
+IDE 是整套 agent，对一句「在吗」很容易写出一篇分析。

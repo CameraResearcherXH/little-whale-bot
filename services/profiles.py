@@ -566,20 +566,56 @@ def bond_texts(qq: str) -> list[str]:
     return [n["text"] for n in get_bond(qq)["notes"]]
 
 
-def get_affinity(qq: str) -> float:
-    """好感度 -1.00 ~ +1.00（2026-11-20）。和 intimacy 不同：这是**显式**涨落。
+def _aff_decay_factor(qq: str) -> float:
+    """好感长周期回落系数（2026-12-05 用户拍板）。
 
-    2026-11-26：`AFF_MODEL=v2` 时改为「bond + 痕迹求和」的读时计算（不落盘）。
+    「按照之前亲密度的衰减回落，长周期那个」—— 用同一个半衰期
+    （REL_INTIMACY_HALF_LIFE_DAYS，默认 30 天），从最后一次写入开始，
+    向 0 回。**正负都回**：好感 -0.6 放着不管，一个月后自己回到 -0.3。
     """
+    try:
+        at = float((get_profile(str(qq)) or {}).get("affinity_at") or 0.0)
+    except Exception:
+        return 1.0
+    if at <= 0:
+        return 1.0
+    age_d = max(0.0, (time.time() - at) / 86400.0)
+    hl = max(1.0, float(INTIMACY_HL_D or 30.0))
+    return 0.5 ** (age_d / hl)
+
+
+def _stored_affinity(qq: str) -> float:
+    """只读「事件涨落」那一段（不含相处记录的长期积累），已按长周期衰减。"""
     if AFF_MODEL == "v2":
         try:
-            return affinity_now(qq)
+            return float(affinity_now(qq))
         except Exception:
             pass
     try:
-        return max(-1.0, min(1.0, float(get_profile(str(qq)).get("affinity") or 0.0)))
+        raw = float(get_profile(str(qq)).get("affinity") or 0.0)
     except Exception:
         return 0.0
+    return max(-1.0, min(1.0, raw * _aff_decay_factor(qq)))
+
+
+def get_affinity(qq: str) -> float:
+    """**统一好感** -1.00 ~ +1.00。
+
+    2026-12-05 用户拍板：「总体还叫好感，要有正负；好感要接管亲密度的原有，
+    也要有自己原本的内容」。所以它由两段相加：
+
+      · 事件涨落（原有内容）：心情判读给的 ±，可正可负，存在 profile["affinity"]
+      · 长期积累（接管亲密度）：相处记录的条数 × 情绪权重 × 30 天衰减，
+        只往上加，封顶 +AFF_NOTES_CAP
+
+    写入时（set_affinity）会把长期积累那段减掉再存，保证「写多少、读出来就是多少」。
+    """
+    ev = _stored_affinity(qq)
+    try:
+        nt = _notes_affinity(qq)
+    except Exception:
+        nt = 0.0
+    return max(-1.0, min(1.0, ev + nt))
 
 
 # ---- 好感 v1 双吃（2026-11-26 用户拍板）----
@@ -675,9 +711,15 @@ def bump_affinity(qq: str, delta: float, reason: str = "") -> float:
             d = _room if d > 0 else -_room
     p["affinity_day_sum"] = round(_used + d, 4)
 
-    cur = float(p.get("affinity") or 0.0)
+    # 2026-12-05：涨落算在**统一好感**上（事件段 + 积累段），
+    # 再把积累段减掉存回事件段 —— 否则「攒了一堆记录的人」涨一次会被夹顶吃掉。
+    cur = float(get_affinity(qq))
     new = max(-1.0, min(1.0, cur + d))
-    p["affinity"] = round(new, 3)
+    try:
+        _nt = float(_notes_affinity(qq))
+    except Exception:
+        _nt = 0.0
+    p["affinity"] = round(max(-1.0, min(1.0, new - _nt)), 3)
     p["affinity_at"] = time.time()
     hist = p.get("affinity_log") or []
     hist.append({"at": time.time(), "delta": round(d, 3), "to": round(new, 3),
@@ -714,7 +756,14 @@ def set_affinity(qq: str, value: float, reason: str = "主人写入") -> tuple:
     old = float(get_affinity(qq))
     now = time.time()
     p = get_profile(qq)
-    p["affinity"] = round(target, 3)
+    # 读出来的是「事件涨落 + 长期积累」，写的时候要把长期积累那段减掉，
+    # 否则「写 0.99、读出来 1.0（夹顶）」或者「写 0.5、读出来 0.85」。
+    _nt = 0.0
+    try:
+        _nt = float(_notes_affinity(qq))
+    except Exception:
+        pass
+    p["affinity"] = round(max(-1.0, min(1.0, target - _nt)), 3)
     p["affinity_at"] = now
     # 当天的累计额度清零：主人手写的值不该再被「今天已经涨够了」卡住
     p["affinity_day"] = time.strftime("%Y-%m-%d")
@@ -740,13 +789,11 @@ def set_affinity(qq: str, value: float, reason: str = "主人写入") -> tuple:
 
 
 def set_intimacy(qq: str, value: float, reason: str = "主人写入") -> tuple:
-    """**硬写**亲密度（主人用 `/亲密度写入 @某人 0.8`）。
+    """写亲密度（主人用 `/亲密度写入 @某人 0.8`）。
 
-    和 `set_affinity` 的区别：亲密度是**派生量**（bond 记录 + 好感×0.25 算出来的），
-    没有可写的落点。所以这里写一个 `intimacy_override`：
-      · 刚写完读出来就是 target；
-      · 之后按 30 天半衰滑回「自然算出来的值」，真实相处照常往里加。
-    返回 (旧值, 新值)。
+    ⚠️ 2026-12-05：两套合并后，亲密度不再是独立存储 —— 它就是好感的换算，
+       所以这里**直接写好感**：`affinity = value * 2 - 1`。
+       返回 (旧亲密度, 新亲密度)，方便回执照旧显示 0~1。
     """
     qq = str(qq or "").strip()
     if not qq.isdigit():
@@ -756,15 +803,9 @@ def set_intimacy(qq: str, value: float, reason: str = "主人写入") -> tuple:
         target = max(0.0, min(1.0, float(value)))
     except Exception:
         return old, old
-    p = get_profile(qq)
-    p["intimacy_override"] = {"v": round(target, 3), "at": time.time(),
-                              "why": str(reason or "")[:40]}
-    hist = p.get("intimacy_log") or []
-    hist.append({"at": time.time(), "from": round(old, 3),
-                 "to": round(target, 3), "why": str(reason or "")[:40]})
-    p["intimacy_log"] = hist[-50:]
-    _save("profile", qq, p)
-    logger.info(f"[PROFILE] 主人写入亲密度 {qq}: {old:+.3f} → {target:+.3f}")
+    set_affinity(qq, target * 2.0 - 1.0, reason=reason or "主人写入(亲密度)")
+    logger.info(f"[PROFILE] 主人写入亲密度 {qq}: {old:.3f} → {target:.3f}"
+                f"（= 好感 {target * 2 - 1:+.3f}）")
     return old, target
 
 
@@ -783,33 +824,24 @@ def clear_intimacy_override(qq: str) -> bool:
 
 
 def decay_affinity(qq: str, tau_days: float, now: float = 0) -> float:
-    """按半衰期把 affinity 往基线 0 拉（τ_eff 由 relationship 按深度系数给）。
+    """好感的时间回落（**只读，不落盘**）。
 
-    和 bump_affinity 的分工：这是**时间**造成的回落，不占每日额度、不写
-    affinity_log（否则一天不聊天也能把 log 刷满）；变化 <0.001 不落盘。
+    2026-12-05 改成读时计算：衰减只在这里实现一次（`_stored_affinity` →
+    `_aff_decay_factor`），所有读好感的地方看到的是同一个数。
+    以前是「读到就写回」，于是 `profiles.get_affinity`（不衰减）和
+    `relationship.affinity_of`（衰减）会给两个不同的数，而且同一天反复读
+    会反复按半衰期折一次。
+
+    半衰期用亲密度的长周期（`REL_INTIMACY_HALF_LIFE_DAYS`，默认 30 天），
+    正负都向 0 回：好感 -0.6 放着不管，一个月后自己回到 -0.3。
+    `tau_days` 保留形参只为兼容调用方，不再参与计算。
     """
     qq = str(qq or "").strip()
     if not qq.isdigit():
         return 0.0
-    now = float(now or time.time())
     if AFF_MODEL == "v2":
-        # v2 的衰减由痕迹自己完成，不需要半衰期，也不落盘。
-        return affinity_now(qq, now)
-    p = get_profile(qq)
-    cur = float(p.get("affinity") or 0.0)
-    if abs(cur) < 1e-9:
-        return 0.0
-    at = float(p.get("affinity_at") or p.get("updated_at") or now)
-    days = max(0.0, (now - at) / 86400.0)
-    if days <= 0 or tau_days <= 0:
-        return cur
-    new = cur * math.pow(0.5, days / max(0.01, float(tau_days)))
-    if abs(new - cur) < 0.001:
-        return cur
-    p["affinity"] = round(new, 3)
-    p["affinity_at"] = now
-    _save("profile", qq, p)
-    return p["affinity"]
+        return affinity_now(qq, float(now or time.time()))
+    return _stored_affinity(qq)
 
 
 # ============================================================
@@ -1266,14 +1298,31 @@ def intimacy_from_score(score: float) -> float:
 
 def intimacy(qq: str) -> float:
     """
-    关系温度 0~1：由相处记录条数、情绪权重、时间衰减算出来。
+    关系温度 0~1。
+
+    ⚠️ 2026-12-05 用户拍板：**好感和亲密度合并成一套**，亲密度归于好感。
+       现在它就是一个换算：`intimacy = (affinity + 1) / 2`。
+       好处：只有一个可写、可调的源头，`/好感写入` 改完亲密度立刻跟着动，
+       不会出现「好感 0.99、亲密度还是 0.48」这种对不上的情况。
+       代价：相处记录不再单独抬高亲密度（陌生人好感 0 → 0.5 = 认识）。
+
+       想退回旧口径：`REL_INTIMACY_FROM_AFF=0`（按 bond 记录算）。
+    """
+    if os.getenv("REL_INTIMACY_FROM_AFF", "1").strip().lower() not in (
+            "0", "false", "off", "no", "关"):
+        try:
+            return max(0.0, min(1.0, (float(get_affinity(qq)) + 1.0) / 2.0))
+        except Exception:
+            return 0.5
+    return _intimacy_from_notes(qq)
+
+
+def _bond_score(qq: str) -> float:
+    """相处记录的加权总分（条数 × 情绪权重 × 30 天衰减）。
 
     为什么不只看条数：天天吵架也会攒记录，但那是负关系。
     所以情绪权重参与：love/touched 加分多，普通记录加分少；
     30 天没互动自然降温（半衰期 30 天）。
-
-    👇 2026-11-20：显式好感度（affinity）也参与 —— 她被人哄了/被恶心到，
-       会立刻影响「亲不亲近」，不用等攒够相处记录。
     """
     try:
         notes = get_bond(str(qq)).get("notes") or []
@@ -1293,11 +1342,40 @@ def intimacy(qq: str) -> float:
             score += (0.10 * w + bonus) * recency
         except Exception:
             continue
-    # 2026-11-26：改回线性 + 软上限 0.98（公式与理由见 intimacy_from_score）。
-    base = intimacy_from_score(score)
+    return score
+
+
+# 长期积累（接管原亲密度）：**不同阈值不同涨幅**，越高越难涨。
+# (相处记录加权分, 对应好感加成) —— 分段线性，30 分以后封顶 0.50。
+# 用户 2026-12-05：「好感重在积累，不同的阈值不同的涨」。
+AFF_NOTES_TIERS = ((0.0, 0.00), (1.0, 0.10), (2.5, 0.18),
+                   (5.0, 0.26), (9.0, 0.34), (15.0, 0.42), (30.0, 0.50))
+AFF_NOTES_CAP = AFF_NOTES_TIERS[-1][1]
+
+
+def _notes_affinity(qq: str) -> float:
+    """相处记录 → 好感加成（0 ~ 0.50，只加不减，分段递减）。"""
+    try:
+        score = _bond_score(str(qq))
+    except Exception:
+        return 0.0
+    if score <= 0:
+        return 0.0
+    prev_s, prev_v = AFF_NOTES_TIERS[0]
+    for s, v in AFF_NOTES_TIERS[1:]:
+        if score <= s:
+            r = (score - prev_s) / max(1e-9, (s - prev_s))
+            return prev_v + (v - prev_v) * r
+        prev_s, prev_v = s, v
+    return AFF_NOTES_TIERS[-1][1]
+
+
+def _intimacy_from_notes(qq: str) -> float:
+    """旧口径（`REL_INTIMACY_FROM_AFF=0` 时启用）：由相处记录直接算 0~1。"""
+    base = intimacy_from_score(_bond_score(qq))
     # 显式好感度最多贡献 ±0.25：吵一架会掉一截，但不会把老朋友直接清零
     try:
-        base += get_affinity(qq) * 0.25
+        base += _stored_affinity(qq) * 0.25
     except Exception:
         pass
     natural = max(0.0, min(1.0, base))
@@ -1316,11 +1394,13 @@ def intimacy(qq: str) -> float:
 
 
 def intimacy_label(v: float) -> str:
-    if v >= 0.7:
+    # 2026-12-05：两套合并后 0.5 = 好感 0（中性），门槛整体上移一档，
+    # 免得「刚认识、好感 0」也被写成「熟人」。
+    if v >= 0.75:
         return "很亲近"
-    if v >= 0.45:
+    if v >= 0.60:
         return "熟人"
-    if v >= 0.2:
+    if v >= 0.42:
         return "认识"
     return "不熟"
 
