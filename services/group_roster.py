@@ -55,6 +55,48 @@ async def members_of(bot, group_id, ttl: float = 0) -> list:
     return members
 
 
+# 她在每个群里的**群名片**（2026-12-05）
+# 真机：群友引用她的消息 / 转述「消息被大肥鱼吃掉」，她把自己当第三人，
+# 回「你跟大肥鱼说的」。根因是提示里从来没说「你在本群叫什么」。
+# 这里单独缓存一份（TTL 30 分钟），供 _where_section 每轮注入。
+_SELF_CARD: dict = {}      # gid -> (ts, card)
+SELF_CARD_TTL = 1800.0
+
+
+async def note_self_card(bot, group_id, ttl: float = 0) -> str:
+    """拉一次「她在这个群的群名片」并缓存。失败静默，绝不抛异常。"""
+    gid = str(group_id or "")
+    if not gid or bot is None:
+        return ""
+    hit = _SELF_CARD.get(gid)
+    if hit and time.time() - hit[0] < (ttl or SELF_CARD_TTL):
+        return hit[1]
+    try:
+        sid = int(str(getattr(bot, "self_id", "") or ""))
+    except Exception:
+        return hit[1] if hit else ""
+    if not sid:
+        return hit[1] if hit else ""
+    try:
+        info = await bot.get_group_member_info(group_id=int(gid), user_id=sid,
+                                               no_cache=True)
+    except Exception as e:
+        logger.debug(f"[ROSTER] 取自己群名片失败 {gid}: {type(e).__name__}: {e}")
+        return hit[1] if hit else ""
+    card = str((info or {}).get("card") or "").strip() or \
+        str((info or {}).get("nickname") or "").strip()
+    if card:
+        _SELF_CARD[gid] = (time.time(), card)
+        logger.info(f"[ROSTER] 群 {gid} 里她自己的群名片：{card}")
+    return card or (hit[1] if hit else "")
+
+
+def self_card(group_id) -> str:
+    """同步读缓存（提示拼装是同步的）。"""
+    hit = _SELF_CARD.get(str(group_id or ""))
+    return hit[1] if hit else ""
+
+
 def invalidate(group_id: str = "") -> None:
     """群成员变了 / 手动改档案后清缓存。传空则全清。"""
     if group_id:

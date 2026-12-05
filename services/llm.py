@@ -3037,6 +3037,17 @@ def _where_section(is_group: bool) -> str:
         lines.append(f"私聊对象 QQ：{uid}")
     if sid:
         lines.append(f"你自己的 QQ：{sid}")
+    # 2026-12-05：她不知道自己在群里叫什么，群友说「被大肥鱼吃掉」她就当第三人。
+    if is_group and gid:
+        try:
+            from . import group_roster as _gr
+            _card = _gr.self_card(gid)
+            if _card:
+                lines.append(
+                    f"你在本群的群名片：{_card}"
+                    "（群友这么叫你——说的就是**你自己**，不是别人）")
+        except Exception:
+            pass
     if mid:
         lines.append(f"当前这条消息号：{mid}")
     lines.append(

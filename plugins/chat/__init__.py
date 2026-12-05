@@ -1514,6 +1514,15 @@ def _quote_from_msg(d, max_chars: int) -> str:
     name = (str(sender.get("card") or "").strip()
             or str(sender.get("nickname") or "").strip()
             or (f"QQ{uid[-4:]}" if uid else "某人"))
+    # 2026-12-05 真机：群友引用了**她自己**的消息时，这里渲染的是她的群名片
+    # （如「大肥鱼(9194)」），她就把自己当成第三个人，回「你跟大肥鱼说的」。
+    # 引用的就是自己 → 统一写「你」。
+    try:
+        _sid = str(getattr(get_bot(), "self_id", "") or "")
+    except Exception:
+        _sid = ""
+    if _sid and uid and str(uid) == _sid:
+        name = "你"
     ts = float(d.get("time") or 0)
     hhmm = time.strftime("%H:%M", time.localtime(ts)) if ts else ""
 
@@ -1677,6 +1686,16 @@ async def _enrich_text(event: MessageEvent) -> str:
             t = f"{t} {_ats}".strip() if t else _ats
     except Exception as e:
         logger.debug(f"[AT] 补 @ 信息失败: {type(e).__name__}: {e}")
+
+    # 👇 2026-12-05：顺手缓存「她在这个群的群名片」（30 分钟一次）。
+    #    她不知道自己在群里叫什么，就会把群友的玩笑当成第三个人。
+    try:
+        _gid0 = str(getattr(event, "group_id", "") or "")
+        if _gid0:
+            from services import group_roster as _gr0
+            await _gr0.note_self_card(get_bot(), _gid0)
+    except Exception as e:
+        logger.debug(f"[SELF-CARD] 取群名片失败: {type(e).__name__}: {e}")
 
     # 👇 引用回复：把被引用那条的原文展开（get_plaintext 会把 reply 段整个丢掉）
     #    不展开的话「帮我看下这个方案」里的「这个方案」她完全不知道指什么。

@@ -142,6 +142,36 @@ def render(key: str) -> str:
     return text[:MAX_CHARS]
 
 
+def _self_names(key: str) -> list:
+    """她在这个会话里可能被叫的名字（人格名 + 群名片/昵称）。"""
+    names: list = []
+    try:
+        from . import persona
+        cur, _ = persona.persona_for(key)
+        if cur:
+            names.append(str(cur))
+    except Exception:
+        pass
+    try:
+        gid = str(key)[len("group_"):] if str(key).startswith("group_") else ""
+        if gid:
+            from . import group_roster, identity
+            cache = getattr(group_roster, "_CACHE", {}).get(gid)
+            members = (cache[1] if isinstance(cache, (tuple, list)) and len(cache) > 1
+                       else []) or []
+            sid = str(identity.canonical() or "")
+            for m in members:
+                if not isinstance(m, dict):
+                    continue
+                if sid and str(m.get("user_id") or "") == sid:
+                    for k in ("card", "nickname"):
+                        v = str(m.get(k) or "").strip()
+                        if v:
+                            names.append(v)
+    except Exception:
+        pass
+    return [n for n in dict.fromkeys(names) if len(n) >= 2]
+
 def _build_prompt(old: dict, lines) -> str:
     prev = {k: (old.get(k) or []) for k in _ORDER}
     body = "\n".join(f"- {str(x)[:160]}" for x in list(lines)[-24:])
@@ -157,6 +187,9 @@ def _build_prompt(old: dict, lines) -> str:
         "· progress：有结论的互动、已确认的结果；调用/答应本身不算完成；\n"
         "· pending：仍未回答的问题、没做完的事、承诺，写明是谁的；\n"
         "· agreements：对话中明确提出、对后续仍有效的要求（谁提的、对谁有效），过期的删掉；\n"
+        # 2026-12-05：她自己的群名片（如「大肥鱼」）被摘要成第三人，
+        # 下一轮她就回「你跟大肥鱼说的」。摘要里提到她自己一律写「你」。
+        "· **提到她自己（这个群里的 AI）一律写「你」**，不要写她的昵称/群名片；\n"
         "· 每个字段最多 4 条，优先保留最近、最具体的。\n\n"
         '只输出：{"topics":[],"background":[],"progress":[],"pending":[],"agreements":[]}'
     )
@@ -253,6 +286,7 @@ async def update(key: str, lines, force: bool = False) -> bool:
                          ms=(time.monotonic() - _t0) * 1000)
     except Exception:
         pass
+    _SELF_NAMES = _self_names(key)
     out = {"_at": time.time()}
     got = 0
     for k in _ORDER:
@@ -264,6 +298,9 @@ async def update(key: str, lines, force: bool = False) -> bool:
         clean = []
         for v in vals[:4]:
             v = str(v or "").strip()
+            for _sn in _SELF_NAMES:
+                if _sn in v:
+                    v = v.replace(_sn, "你")
             if v and v not in clean:
                 clean.append(v[:60])
         out[k] = clean
