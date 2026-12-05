@@ -1481,7 +1481,21 @@ def _db_history(key: str, who: str = "", turns: int = 0) -> list:
         # 存进去的 user 内容是 build_prompt 拼好的**整段**（含背景/记忆/人称），
         # 直接塞回上下文等于把旧背景又灌一遍 —— 拆出「当前那条」就行。
         _bg, cur = _split_prompt(raw)
-        txt = re.sub(r"\s+", " ", (cur or raw).strip())[:110]
+        cur = (cur or raw).strip()
+        # 2026-12-05：识图报告的头是「群号/QQ/昵称/qwen识图」，真正有用的是**图里的字**。
+        # 真机：老大发了贴吧截图，OCR 里明写着「github 上搜 shinoko」，
+        # 但以前整条截到 110 字，OCR 全被切掉 → 她只能说「我没看清」反手要关键词。
+        _cap = 110
+        _ocr = re.search(r"图里文字[^：:]{0,12}[：:]\s*(.+)", cur, re.S)
+        if _ocr:
+            cur = "图里文字：" + _ocr.group(1).strip()
+            _cap = 240
+        else:
+            _vm = re.search(r"(?:qwen识图|图片内容)[：:]\s*(.+)", cur, re.S)
+            if _vm:
+                cur = _vm.group(1)
+                _cap = 200
+        txt = re.sub(r"\s+", " ", cur)[:_cap]
         if not txt:
             continue
         t = time.strftime("%H:%M", time.localtime(float(r.get("ts") or 0)))
@@ -1819,7 +1833,13 @@ async def _history_slice(nstr: str) -> str:
         if not recs:
             return "本地没存到这个群更早的记录。"
         recs = recs[-n:]
-        texts = [str(r.get("text") or "") for r in recs]
+        # 2026-12-05：图片记录只有 "[图片]"，这里补上识图结果（图里的字），
+        # 否则翻历史翻到的还是一句「[图片]」。
+        try:
+            from . import dialogue_log as _dl_h
+            texts = [_dl_h.media_text(r) for r in recs]
+        except Exception:
+            texts = [str(r.get("text") or "") for r in recs]
         quotas = _alloc_history_quota(texts)
         lines = []
         for r, txt, q in zip(recs, texts, quotas):

@@ -1330,7 +1330,12 @@ def seed_from_log(gid: str, *, bot_qq: str = "", limit: int = 0,
     n = 0
     seeded = []
     for _i, r in enumerate(recs):
-        txt = str(r.get("text") or "").strip()
+        # 2026-12-05：图片记录只有 "[图片]"，补上识图结果（图里的字/画面），
+        # 否则现场、history_lines、[[HISTORY]] 全都看不到图里写了什么。
+        try:
+            txt = dialogue_log.media_text(r).strip()
+        except Exception:
+            txt = str(r.get("text") or "").strip()
         if not txt:
             continue
         qq = str(r.get("qq") or "")

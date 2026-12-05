@@ -75,6 +75,28 @@ def log_msg(
         logger.debug(f"[DIA] 写对话日志失败: {type(e).__name__}: {e}")
 
 
+_MEDIA_ONLY = ("[图片]", "[视频]", "[表情]", "[语音]", "[图]", "")
+
+
+def media_text(rec: dict, vision_max: int = 120) -> str:
+    """一条记录的展示文本：纯媒体占位符后面补上识图结果。
+
+    2026-12-05 用户：「上下文记了，我记得有前文概要折叠和历史消息啊」。
+    真机：老大发了一张贴吧截图，日志里是
+        text="[图片]"  vision="图里文字：… github 上搜 shinoko，搜 kibo …"
+    但所有历史出口（group_scene 补现场 / [[HISTORY]] / 私聊补上下文）都只读 text，
+    图里的字全丢 → 她只能说「截图里那哥们儿说的链接我没看清」，反过来问用户要关键词。
+    这里统一成「[图片] + 识图内容」，谁读历史都能看到图里写了什么。
+    """
+    txt = str((rec or {}).get("text") or "").strip()
+    vis = str((rec or {}).get("vision") or "").strip()
+    if not vis:
+        return txt
+    if txt in _MEDIA_ONLY:
+        return f"{txt or '[图片]'} {vis[:vision_max]}"
+    return txt
+
+
 def save_image(image_bytes: bytes, fp: str = "") -> str:
     """
     压缩后存图，返回相对 data/ 的路径（`images/xxx.jpg`）。失败返回空。

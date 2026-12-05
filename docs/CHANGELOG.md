@@ -8,6 +8,12 @@
   只留「P图/表情包/做表情/头像表情」这类明确点单；`vent` 意图也不再给 petpet 加分；
   ② `_tool_petpet` 里加 `_asked_for_meme()` 硬门 —— 当前这句没有明确要做图的说法，
   直接返回「不用做图，正常回话」，一个字节都不生成。
+- **图里的字进历史**（用户：「看下我发给他的内容，上下文记了，我记得有前文概要折叠和
+  历史消息啊」）：截图在 `data/dialogue` 里是 `text="[图片]"` + `vision="图里文字：…"`，
+  但所有历史出口只读 `text` → 她回「截图里那哥们儿说的链接我没看清」，反过来问用户要关键词。
+  新增 `dialogue_log.media_text()`（占位符 + 识图内容），`group_scene.seed_from_log`、
+  `[[HISTORY]]` 的日志兜底、私聊 `_db_history`、NapCat 私聊历史（同人 ±2 分钟补 vision）
+  全部改走它；`_db_history` 对识图报告先取 `图里文字：` 再截断（110 → 240 字）。
 - **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
   `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
   `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。
