@@ -467,6 +467,30 @@ def _is_no_reply(txt: str) -> bool:
     return txt in _NO_WORDS or any(w in txt for w in _NO_SUB)
 
 
+def offer_full(event, path, *, title: str = "") -> bool:
+    """登记一条「要整首吗」的待定请求（别的模块也能用，比如卡片音频复读）。
+
+    用户 2026-12-05：「复读如果超过 90 秒只发 90 秒，对方要整首就给文件」。
+    登记后 `full_reply`（priority=1）会在用户回「要 / 整首」时把文件发出去。
+    """
+    try:
+        p = Path(path)
+        if not p.exists() or p.stat().st_size < 1024:
+            return False
+        key = _pkey(event)
+        PENDING_FULL[key] = {"path": str(p), "title": str(title or ""),
+                             "ts": time.time()}
+        try:
+            _spawn(_expire_pending(key, FULL_TTL))
+        except Exception:
+            pass          # 没有事件循环（自检/脚本里）也不影响登记本身
+        logger.info(f"[SONG] 已登记整首待定：{key} → {p.name}")
+        return True
+    except Exception as e:
+        logger.debug(f"[SONG] 登记整首失败: {type(e).__name__}: {e}")
+        return False
+
+
 async def _is_full_reply(event: MessageEvent) -> bool:
     key = _pkey(event)
     if key not in PENDING_FULL:
@@ -1495,16 +1519,22 @@ async def _resolve_song_meta(song_name: str) -> dict:
 
 
 # ---------- 公共：等结果 / 渲染报告 / 发成品 ----------
-async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
+async def rvc_convert_file(src_path: str, *, wait_sec: float = 0,
+                           with_inst: bool = False) -> tuple:
     """把一段音频变声成她的声音（独立于 /翻唱 的最小入口）。
 
     给「语音复读」skill 用（用户 2026-11-30）：同一套 RVC 参数、同一台算力机。
-    返回 (成品路径 Path|None, 错误说明)。
+    返回 (成品路径 Path|None, 错误说明, 完整版 Path|None)。
+
+    with_inst（用户 2026-12-05）：
+      · False = 纯人声（语音复读，不该凭空长出伴奏）；
+      · True  = 这是**带 BGM 的歌**（引用卡片音频复读），走 rvc_mix 整条流程，
+                Demucs 分离后连伴奏一起混回来，否则用户会问「BGM 怎么没了」。
     """
     from plugins.tool_dispatcher import STATUS
     caps = STATUS.get("caps") or set()
     if "rvc" not in caps:
-        return None, "算力机不在线或不支持变声"
+        return None, "算力机不在线或不支持变声", None
     # 2026-12-03：算力机串行，前面若有 RVC 卡死，新任务会排在后面一直超时。
     # 入队前先看有没有 processing 超过 NODE_STALE_SEC 的任务；有就快速失败，
     # 不让用户白等 5~10 分钟。
@@ -1519,7 +1549,7 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
                 _age = (_now - _leased) / 60.0
                 logger.warning(
                     f"[RVC] 算力机有任务卡住 {_tid}（{_age:.0f} 分钟）→ 快速失败")
-                return None, f"算力机有任务卡住 {_age:.0f} 分钟，先重启 node 再试"
+                return None, f"算力机有任务卡住 {_age:.0f} 分钟，先重启 node 再试", None
     except Exception:
         pass
     ps = VOICE_PRESETS[DEFAULT_PRESET_KEY]
@@ -1533,8 +1563,10 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         logger.debug(f"[RVC] 音高探测失败，沿用预设: {type(e).__name__}: {e}")
     task_id = f"rvc_{int(time.time())}_{int(time.time() * 1000) % 1000}"
     STATUS["tasks"][task_id] = {
-        "type": "rvc", "status": "pending", "input": str(src_path),
-        "with_inst": False,
+        # 带伴奏的走 rvc_mix（Demucs + RVC + 混音一条龙），纯人声走 rvc
+        "type": "rvc_mix" if with_inst else "rvc",
+        "status": "pending", "input": str(src_path),
+        "with_inst": bool(with_inst),
         "bitrate": os.getenv("COVER_MP3_BITRATE", "192k"),
         "voice": ps["voice"], "pitch": pitch,
         "f0_method": ps["f0_method"],
@@ -1552,15 +1584,17 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         t = STATUS["tasks"].get(task_id) or {}
         if t.get("status") == "completed":
             out = str(t.get("output") or "")
+            full = str(t.get("output2") or "")      # 完整版（超过语音上限时才有）
             STATUS["tasks"].pop(task_id, None)
             if out and os.path.exists(out):
-                return Path(out), ""
-            return None, "变声返回文件丢失"
+                return (Path(out), "",
+                        Path(full) if full and os.path.exists(full) else None)
+            return None, "变声返回文件丢失", None
         if t.get("status") == "failed":
             STATUS["tasks"].pop(task_id, None)
-            return None, "变声失败"
+            return None, "变声失败", None
     STATUS["tasks"].pop(task_id, None)
-    return None, "变声超时"
+    return None, "变声超时", None
 
 
 async def _wait_probe_out(task_id: str, wait: float) -> dict:
