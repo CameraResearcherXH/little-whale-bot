@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 # scripts/test_mixed_segments.py
-"""男女轮流段的「分段 → 合并」回归测试（2026-12-05）。
+"""男女轮流段的「分段 → 合并 → 判不判对唱」回归测试（2026-12-05）。
 
-用户听感：「bgm 很乱，感觉男女声并没有很好的音声分离就去变声」。
-真机日志：
+用户听感 ①：「bgm 很乱，男女声没分离就去变声」→ 当时日志是
+    分段 30 超过上限 24 → 回退单音色 + pitch=0（整首一套女声）。
 
-    🎭 [MIXED] F0 分段：30 段｜男 15 段/86.8s｜女 15 段/140.4s
-    🎭 [MIXED] 分段 30 超过上限 24 → 回退单音色（避免 RVC 调用过多）
-    🎛️ RVC pitch=0
+用户听感 ②（改完再看一次）：「男女混合的结果好像走单音了」，日志：
+    [QWEN] 判 female｜全曲 p50=184Hz
+    🎭 [MIXED] F0 分段：11 段｜男 5 段/18.5s｜女 6 段/208.7s
+       · 41.1-43.1s male p50=79Hz    ← 2.0s
+       · 98.3-99.6s male p50=155Hz   ← 1.3s
+       · 131.8-132.8s male p50=140Hz ← 1.0s
+       · 160.7-172.4s male p50=133Hz ← 11.7s
+       · 210.9-213.4s male p50=131Hz ← 2.5s
+这些「男声」是同一位女声的低音区 + 八度误判（女声段 p50 304Hz 也是
+152Hz 翻了一倍），被 +12 硬抬一个八度 → 一段正常一段跳调。
 
-即：段数超限就**整首回退成一套音色**，男声段等于没变；而且
-`process_rvc_task` 还把 `with_inst` 硬写成 True，纯人声的「复读」
-会被 Demucs 榨出一轨伪伴奏当 BGM 混回去 → 用户听到的「BGM 很乱」。
-
-这个脚本用合成音频（120Hz 男 / 300Hz 女 交替）验证：
-  ① 平滑后段数不再虚高；
-  ② 超过上限时是**合并**到上限，而不是回退成空；
-  ③ 单一声部仍然不误判成对唱。
+所以现在加两道闸：
+  ① 男声段短于 MIXED_MIN_MALE_SEG_SEC(3s) → 并进邻居按女声处理；
+  ② 男声总时长 < max(10s, 全曲 12%) → 整首按单音色（不是对唱）。
 
 用法（容器里跑，需要 ffmpeg）：
     docker cp node.py qq-grok-bot:/app/node.py
@@ -27,7 +29,7 @@ from __future__ import annotations
 
 import array
 import math
-import random
+
 import sys
 import tempfile
 import wave
@@ -49,16 +51,19 @@ def bad(msg: str) -> None:
 
 
 def make_wav(path: Path, blocks, sr: int = 8000) -> None:
-    """blocks = [(秒, 基频Hz), ...]，带一点颤音 + 噪声，模拟真人。"""
+    """blocks = [(秒, 基频Hz), ...]。
+
+    ⚠️ 故意用**无颤音的稳定音**：`_f0_frames` 是 8k 自相关，对稳定单音几乎分毫不差
+    （实测 120Hz → 119.8，300Hz → 300.0）；一旦加 5Hz 颤音，40ms 窗内周期在变，
+    自相关峰会散开、八度乱跳 —— 那是 F0 估计器的问题，不是这里要测的分段/合并逻辑。
+    所以这个脚本只保证「分段/合并/对唱判定」是确定的，真人声的 F0 质量另说。
+    """
     a = array.array("h")
-    rnd = random.Random(7)
     for dur, f0 in blocks:
         n = int(dur * sr)
         for i in range(n):
             t = i / sr
-            vib = 1.0 + 0.02 * math.sin(2 * math.pi * 5.0 * t)
-            v = 0.30 * math.sin(2 * math.pi * f0 * vib * t)
-            v += 0.02 * (rnd.random() * 2 - 1)
+            v = 0.30 * math.sin(2 * math.pi * f0 * t)
             a.append(int(max(-1.0, min(1.0, v)) * 32767))
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
@@ -75,48 +80,67 @@ def main() -> int:
     node.CREATE_NO_WINDOW = 0
 
     print("=" * 68)
-    print("  [MIXED] 分段 / 合并")
+    print("  [MIXED] 分段 / 合并 / 判不判对唱")
     print("=" * 68)
     tmp = Path(tempfile.mkdtemp())
 
-    # ---------- ① 12 段对唱（男 120Hz / 女 300Hz 各 2s 交替，共 24s） ----------
-    print("\n[1] 合成对唱：12 个 2s 段交替")
+    # ---------- ① 真对唱：4s 男 / 4s 女 交替 ×6 ----------
+    print("\n[1] 真对唱：4s 男(120Hz) / 4s 女(300Hz) 交替 ×6（48s）")
     p = tmp / "duet.wav"
-    blocks = [(2.0, 120.0 if i % 2 == 0 else 300.0) for i in range(12)]
+    blocks = [(4.0, 120.0 if i % 2 == 0 else 300.0) for i in range(12)]
     make_wav(p, blocks)
     segs = node._detect_duet_segments(p)
     male = [r for r in segs if r["gender"] == "male"]
     female = [r for r in segs if r["gender"] == "female"]
     print(f"    段数 {len(segs)}｜男 {len(male)}｜女 {len(female)}")
-    for r in segs[:14]:
-        print(f"      · {r['start']:5.1f}-{r['end']:5.1f}s {r['gender']:<6} "
-              f"p50={r['p50']:.0f}Hz")
-    ok(f"段数没虚高（{len(segs)} ≤ 16）") if len(segs) <= 16 else \
-        bad(f"段数还是太多：{len(segs)}")
+    ok(f"判成对唱（{len(segs)} 段 ≤ 16）") if segs and len(segs) <= 16 else \
+        bad(f"真对唱没判出来：{len(segs)} 段")
     ok("男女都判出来了") if male and female else bad("男女没都判出来")
 
-    # ---------- ② 上限压到 4 → 合并，不是回退 ----------
-    print("\n[2] 上限压到 4 段（模拟真机 30 > 24 的场景）")
+    # ---------- ② 上限压到 8 → 合并，不是回退 ----------
+    print("\n[2] 上限压到 8 段（模拟真机 30 > 24 的场景）")
     _old = node.MIXED_MAX_SEGMENTS
-    node.MIXED_MAX_SEGMENTS = 4
+    node.MIXED_MAX_SEGMENTS = 8
     try:
         segs4 = node._detect_duet_segments(p)
     finally:
         node.MIXED_MAX_SEGMENTS = _old
     print(f"    合并后 {len(segs4)} 段")
-    ok(f"合并到上限（{len(segs4)} == 4）") if len(segs4) == 4 else \
+    ok(f"合并到上限（{len(segs4)} == 8）") if len(segs4) == 8 else \
         bad(f"没合并到上限：{len(segs4)} 段（0 = 又回退单音色了）")
     ok("合并后仍覆盖整首") if segs4 and abs(segs4[-1]["end"]
-                                        - segs4[0]["start"] - 24.0) < 1.0 else \
+                                        - segs4[0]["start"] - 48.0) < 1.5 else \
         bad("合并后时间轴断了")
 
-    # ---------- ③ 单一声部不该判成对唱 ----------
+    # ---------- ③ 单一女声 ----------
     print("\n[3] 单一女声 24s（不该判成对唱）")
     p2 = tmp / "solo.wav"
     make_wav(p2, [(24.0, 300.0)])
     segs2 = node._detect_duet_segments(p2)
     print(f"    段数 {len(segs2)}")
     ok("没误判成对唱") if not segs2 else bad(f"单一女声被判成 {len(segs2)} 段对唱")
+
+    # ---------- ④ 真机场景：女声主体 + 1.5s 低音下沉 ----------
+    print("\n[4] 女声主体 + 每 8s 掉 1.5s 到 130Hz（= 真机 rvc_..._80 的形状）")
+    p3 = tmp / "dips.wav"
+    blk = []
+    for _ in range(6):
+        blk.append((8.0, 300.0))
+        blk.append((1.5, 130.0))
+    make_wav(p3, blk)
+    segs3 = node._detect_duet_segments(p3)
+    print(f"    段数 {len(segs3)}")
+    ok("短男声被并掉 → 按单音色") if not segs3 else \
+        bad(f"1.5s 的假男声还是被判成对唱：{len(segs3)} 段")
+
+    # ---------- ⑤ 有长男声段但占比太低 ----------
+    print("\n[5] 女 28s + 男 4s + 女 28s（男声占 6.7%，不是对唱）")
+    p4 = tmp / "one_male.wav"
+    make_wav(p4, [(28.0, 300.0), (4.0, 120.0), (28.0, 300.0)])
+    segs5 = node._detect_duet_segments(p4)
+    print(f"    段数 {len(segs5)}")
+    ok("占比不足 → 按单音色") if not segs5 else \
+        bad(f"占比 6.7% 还是被判成对唱：{len(segs5)} 段")
 
     print("\n" + "=" * 68)
     if _fails:

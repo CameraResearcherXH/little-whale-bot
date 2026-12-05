@@ -3099,6 +3099,15 @@ def judge_vocal(vocal_path, task_id: str, task: dict) -> dict:
 MIXED_MIN_SEG_SEC = float(os.getenv("MIXED_MIN_SEG_SEC", "0.8"))
 MIXED_MIN_TOTAL_SEC = float(os.getenv("MIXED_MIN_TOTAL_SEC", "2.0"))
 MIXED_MAX_SEGMENTS = int(os.getenv("MIXED_MAX_SEGMENTS", "24"))
+# 2026-12-05：男声段必须「够长 + 占比够大」才算真对唱。
+# 真机（rvc_1796448586_80）：Qwen 判 female、全曲 p50=184Hz，但逐段切出
+# 5 个「男声」段，p50 分别是 79/155/140/133/131Hz，时长 2.0/1.3/1.0/11.7/2.5s，
+# 合计 18.5s / 227s = 8%。这些其实是**同一位女声的低音区 + 八度误判**
+# （女声段 p50 304Hz 也是把 152Hz 翻了一倍），却被 +12 硬抬一个八度，
+# 听感就是「一段正常一段跳调」。
+MIXED_MIN_MALE_SEG_SEC = float(os.getenv("MIXED_MIN_MALE_SEG_SEC", "3.0"))
+MIXED_MIN_MALE_RATIO = float(os.getenv("MIXED_MIN_MALE_RATIO", "0.12"))
+MIXED_MIN_MALE_SEC = float(os.getenv("MIXED_MIN_MALE_SEC", "10.0"))
 
 
 def _mixed_bool(v, default: bool = False) -> bool:
@@ -3231,6 +3240,31 @@ def _detect_duet_segments(vocal_path) -> list:
                 merged.append(r)
         runs = merged
 
+        # 2026-12-05：先把「短男声段」并掉。
+        # 换气、低音下沉、八度误判都会造出 1~2s 的假男声段；
+        # 这类段被 +12 抬上去就是一声突兀的跳调，不如并进邻居按女声处理。
+        _chg = True
+        while _chg and len(runs) > 1:
+            _chg = False
+            for i, r in enumerate(runs):
+                if r["gender"] != "male":
+                    continue
+                if r["end"] - r["start"] >= MIXED_MIN_MALE_SEG_SEC:
+                    continue
+                cand = [j for j in (i - 1, i + 1) if 0 <= j < len(runs)]
+                if not cand:
+                    continue
+                j = max(cand, key=lambda k: runs[k]["end"] - runs[k]["start"])
+                lo, hi = min(i, j), max(i, j)
+                runs[lo:hi + 1] = [{
+                    "start": runs[lo]["start"],
+                    "end": runs[hi]["end"],
+                    "gender": runs[j]["gender"],
+                    "f0s": runs[lo]["f0s"] + runs[hi]["f0s"],
+                }]
+                _chg = True
+                break
+
         # 2026-12-05：段数超上限 → **合并到上限**，不再「回退单音色」。
         # 用户 2026-12-05：「bgm 很乱，男女声没分离就去变声」——
         # 真机就是 30 段 > 24 直接回退，整首用一套女声 + pitch=0，
@@ -3281,6 +3315,14 @@ def _detect_duet_segments(vocal_path) -> list:
         if male_sec < MIXED_MIN_TOTAL_SEC or female_sec < MIXED_MIN_TOTAL_SEC:
             print("🎭 [MIXED] 男女任一声部不足 "
                   f"{MIXED_MIN_TOTAL_SEC:.0f}s → 回退单音色", flush=True)
+            return []
+        # 男声占比太小 → 根本不是对唱，是同一个人的低音区（或八度误判）。
+        # 这里判成单音色，比切出几个假男声段硬抬 +12 好听得多。
+        _need = max(MIXED_MIN_MALE_SEC, dur * MIXED_MIN_MALE_RATIO)
+        if male_sec < _need:
+            print(f"🎭 [MIXED] 男声只有 {male_sec:.1f}s（门槛 {_need:.1f}s，"
+                  f"占 {male_sec / max(1e-6, dur) * 100:.1f}%）→ 按单音色处理"
+                  f"（多半是女声低音区 / 八度误判）", flush=True)
             return []
         return runs
     except Exception as e:
