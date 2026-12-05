@@ -201,6 +201,52 @@ def main() -> int:
     ok("已在女声区的男声段保持 +0") if got[:4] == [0, 0, 0, 0] else \
         bad(f"高音段被乱抬：{got}")
 
+    # ---------- ⑧ 拆轨：男女各成一条互补音轨，再拼回去 ----------
+    print("\n[8] 拆轨：男 0-10s / 女 10-20s / 男 20-30s")
+    p6 = tmp / "split_src.wav"
+    make_wav(p6, [(10.0, 120.0), (10.0, 300.0), (10.0, 120.0)])
+    _segs = [
+        {"start": 0.0, "end": 10.0, "gender": "male", "p10": 115, "p50": 120, "p90": 125},
+        {"start": 10.0, "end": 20.0, "gender": "female", "p10": 295, "p50": 300, "p90": 305},
+        {"start": 20.0, "end": 30.0, "gender": "male", "p10": 115, "p50": 120, "p90": 125},
+    ]
+    f_in = tmp / "f_in.wav"
+    m_in = tmp / "m_in.wav"
+    ok1 = node._mask_wav(p6, f_in, _segs, ("male",), "女声轨")
+    ok2 = node._mask_wav(p6, m_in, _segs, ("female",), "男声轨")
+    ok("两条轨都生成") if ok1 and ok2 else bad("_mask_wav 失败")
+
+    def _rms(path, t0, dur=3.0):
+        with wave.open(str(path), "rb") as w:
+            ch, sw, sr = w.getnchannels(), w.getsampwidth(), w.getframerate()
+            n0 = int(t0 * sr)
+            w.setpos(n0)
+            raw = w.readframes(int(dur * sr))
+        a = array.array("h")
+        a.frombytes(raw)
+        if not a:
+            return 0.0
+        return (sum(x * x for x in a[::7]) / max(1, len(a[::7]))) ** 0.5
+
+    _f_male_zone, _f_female_zone = _rms(f_in, 2.0), _rms(f_in, 12.0)
+    _m_male_zone, _m_female_zone = _rms(m_in, 2.0), _rms(m_in, 12.0)
+    print(f"    女声轨：男声区 rms={_f_male_zone:.0f}｜女声区 rms={_f_female_zone:.0f}")
+    print(f"    男声轨：男声区 rms={_m_male_zone:.0f}｜女声区 rms={_m_female_zone:.0f}")
+    ok("女声轨里男声段被静音") if _f_male_zone < _f_female_zone * 0.2 else \
+        bad(f"女声轨没静音男声段：{_f_male_zone:.0f} vs {_f_female_zone:.0f}")
+    ok("男声轨里女声段被静音") if _m_female_zone < _m_male_zone * 0.2 else \
+        bad(f"男声轨没静音女声段：{_m_female_zone:.0f} vs {_m_male_zone:.0f}")
+
+    # 两条拼回去：时间互补 → 相加后整首都有声
+    merged = tmp / "merged.wav"
+    _ok = node._sum_files([f_in, m_in], merged, label="男女声")
+    ok("拼回一条") if _ok and merged.exists() else bad("_sum_files 失败")
+    if _ok and merged.exists():
+        _a, _b = _rms(merged, 2.0), _rms(merged, 12.0)
+        print(f"    拼回后：男声区 rms={_a:.0f}｜女声区 rms={_b:.0f}")
+        ok("拼回后两段都有声") if _a > 100 and _b > 100 else \
+            bad(f"拼回后有静音段：{_a:.0f} / {_b:.0f}")
+
     print("\n" + "=" * 68)
     if _fails:
         print(f"  ❌ {len(_fails)} 项未通过")

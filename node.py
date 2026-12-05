@@ -3349,6 +3349,9 @@ def _mixed_bool(v, default: bool = False) -> bool:
 MIXED_ASR_SEG = _mixed_bool(os.getenv("MIXED_ASR_SEG"), True)
 MIXED_ASR_WIN = float(os.getenv("MIXED_ASR_WIN", "15"))
 MIXED_ASR_PAR = int(os.getenv("MIXED_ASR_PAR", "4"))
+# 混声怎么跑 RVC：split=男女各拆一条整轨（默认，2 次 RVC，无接缝）
+#                  seg  =老办法逐段切（11 段 = 11 次 RVC，接缝处会跳）
+MIXED_RVC_MODE = (os.getenv("MIXED_RVC_MODE", "split") or "split").strip().lower()
 
 
 def _detect_duet_segments(vocal_path) -> list:
@@ -3731,6 +3734,102 @@ def _rvc_mixed_vocal(vocal_path, out_path: Path, plan: dict, task_id: str,
                 pass
 
 
+def _mask_wav(src, dst: Path, segs: list, mute_genders: tuple,
+              label: str = "") -> bool:
+    """把指定性别的区间静音（其余原样）。用来「拆轨」和「事后擦边」。"""
+    ranges = [s for s in segs if s["gender"] in mute_genders]
+    if not ranges:
+        try:
+            shutil.copy(src, dst)
+            return True
+        except Exception:
+            return False
+    expr = "+".join(f"between(t,{float(s['start']):.3f},{float(s['end']):.3f})"
+                    for s in ranges)
+    cmd = ["ffmpeg", "-y", "-i", str(src),
+           "-af", f"volume=enable='{expr}':volume=0",
+           "-ar", "44100", "-ac", "2", str(dst)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           creationflags=CREATE_NO_WINDOW, timeout=600)
+    except Exception as e:
+        print(f"❌ [SPLIT] {label} 静音异常: {type(e).__name__}: {e}", flush=True)
+        return False
+    if r.returncode != 0 or not Path(dst).exists():
+        print(f"❌ [SPLIT] {label} 静音失败: {(r.stderr or '')[-300:]}", flush=True)
+        return False
+    return True
+
+
+def _rvc_split_gender(vocal_path, out_path: Path, plan: dict, task_id: str,
+                      task: dict) -> bool:
+    """**拆轨式**混声处理（用户 2026-12-05 定的流程）。
+
+    用户原话：「先人声分离，然后让 qwen 听男女，把男女分开成两套音频，
+    女生走女生变声后回来，男声走男声分离判断后对标女声、跟着女声的调走
+    避免离调，确认好要多少度然后变，变完男女拼回一段音频，
+    然后组合跟调后的 bgm」。
+
+    和逐段切（`_rvc_mixed_vocal`）的区别：
+      · 逐段切：11 段 = 11 次 RVC，每段都重新估 F0，接缝处音色/相位会跳；
+      · 拆轨：只跑 **2 次** RVC（整条女声、整条男声），段内连续、无接缝。
+    做法：按分段把「另一个性别」的区间静音 → 得到两条互补的音轨 →
+    各自变声 → 相加拼回 → 再和移调后的 BGM 混。
+    """
+    segs = plan.get("segments") or []
+    if not segs:
+        return False
+    female_in = TEMP_DIR / f"{task_id}_split_female_in.wav"
+    male_in = TEMP_DIR / f"{task_id}_split_male_in.wav"
+    female_out = TEMP_DIR / f"{task_id}_split_female_rvc.wav"
+    male_out = TEMP_DIR / f"{task_id}_split_male_rvc.wav"
+    female_gate = TEMP_DIR / f"{task_id}_split_female_gate.wav"
+    male_gate = TEMP_DIR / f"{task_id}_split_male_gate.wav"
+    temps = [female_in, male_in, female_out, male_out, female_gate, male_gate]
+    try:
+        # ① 拆成两条互补音轨（女声轨里男声区间静音，反之亦然）
+        if not _mask_wav(vocal_path, female_in, segs, ("male",), "女声轨"):
+            return False
+        if not _mask_wav(vocal_path, male_in, segs, ("female",), "男声轨"):
+            return False
+        n_f = sum(1 for s in segs if s["gender"] == "female")
+        n_m = sum(1 for s in segs if s["gender"] == "male")
+        print(f"🎤 [SPLIT] 拆成 2 条：女声 {n_f} 段 / 男声 {n_m} 段", flush=True)
+
+        # ② 各跑一次 RVC（女声跟 BGM 同调；男声已按女声调对齐过八度）
+        _env = task.get("rvc_env")
+        _kw = dict(f0_method=task.get("f0_method", "rmvpe"),
+                   index_rate=task.get("index_rate", 0.5),
+                   rms_mix_rate=task.get("rms_mix_rate", 0.25),
+                   protect=task.get("protect", 0.25),
+                   env_extra=_env)
+        print(f"🎤 [SPLIT] 女声整条变声 pitch={int(plan['female_shift']):+d}",
+              flush=True)
+        if not _run_rvc(female_in, female_out,
+                        pitch=int(plan["female_shift"]), **_kw):
+            return False
+        print(f"🎤 [SPLIT] 男声整条变声 pitch={int(plan['male_shift']):+d}",
+              flush=True)
+        if not _run_rvc(male_in, male_out, pitch=int(plan["male_shift"]), **_kw):
+            return False
+
+        # ③ 擦边：RVC 在静音段可能吐气声/杂音，按同一套掩码再静一次
+        _mask_wav(female_out, female_gate, segs, ("male",), "女声轨擦边")
+        _mask_wav(male_out, male_gate, segs, ("female",), "男声轨擦边")
+
+        # ④ 两条时间互补 → 直接相加拼回一条人声
+        if not _sum_files([female_gate, male_gate], out_path, label="男女声"):
+            return False
+        print(f"✅ [SPLIT] 男女拼回：{out_path.name}", flush=True)
+        return True
+    finally:
+        for p in temps:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def process_mixed_cover_task(task_id: str, task: dict):
     """mixed_cover 任务入口：复用 cover 的下载/分离/混音，只把 RVC 换成逐段。"""
     t = dict(task or {})
@@ -3983,7 +4082,27 @@ def process_cover_full_task(task_id: str, task: dict):
     eng_in = None
     eng_out = TEMP_DIR / f"{task_id}_rvc_out.wav"
     if _mixed_plan:
-        if not _rvc_mixed_vocal(vocal_local, eng_out, _mixed_plan, task_id, task):
+        # 2026-12-05：默认拆轨（男女各一条整轨，2 次 RVC）；
+        # MIXED_RVC_MODE=seg 可退回老的逐段切。
+        _mix_fn = (_rvc_split_gender if MIXED_RVC_MODE != "seg"
+                   else _rvc_mixed_vocal)
+        # 拆轨只能给「一条男声轨」定一个 pitch。如果男声段之间音高跨度超过一个八度，
+        # 说明里面混着八度误判（真机 276/309/152Hz），一个 pitch 必然顾此失彼 →
+        # 自动退回逐段，让每段自己定。
+        if _mix_fn is _rvc_split_gender:
+            _mseg = [s for s in (_mixed_plan.get("segments") or [])
+                     if s["gender"] == "male"]
+            if _mseg:
+                _lo = max(1.0, min(s["p10"] for s in _mseg))
+                _hi = max(1.0, max(s["p90"] for s in _mseg))
+                _spread = 12 * math.log2(_hi / _lo)
+                if _spread > 12:
+                    print(f"⚠️ [MIXED] 男声段音高跨度 {_spread:.1f} 个半音 > 12"
+                          f"（{_lo:.0f}-{_hi:.0f}Hz，多半有八度误判）"
+                          f" → 一条轨一个 pitch 不够用，改逐段", flush=True)
+                    _mix_fn = _rvc_mixed_vocal
+        print(f"🎤 [MIXED] RVC 方式：{'拆轨（男女各一条）' if _mix_fn is _rvc_split_gender else '逐段切'}", flush=True)
+        if not _mix_fn(vocal_local, eng_out, _mixed_plan, task_id, task):
             upload_complete(task_id, result={"error": "mixed rvc failed"})
             return
     else:
