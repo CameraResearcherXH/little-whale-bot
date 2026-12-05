@@ -34,6 +34,31 @@ def _provider(name: str):
     return _PROVIDERS.get(str(name))
 
 
+_BAD_NAME = r'[\\/:*?"<>|\r\n\t]+'
+
+
+def _safe_name(title: str, fallback: str = "cover") -> str:
+    """把歌名洗成能当文件名的样子（用户 2026-12-05：别再叫 out/cut）。"""
+    import re as _re
+    t = _re.sub(_BAD_NAME, " ", str(title or "")).strip()
+    t = _re.sub(r"\s+", " ", t)[:40].strip()
+    return t or fallback
+
+
+def _rename_cover(src, title: str, *, suffix: str = "") -> Path:
+    """复制一份到「歌名_cover[后缀].mp3」，发出去的文件名就是它。"""
+    p = Path(src)
+    name = f"{_safe_name(title)}_cover{suffix}{p.suffix or '.mp3'}"
+    out = p.parent / name
+    try:
+        if out.resolve() == p.resolve():
+            return p
+        out.write_bytes(p.read_bytes())
+        return out
+    except Exception:
+        return p
+
+
 def _duration_sec(path) -> float:
     """ffprobe 读时长；失败返回 0。"""
     try:
@@ -306,6 +331,23 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
                 final = mp3_final
         if not final.exists():
             return f"（RVC 成品不见了：{final}）", False
+        # 2026-12-05：文件名用「歌名_cover」，别再是 out_xxx / cut
+        _title = str(detail.get("title") or "").strip()
+        if _title:
+            final = _rename_cover(final, _title)
+            if _full:
+                _full = _rename_cover(_full, _title, suffix="_full")
+        # 「整首」到底多长，打出来别靠猜（用户 2026-12-05 反馈整首只有 90 秒）
+        try:
+            _v_dur = await asyncio.to_thread(_duration_sec, final)
+            _f_dur = await asyncio.to_thread(_duration_sec, _full) if _full else 0.0
+            _log(f"[MEDIA] 成品时长：语音版 {_v_dur:.1f}s"
+                 f"｜完整版 {_f_dur:.1f}s（{_full}）")
+            if _full and _f_dur <= _v_dur + 1.0:
+                _log("[MEDIA] 完整版不比语音版长 → 不登记整首")
+                _full = None
+        except Exception:
+            pass
         _log(f"[MEDIA] 卡片音频发送前：{final}（{final.stat().st_size} bytes）")
 
         from nonebot.adapters.onebot.v11 import MessageSegment

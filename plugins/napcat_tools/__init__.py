@@ -148,6 +148,12 @@ async def _admin_call(api: str, args: dict) -> str:
         return "现在没法操作 QQ（缺少会话信息）"
     speaker = str(llm_mod.TOOL_CTX.get("speaker_qq")
                   or getattr(ev, "user_id", "") or "")
+    # 2026-12-05：用户说「给我个头衔」时，模型会填 user="我"；
+    # 直接把这个词翻成说话人的 QQ，别让它去名册里找不到人。
+    _who = str((args or {}).get("user_id") or "").strip().lower()
+    if _who in ("我", "自己", "本人", "me", "myself", "俺", "咱"):
+        args = dict(args or {})
+        args["user_id"] = speaker
     return await NT.execute(
         bot, api, args, requester=speaker,
         ctx={"self_id": str(getattr(bot, "self_id", "") or ""),
@@ -233,13 +239,15 @@ llm_mod.register_tool(
             "name": "set_member_title",
             "description": (
                 "给群成员设专属头衔（她得是管理员）。"
-                "「给他个『摸鱼王』头衔」走这个；留空 title = 取消头衔。"
+                "「给我个头衔」「给他个『摸鱼王』头衔」都走这个；"
+                "user 填「我」= 刚才说话的人；留空 title = 取消头衔。"
+                "**用户要头衔时必须真的调这个**，别只在嘴上答应。"
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "user": {"type": "string",
-                             "description": "给谁：QQ 号或群名片/昵称"},
+                             "description": "给谁：QQ 号 / 群名片 / 「我」（= 说话的人）"},
                     "title": {"type": "string",
                               "description": "头衔文字，最多 6 个字左右；空=取消"},
                 },

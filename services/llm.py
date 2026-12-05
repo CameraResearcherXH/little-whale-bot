@@ -483,6 +483,12 @@ RET_TOOLS_TOP = tuning.i("RET_TOOLS_TOP")
 # RET_TOOLS_TOP=6，动态检索一个都挂不上 —— 检索形同虚设。
 # 它们改为“高分候选 + 主 LLM 选择”，不再硬占槽位。
 _TOOL_CORE = {"send", "stay_silent", "ask_user"}
+# 2026-12-05：群聊工具是 43 选 6，管理类（禁言/头衔）经常挤不进去，
+# 她就只会嘴上答应。⚠️ 别把它们塞进 _TOOL_CORE —— 核心是**占满**预算的，
+# 塞进去会把 sing/draw 这些动态工具全挤掉。这里给群聊多留 2 个槽位。
+GROUP_TOOLS_TOP = 8
+# 群管理三件套：不管排序结果如何都挂上（见 tools_for 末尾）
+_ADMIN_ALWAYS = ("mute_member", "unmute_member", "set_member_title")
 # 2026-11-30：动态工具集每轮都变（同会话连续两轮实测 89.5% 变），而 tools 在
 # prompt 最前面，一变就把人格/协议/历史的前缀缓存全打掉。按会话钉住一轮选择：
 # 只有这句明显在点工具（别名/触发词命中）时才重选。
@@ -636,6 +642,8 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
         except Exception:
             pass
     n = int(RET_TOOLS_TOP or 0)
+    if want == "group" and n > 0:
+        n = max(n, GROUP_TOOLS_TOP)
     if n <= 0 or len(out) <= n:
         _TOOL_PIN.pop(key, None)
         try:
@@ -752,9 +760,22 @@ def tools_for(key: str, query: str = "", kind: str = "", pin: bool = False) -> l
     for _cs in reversed(_core_specs):
         if _cs not in result:
             result.insert(0, _cs)
+    # 2026-12-05：群管理三件套**无条件带上**（必须放在 pin 之后 ——
+    # 上面 pin 分支会用旧集合整个覆盖 result，早加会被冲掉）。
+    # 为什么不用排序解决：群聊 43 个工具抢 8 个槽，且 `_TOOL_PIN` 会钉住上一轮选择，
+    # 「给我来个群头衔」很可能沿用上一轮没有管理工具的集合 → 她只嘴上答应。
+    if want == "group":
+        _have = {(s.get("function") or {}).get("name") for s in result}
+        for _n in _ADMIN_ALWAYS:
+            if _n in _have:
+                continue
+            for _s in out:
+                if (_s.get("function") or {}).get("name") == _n:
+                    result.append(_s)
+                    break
     try:
         logger.info(f"[TOOLS] {key} 挂 {len(result)}/{len(out)} 个"
-                    f"（top{RET_TOOLS_TOP}，kind={kind or '-'}，src={_src}，"
+                    f"（top{n}，kind={kind or '-'}，src={_src}，"
                     f"{'pin' if _pinned else 'pick'}，query={_q[:24]}）")
     except Exception:
         pass

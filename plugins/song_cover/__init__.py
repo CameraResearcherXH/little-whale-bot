@@ -1128,6 +1128,33 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
     size_mb = res["size_mb"]
     full_path = Path(res["full_path"]) if res.get("full_path") else None
 
+    # 2026-12-05 用户：翻唱/清唱/复读点的时候有歌名，成品就叫「歌名_cover」，
+    # 别再是 out_rvc_xxx / cut。语音条本身看不见文件名，但发文件、整首文件都是它。
+    try:
+        from services.media_skills import _rename_cover
+        _t = str(res.get("title") or song_name or "").strip()
+        if _t:
+            final_path = _rename_cover(final_path, _t)
+            res["path"] = str(final_path)
+            if full_path:
+                full_path = _rename_cover(full_path, _t, suffix="_full")
+                res["full_path"] = str(full_path)
+    except Exception as _ne:
+        logger.debug(f"[SONG] 成品重命名失败: {type(_ne).__name__}: {_ne}")
+
+    # 2026-12-05：算力机偶尔把「完整版」也截成同样长度，别拿它当整首糊弄用户。
+    if full_path and full_path.exists() and final_path.exists():
+        try:
+            if full_path.stat().st_size <= final_path.stat().st_size * 1.05:
+                logger.warning(
+                    f"[VOICE] 完整版不比语音版大"
+                    f"（{full_path.stat().st_size} vs {final_path.stat().st_size}）"
+                    f" → 不提供整首")
+                full_path = None
+                res["full_path"] = ""
+        except Exception:
+            pass
+
     # 👇 语音消息有体积上限（QQ 要转 silk 再上传，6MB 以上 retcode=1200 超时）。
     #    但**不压码率** —— 压完音质很烂。
     #    单段式下算力机已经截好了（path=语音版，full_path=完整版），

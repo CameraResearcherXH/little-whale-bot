@@ -107,7 +107,7 @@ RANDOM_CHAT_PROB = tuning.f("RANDOM_CHAT_PROB")
 
 # ---- 单群插话频率覆盖（用户 2026-11-18：测试群要 1 分钟一次）----
 # 格式：`群号:冷却秒:插话概率:每小时上限:最少几条消息`，多个群用逗号分隔，后面几项可省略。
-#   例 `100000021:60:0.9:60:2`
+#   例 `936601568:60:0.9:60:2`
 #   = 这个群每 60 秒最多接一次、每次 90% 概率接、每小时最多 60 次、
 #     群里有 2 条真人消息就考虑。
 # ⚠️ 有覆盖的群默认**关掉关键词相关度门槛**（minRelevance=0 / interests 清空）：
@@ -687,7 +687,7 @@ def _scene_names(gid: str) -> dict:
 
     ⚠️ 第一优先是**现场里真实用过的名字**（group_scene 记的 name，也就是 prompt
     里显示的那个名字）。以前只从档案里取，结果群里大部分人是没档案的裸号：
-    审核 LLM 看到「阿明: 可以打扰一下测个东西吗」，返回 "to":"阿明"，
+    审核 LLM 看到「夹竹桃: 可以打扰一下测个东西吗」，返回 "to":"夹竹桃"，
     我们这边对不上 QQ → 只能丢掉。用户 2026-11-19 现场全「审：未审核」就是这个。
     """
     out = {}
@@ -2483,6 +2483,12 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         src = dict(qm, kind=kind)
     else:
         kind = _event_media_kind(event)
+        # 2026-12-05：**语音本身 + 「复读」**。以前这里只认 video/card/forward，
+        # 于是「发一条语音，再说复读这个」完全不接，她只能干瞪眼。
+        if kind == "record":
+            if not _asks_repeat(text):
+                return False
+            kind = "repeat"
         # 2026-12-03：纯文本里的 B 站链接 + 「复读」也要能扒音频。
         # 之前只认「引用卡片」和原生视频，直接发链接会被当普通聊天。
         _url_m = re.search(
@@ -2490,7 +2496,12 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
             str(text or ""), re.I)
         if kind not in ("video", "card", "forward") and _url_m and _asks_repeat(text):
             kind = "card_audio"
-        if kind not in ("video", "card", "forward", "card_audio"):
+        # 2026-12-05：纯文字「把刚才那条语音复读一下」→ 用最近一条语音
+        if not kind and _asks_repeat(text) and re.search(
+                r"语音|音频|录音|声音", str(text or "")):
+            if _last_voice(sk):
+                kind = "repeat"
+        if kind not in ("video", "card", "forward", "card_audio", "repeat"):
             return False
         src = {"kind": kind, "mid": str(getattr(event, "message_id", "") or ""),
                "url": "", "file": "", "title": "",
@@ -3606,7 +3617,8 @@ async def _start_subagent_watch():
     """2026-12-05：子 agent 卡住检测。
 
     放在 on_startup 而不是 on_bot_connect：真机验证过，容器重启后
-    napcat 那条反向 WS 重连时 on_bot_connect 不一定再触发，
+    napcat 那条反向 WS 重连时 on_bot_connect 不一定再触发
+    （12-05 多次重启，日志里一条「Bot connected」都没有），
     而「卡住要汇报」这件事和有没有连上 QQ 无关，进程起来就该盯着。
     """
     if getattr(_start_subagent_watch, "_started", False):
@@ -3824,8 +3836,8 @@ async def _usage_cmd(event: MessageEvent, arg=CommandArg()):
 # 主人加额度（2026-11-28）｜按群 / 按人额度（2026-12-02 用户）
 #   /tokenadd 1000000               → 全局今天追加（老行为）
 #   /tokenadd 群号 1000000          → 设这个群的每日额度（覆盖）
-#   /tokenadd 群 100000016 1000000  → 同上（显式，避免群号/QQ 撞号）
-#   /tokenadd 人 100000012 200000   → 设这个人的每日额度
+#   /tokenadd 群 719051274 1000000  → 同上（显式，避免群号/QQ 撞号）
+#   /tokenadd 人 480257362 200000   → 设这个人的每日额度
 #   /tokenadd 群号 0                → 取消该群额度（不限）
 tokenadd_cmd = on_command("tokenadd", aliases={"加额度", "token加"},
                           priority=1, block=True)
@@ -4027,7 +4039,7 @@ def _minutes_of(raw: str, default: float = 60) -> float:
 
 
 def _split_quiet_args(raw: str) -> tuple[str, str]:
-    """把 '100000017 1小时' 拆成 (群号/QQ, '1小时')。第一个 5~12 位数字当目标。"""
+    """把 '822659531 1小时' 拆成 (群号/QQ, '1小时')。第一个 5~12 位数字当目标。"""
     t = str(raw or "").strip()
     m = re.search(r"(?<!\d)(\d{5,12})(?!\d)", t)
     if not m:
@@ -4040,7 +4052,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     if not is_owner(str(event.user_id)):
         await silence_cmd.finish("只有主人能让我安静。")
     raw = args.extract_plain_text().strip()
-    # 支持私聊里指定群：/安静 100000017 1小时
+    # 支持私聊里指定群：/安静 822659531 1小时
     _tgt, _rest = _split_quiet_args(raw)
     minutes = int(max(1, min(72 * 60, _minutes_of(_rest, 60))))
     gid = _tgt or str(getattr(event, "group_id", "") or "")
@@ -4205,7 +4217,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
     m = re.search(r"(?<!\d)(\d{5,12})(?!\d)", raw)
     if not target and m:
         target = m.group(1)
-    # 支持 `/删称呼 100000003 阿明`：点名删一个别名，而不是把两个方向全清。
+    # 支持 `/删称呼 1286439746 阿明`：点名删一个别名，而不是把两个方向全清。
     _name = ""
     if m:
         _name = raw.replace(m.group(1), "", 1).strip(" \t，,：:、")
@@ -5187,6 +5199,19 @@ async def _(bot: Bot, event: MessageEvent):
         logger.debug(f"[MEDIA] 搁置入口异常（按普通消息回）: "
                      f"{type(e).__name__}: {e}")
 
+    # ---------- 同人「图 + 文」合并（2026-12-05 用户设计）----------
+    # 图还在识别（这一轮没处理完）时，同一个人又发了文字 → 并进识图轮，
+    # 由识图轮统一回一次；否则她会「不知道刚才发了图」。
+    try:
+        from services import media_merge as _mm
+        if _mm.offer_text(session_key, str(event.user_id), text):
+            logger.info(f"[MERGE] {session_key} 文字并入识图轮：{str(text)[:40]}")
+            asyncio.create_task(_merge_fallback(bot, session_key, event, text, ctx))
+            return
+    except Exception as _me:
+        logger.debug(f"[MERGE] 合并判断失败（按普通消息走）: "
+                     f"{type(_me).__name__}: {_me}")
+
     queue = session_queues[session_key]
     await queue.put((event, text, ctx))
     if session_key not in session_workers or session_workers[session_key].done():
@@ -5663,6 +5688,11 @@ async def _session_worker(bot: Bot, session_key: str):
         # [LAT] 一次回复的耗时拆解（用户 2026-11-24：回复等太久）
         _lat = {"t0": time.monotonic(), "seg": 0.0, "audit": 0.0, "llm": 0.0}
         _mid0 = str(getattr(item[0], "message_id", "") or "")
+        # 2026-12-05：这条已经被撤回了 → 不用回（真机：空 @ 撤回后她还回了，
+        # 而且引用了那条已撤回的消息）。
+        if _mid0 and _mid0 in _RECALLED_MIDS:
+            logger.info(f"[RECALL] {session_key} 消息 {_mid0} 已撤回 → 跳过这一轮")
+            continue
         # 👇 2026-11-30：识图/媒体消息触发的这一轮，记住原消息 mid —— 回复要引用它。
         _vision_mid = str(getattr(item[0], "_vision_mid", "") or "")
         # 👇 2026-11-30：媒体任务唤醒轮 —— 不复判重、不分段，直接用任务摘要回。
@@ -8325,9 +8355,9 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
             "· 头像 QQ号 — 头像从哪来：NapCat / 直连 / 为什么没拿到\n"
             "· 全链路 — 一条命令看心情这套通没通（判读/数值/插话/安静/记忆/档案）\n"
             "· 安静 [群号/QQ] [时长] — 强制安静（连 @ 也不回；默认 60 分钟）\n"
-            "  · 带时长 = 真的安静，如 /测函数 安静 100000017 1小时\n"
+            "  · 带时长 = 真的安静，如 /测函数 安静 822659531 1小时\n"
             "  · 不带时长 = 只看状态 + 安静建议（好感/心情走势、群里插不插得上话）\n"
-            "  · 加「解除」= 开回来，如 /测函数 安静 解除 100000017\n"
+            "  · 加「解除」= 开回来，如 /测函数 安静 解除 822659531\n"
             "· /说话 [群号/QQ] — 解除安静\n"
             "· 风格 — 列出她学到说话方式的人；/测函数 风格 QQ号 看某人详情\n"
             "· 白月光 [群号] — 她在这个群最常引用/回复/@谁 + 学到的说话方式\n"
@@ -10331,7 +10361,7 @@ async def _tool_send(args: dict) -> str:
         #    群里直接出现 `[[TOOLS|画图与搜图]]`（bot log 16:16:34）。
         #    send 的参数以前没走 parse_reply 的清洗，这里补上；
         #    洗完是空的 → 说明整句都是标记，**不发**，并告诉她该怎么改。
-        # ⚠️ 2026-11-27 18:03 又一条（群 100000016）：
+        # ⚠️ 2026-11-27 18:03 又一条（群 719051274）：
         #    `send(text="这群已经变成图片展览馆了 |||<sticker:吃瓜>")` →
         #    群里原样看到 `|||<sticker:吃瓜>`。所以这里要把表情标签**摘出来真发**，
         #    文字里的 `|||` / `<sticker:…>` 由 clean_outgoing 清掉。
@@ -10536,7 +10566,11 @@ def _sing_dup_reason(gid: str, qq: str, song: str,
         shown = str(v.get("song") or song)
         if running:
             return f"《{shown}》还在唱，等这首出来再说，别重复点歌。"
-        return f"《{shown}》刚唱过（{int(age)}s 前），别重复唱。"
+        # 2026-12-05 用户：「正在加工这首的话不唱这首，而不是长时间拒绝这首」。
+        # 唱完了就允许再点，只挡「刚发出去 60 秒内」的手滑重复。
+        if age < 60:
+            return f"《{shown}》刚唱完（{int(age)}s 前），等一分钟再点。"
+        return ""
     return ""
 
 
