@@ -24,6 +24,11 @@
   识图失败/只看不回由 `_merge_fallback` 补回（最多等 120s）；私聊 `DEBOUNCE_SAME` 1.2 → 3.0。
   新增 `services/media_merge.py`（纯状态机），设计见 DESIGN §3.8 / ADR-047。
   实测：合并后的文本发给模型，回「这猫也太惬意了吧 键盘都成它的床了」。
+- **抽了塔罗牌却不解说 / 对着已撤回消息回话**（用户：「alpha 发塔罗牌后她没解说」）：
+  真机 10:55:41 牌面已经发出，第二轮解说卡在 90s 主请求超时 → 只回了「等我缓一下」。
+  ① 主请求超时**重试一次**（短超时 35s）；② 撤回的消息不再进段、不再引用（真机：
+  alpha 空 @ 撤回后她还引用着回了）；③ 工具检索词不再被**别人的表情包占位**抢走
+  （`query` 曾是「（图片/表情）」→ tarot_draw 挂不上），并去掉行首时间避免按冒号切错。
 - **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
   `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
   `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。

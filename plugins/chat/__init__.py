@@ -5646,6 +5646,16 @@ async def _session_worker(bot: Bot, session_key: str):
                 session_key,
                 wait_sec=(tuning.f("SEGMENT_WAIT_FAST") if _seg_fast else 0))
             _lat["seg"] = time.monotonic() - _t_seg
+            if _seg_records and _RECALLED_MIDS:
+                # 2026-12-05：撤回的消息不能进这一轮（她引用过一条已撤回的空 @）
+                _before_n = len(_seg_records)
+                _seg_records = [r for r in _seg_records
+                                if str(r.get("mid") or "") not in _RECALLED_MIDS]
+                if len(_seg_records) != _before_n:
+                    logger.info(f"[RECALL] 这一段剔掉 {_before_n - len(_seg_records)} "
+                                f"条已撤回的消息")
+                if not _seg_records:
+                    continue
             if _seg_records:
                 # ⚠️ 2026-11-23 串线根因：一段 3 条消息被整段处理了一次，
                 #    但队列里还留着这 3 条各自的 item → 本轮结束后它们会被
@@ -13262,6 +13272,38 @@ def _poke_action_text(event) -> str:
         if txt:
             parts.append(txt)
     return "".join(parts).strip()[:60]
+
+
+# 2026-12-05：撤回的消息不能再回、不能再引用。
+# 真机：alpha 先发了个空 @（1515657193），2 秒后撤回；她 12 秒后仍然拿它当「在叫她」，
+# 回了一句并**引用了一条已撤回的消息**。用户看到的就是「她对着空气回话」。
+_RECALLED_MIDS: set = set()
+
+recall_notice = on_notice(priority=1, block=False)
+
+
+@recall_notice.handle()
+async def _(bot: Bot, event: NoticeEvent):
+    try:
+        if getattr(event, "notice_type", "") != "group_recall":
+            return
+        _mid = str(getattr(event, "message_id", "") or "")
+        if not _mid:
+            return
+        _RECALLED_MIDS.add(_mid)
+        if len(_RECALLED_MIDS) > 3000:
+            _RECALLED_MIDS.clear()
+        logger.info(f"[RECALL] 消息 {_mid} 已撤回 → 后续不再引用/不再回")
+        # 从排队里的段中剔掉：已经在跑的那轮改不了，但还没开跑的不该再用它
+        try:
+            from services import segments as _sg_r
+            _gid_r = str(getattr(event, "group_id", "") or "")
+            if _gid_r:
+                _sg_r.drop(f"group_{_gid_r}", _mid)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 poke_me = on_notice(priority=1, block=False)

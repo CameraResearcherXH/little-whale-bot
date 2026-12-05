@@ -505,6 +505,22 @@ CTX_HARD_CAP = tuning.i("CTX_HARD_CAP")
 is_long_doc = _ld.is_long_doc
 
 
+def _has_words(s: str) -> bool:
+    """这行**正文**除了媒体占位符，还有没有真正的字。
+
+    ⚠️ 只看正文：`10:54 小堂主(5512)#1591464674: （图片/表情）` 里
+    人名不是内容，不能因为它就算「有字」（2026-12-05 第一版就是这么错的）。
+    """
+    body = str(s or "")
+    m = re.search(r"#\d+:\s*(.*)$", body)
+    if m:
+        body = m.group(1)
+    else:
+        body = re.split(r"[:：]\s*", body, maxsplit=1)[-1]
+    body = re.sub(r"[\[（(【][^\]）)】]{0,10}[\]）)】]", "", body)
+    return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", body)) >= 2
+
+
 def _tool_query_of(text: str) -> str:
     """从「整段群聊」里取最后一条真人消息当检索词（不然会拿提示语去匹配工具）。
 
@@ -515,17 +531,27 @@ def _tool_query_of(text: str) -> str:
     if "\n" in t or "（这一段群聊" in t:
         lines = [x.strip() for x in t.splitlines() if x.strip()]
         real = [x for x in lines if re.search(r"#\d+:\s*\S", x)]
-        if real:
+        # 2026-12-05：最后一条常常是别人的表情包占位（「（图片/表情）」），
+        # 拿它当检索词 → 工具全挂错（真机：alpha 说「塔罗牌」，query 成了「（图片/表情）」）。
+        # 优先取「有字」的最后一条，实在没有才退回。
+        _real_words = [x for x in real if _has_words(x)]
+        if _real_words:
+            t = _real_words[-1]
+        elif real:
             t = real[-1]
         else:
             # 排除提示/规矩行，取最后一条「像正文」的
             body = [x for x in lines
                     if not x.startswith(("（", "(", "⚠", "·", "【", "-", "带「",
                                          "搜图源", "trace.moe", "[图片", "[视频"))]
-            t = (body or lines)[-1]
+            _body_words = [x for x in body if _has_words(x)]
+            t = (_body_words or body or lines)[-1]
     t = re.sub(r"^[\[【][^】\]]*[\]】]\s*", "", t)
     t = re.sub(r"^⭐?\s*#\d+\s*", "", t)   # 有的行是「#消息号 名字(qq): 内容」
     t = re.sub(r"^⭐?", "", t)
+    # 2026-12-05：行首的 `10:54 ` 会让下面的「按冒号切」切在时间上，
+    # 检索词变成「54 ⭐alpha(7058)#…」→ 工具匹配不到。先去掉时间。
+    t = re.sub(r"^\d{1,2}:\d{2}(?::\d{2})?\s*", "", t)
     # 群聊行是 `名字(qq) → 你：内容`，分隔符可能是全角冒号。
     # 只有「像消息头」的行才切，纯私聊文本里的冒号不动（否则会丢前半句）。
     if ("→" in t or "#" in t or re.search(r"\(\d{4,}\)", t)) and ("：" in t or ": " in t):
@@ -4531,8 +4557,26 @@ async def _call_llm_legacy(
                         if _force_silent else "auto"
                     )
 
-                r = await client.post(f"{ROLEPLAY_BASE_URL}/chat/completions",
-                                      headers=headers, json=payload)
+                # 2026-12-05：主请求超时**重试一次**（短超时）。
+                # 真机：alpha 抽塔罗，牌面 10:55:41 已经发出去了，第二轮解说
+                # 卡在 90s 超时 → 只回了一句「等我缓一下…刚脑子卡住了」，
+                # 用户看到的就是「发了牌不解说」。重试一次能把这类偶发挂起救回来。
+                r = None
+                for _try in range(2):
+                    try:
+                        r = await client.post(
+                            f"{ROLEPLAY_BASE_URL}/chat/completions",
+                            headers=headers, json=payload,
+                            timeout=(LLM_HTTP_TIMEOUT if _try == 0
+                                     else min(35.0, LLM_HTTP_TIMEOUT)))
+                        break
+                    except httpx.TimeoutException as _te:
+                        if _try == 0:
+                            logger.warning(
+                                f"[LLM] ⏱️ 主请求超时（{LLM_HTTP_TIMEOUT:.0f}s，"
+                                f"工具轮 {_turn}）→ 短超时重试一次")
+                            continue
+                        raise _te
                 r.raise_for_status()
                 _j = r.json()
                 msg = _j["choices"][0]["message"]
