@@ -2247,12 +2247,50 @@ async def media_ack(bot, event, source_mid: str, *, text: str = "",
     return ok
 
 
+# 2026-12-05：最近一条语音（按会话记）。用户「复读一下」但不引用时，
+# 只能靠这个找到「刚才那条语音」。5 分钟内有效。
+_LAST_VOICE: dict = {}
+_VOICE_TTL = 300.0
+
+
+def _remember_voice(sk: str, event) -> None:
+    """收到语音消息时记一笔（mid/file/url/qq），给「不引用的复读」用。"""
+    try:
+        for s in event.get_message():
+            if getattr(s, "type", "") != "record":
+                continue
+            d = getattr(s, "data", {}) or {}
+            _LAST_VOICE[str(sk)] = {
+                "mid": str(getattr(event, "message_id", "") or ""),
+                "file": str(d.get("file") or ""),
+                "url": str(d.get("url") or ""),
+                "qq": str(getattr(event, "user_id", "") or ""),
+                "ts": time.time(),
+            }
+            return
+    except Exception:
+        pass
+
+
+def _last_voice(sk: str) -> dict:
+    v = _LAST_VOICE.get(str(sk)) or {}
+    if not v:
+        return {}
+    if time.time() - float(v.get("ts") or 0) > _VOICE_TTL:
+        _LAST_VOICE.pop(str(sk), None)
+        return {}
+    return dict(v)
+
+
 def _event_media_kind(event) -> str:
     """这条消息本身是什么媒体（只认搁置要处理的那几种）。"""
     try:
         for s in event.get_message():
             if s.type == "video":
                 return "video"
+            if s.type == "record":
+                # 2026-12-05：语音本身也要认 —— 「发语音 + 复读这个」以前完全不接
+                return "record"
             if s.type == "forward":
                 return "forward"
             if s.type in ("json", "xml"):
@@ -2393,7 +2431,9 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
       ① 引用了某条媒体并 @/叫她 → 处理被引用的那条（语音要求「复读」才接）；
       ② 她自己发了原生视频/卡片并 @/叫她 → 处理这条。
     """
-    if not isinstance(event, GroupMessageEvent):
+    # 2026-12-05：私聊也要能复读语音（以前这里只认群聊，私聊引用语音问「复读」
+    # 会直接落到普通对话 → 她只能回「我听不了语音」）。
+    if not isinstance(event, (GroupMessageEvent, PrivateMessageEvent)):
         return False
     try:
         from services import media_tasks as _mt
@@ -2401,13 +2441,17 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         return False
     if not _mt.defer_enabled():
         return False
-    gid = str(event.group_id)
-    sk = f"group_{gid}"
+    _is_grp = isinstance(event, GroupMessageEvent)
+    gid = str(getattr(event, "group_id", "") or "")
+    sk = f"group_{gid}" if _is_grp else f"private_{event.user_id}"
     uid = str(event.user_id)
-    try:
-        addressed = bool(event.is_tome()) or _calls_me_by_name(text, sk, uid)
-    except Exception:
-        addressed = bool(event.is_tome())
+    if _is_grp:
+        try:
+            addressed = bool(event.is_tome()) or _calls_me_by_name(text, sk, uid)
+        except Exception:
+            addressed = bool(event.is_tome())
+    else:
+        addressed = True          # 私聊里说话本来就是找她
     if not addressed:
         return False
 
@@ -2417,7 +2461,7 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         logger.debug(f"[MEDIA] 引用的是自己的媒体，跳过处理 #{qm.get('mid')}")
         return False
     try:
-        if await _sing_card_ingress(bot, event, text, qm):
+        if _is_grp and await _sing_card_ingress(bot, event, text, qm):
             return True
     except Exception as e:
         logger.debug(f"[SONG] 卡片点歌入口异常（按媒体搁置继续）: "
@@ -2457,6 +2501,17 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
             if s.type == "video":
                 src["url"] = str(s.data.get("url") or "")
                 src["file"] = str(s.data.get("file") or "")
+            elif s.type == "record":
+                src["url"] = str(s.data.get("url") or "")
+                src["file"] = str(s.data.get("file") or "")
+        if kind == "repeat" and not (src.get("file") or src.get("url")):
+            # 没引用、当前消息也不是语音 → 找这个会话刚才那条语音
+            _lv = _last_voice(sk)
+            if _lv:
+                src = dict(_lv, kind="repeat",
+                           text=str(text or "")[:80])
+                logger.info(f"[MEDIA] 「复读」没引用 → 用最近一条语音 "
+                            f"#{_lv.get('mid')}（{sk}）")
         if not src.get("mid"):
             return False
 
@@ -5121,6 +5176,10 @@ async def _(bot: Bot, event: MessageEvent):
 
     # ---------- 媒体搁置（2026-11-30）----------
     # 引用媒体 / @ 她发原生视频卡片 → 记账 + ack，后台 skill 处理完再唤醒回答。
+    try:
+        _remember_voice(session_key, event)     # 「复读刚才那条语音」要用
+    except Exception:
+        pass
     try:
         if await _media_defer_ingress(bot, event, text):
             return

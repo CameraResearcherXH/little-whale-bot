@@ -39,6 +39,16 @@
   → **这一轮自动翻 20 条**塞进 prompt（离当前消息最近），
   并明令「翻到了就说、翻不到才说往前翻了 20 条也没有，不许说没听到/折叠了」。
   实测回复：「布丁呀，三岁的橘猫，你刚还嘴硬说它不胖，就是毛厚」。
+- **「让她复读音频」不行**（用户 2026-12-05）：日志里 6 小时没有一条 `[MEDIA]`
+  → 入口根本没触发（rvc 技能开关是 True，不是变声失败）。三个洞：
+  ① 私聊完全不接（`_media_defer_ingress` 只认 `GroupMessageEvent`）；
+  ② 「发一条语音 + 文字说复读」→ `_event_media_kind` 不认 `record`，直接 return；
+  ③ 纯文字「把刚才那条语音复读一下」→ 没引用就不知道是哪条。
+  改：入口接受 `PrivateMessageEvent`（`session_key=private_{uid}`）；
+  `_event_media_kind` 认 `record`；新增 `_remember_voice()` 记每个会话最近一条语音
+  （5 分钟内有效），没引用时按它复读；`_sing_card_ingress` 只在群聊走。
+  回归：`scripts/test_voice_repeat.py`（群/私聊引用、语音本体、纯文字、普通聊天不误伤、
+  没文件时有兜底话）6 组全过。
 - **子 agent 没有降级 / 失败不汇报**（用户：「每个子 agent 都要有降级功能，
   处理失败或者卡住要对主 LLM 有个汇报，否则某些子 agent 没部署，任务过去永远阻塞」）：
   新增 `services/subagent.py` —— `run()`（硬超时 + 异常兜底 + 记账，永远有返回值）、
