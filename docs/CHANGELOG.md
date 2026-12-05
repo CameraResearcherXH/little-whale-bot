@@ -8,6 +8,10 @@
   只留「P图/表情包/做表情/头像表情」这类明确点单；`vent` 意图也不再给 petpet 加分；
   ② `_tool_petpet` 里加 `_asked_for_meme()` 硬门 —— 当前这句没有明确要做图的说法，
   直接返回「不用做图，正常回话」，一个字节都不生成。
+- **`scripts/clean_data_temp.py`**：data 下的临时产物清理（`temp` / `temp_img` /
+  `temp_audio` / `images` / `uploads` / `llm_trace` / `diag` 按目录 TTL，默认 dry-run，
+  `--yes` 才删）。线上实测一次清掉 1900 个文件 / 576MB（temp_audio 546MB 是大头）。
+  表情库、档案、记忆、三方资源目录一律不在扫描范围。
 
 ## 2026-12-04 深夜（图片发送 / 工具挂载 / 好感写入）
 
