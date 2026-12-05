@@ -174,6 +174,33 @@ def main() -> int:
     ok("男女交替正确") if [r["gender"] for r in segs6] == [
         "male", "female", "male", "female"] else bad("性别标签顺序不对")
 
+    # ---------- ⑦ 男声段逐段兜底（真机 276/309/152Hz 那一组） ----------
+    print("\n[7] 男声段逐段判：median 被八度误判拉高，低音段要再抬八度")
+    _fake_segs = [
+        {"start": 0.0, "end": 14.0, "gender": "female",
+         "p10": 300, "p50": 310, "p90": 320},
+        {"start": 14.0, "end": 28.0, "gender": "male",
+         "p10": 260, "p50": 276, "p90": 290},
+        {"start": 28.0, "end": 128.0, "gender": "female",
+         "p10": 300, "p50": 308, "p90": 320},
+        {"start": 128.0, "end": 142.0, "gender": "male",
+         "p10": 295, "p50": 309, "p90": 320},
+        {"start": 156.0, "end": 170.0, "gender": "male",
+         "p10": 145, "p50": 152, "p90": 160},
+    ]
+    _old_det = node._detect_duet_segments
+    node._detect_duet_segments = lambda p: [dict(x) for x in _fake_segs]
+    try:
+        plan = node._plan_mixed_cover("dummy.wav")
+    finally:
+        node._detect_duet_segments = _old_det
+    got = [r["pitch"] for r in (plan.get("segments") or [])]
+    print(f"    pitch = {got}")
+    ok("低音男声段（152Hz）再抬一个八度") if len(got) == 5 and got[4] == 12 else \
+        bad(f"152Hz 那段没抬八度：{got}")
+    ok("已在女声区的男声段保持 +0") if got[:4] == [0, 0, 0, 0] else \
+        bad(f"高音段被乱抬：{got}")
+
     print("\n" + "=" * 68)
     if _fails:
         print(f"  ❌ {len(_fails)} 项未通过")

@@ -3611,7 +3611,24 @@ def _plan_mixed_cover(vocal_path) -> dict:
           f"（{male_why}）", flush=True)
 
     for r in segs:
-        r["pitch"] = bgm_shift if r["gender"] == "female" else male_shift
+        if r["gender"] == "female":
+            r["pitch"] = bgm_shift
+        else:
+            # 2026-12-05：**逐段**兜底，不能只看全局 median。
+            # 真机：三个 male 段 p50 = 276 / 309 / 152Hz，median 276Hz
+            # （前两个是女声被翻了一倍），于是「已进女声区」判定通过 → 全给 +0，
+            # 152Hz 那段原样进女声模型 → 用户听到「男声还是没变掉」。
+            _p = male_shift
+            _g = 0
+            while (r["p50"] * (2 ** (_p / 12.0)) < F0_FEMALE_MIN
+                   and _p + 12 <= RVC_PITCH_MAX and _g < 3):
+                _p += 12
+                _g += 1
+            r["pitch"] = _p
+            if _p != male_shift:
+                print(f"   ⬆️ {r['start']:.1f}-{r['end']:.1f}s 男声段 "
+                      f"p50={r['p50']:.0f}Hz 仍在男声区 → 再抬一个八度 "
+                      f"{male_shift:+d} → {_p:+d}", flush=True)
         print(f"   · {r['start']:6.1f}-{r['end']:6.1f}s "
               f"{r['gender']:<6} p50={r['p50']:.0f}Hz pitch={r['pitch']:+d}",
               flush=True)
