@@ -2494,7 +2494,13 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         _url_m = re.search(
             r"https?://(?:b23\.tv|(?:www\.)?bilibili\.com)/\S+",
             str(text or ""), re.I)
-        if kind not in ("video", "card", "forward") and _url_m and _asks_repeat(text):
+        # 2026-12-05：纯文本里的 B 站链接 + 「复读」**或「翻唱」**都走这条 ——
+        # 用户：「拿到链接后就看需求，然后根据需求通过什么方式下载，
+        # 下载到后用什么来加工」。翻唱要的是**这个视频的原音频**，
+        # 按标题去网易云搜很可能唱成别的版本。这条链路是
+        # 下载视频 → 抽音轨 → 算力机 Demucs+RVC+混音（带 BGM），正是要的效果。
+        if kind not in ("video", "card", "forward") and _url_m and (
+                _asks_repeat(text) or _asks_sing(text)):
             kind = "card_audio"
         # 2026-12-05：纯文字「把刚才那条语音复读一下」→ 用最近一条语音
         if not kind and _asks_repeat(text) and re.search(
@@ -4343,8 +4349,16 @@ async def _(bot: Bot, event: MessageEvent):
         _clamped = ""
     old, new = profiles.set_affinity(target, val, reason="主人写入")
     _clear_label(target)
+    # 带上名字，免得主人对着别人的档案以为没写进去
+    _who = ""
+    try:
+        _p = profiles.get_profile(target) or {}
+        _who = str(_p.get("call_name") or _p.get("name") or "").strip()
+    except Exception:
+        pass
+    _who = f"{_who}({target})" if _who else f"QQ {target}"
     await affinity_write_cmd.finish(
-        f"✅ QQ {target} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
+        f"✅ {_who} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
         f"之后的事件会在这个值上照常累计。")
 
 
@@ -10766,6 +10780,8 @@ register_tool(
             "description": (
                 "给她唱一首歌（默认翻唱，带伴奏）。唱完会自动把成品发出来，"
                 "你只需要说一句确认的话，不要假装已经唱完。"
+                "**用户发来 B 站/b23 链接说要翻唱/唱一遍时，也用这个**，"
+                "把链接原样放进 song；只是想看视频讲了什么才用 video_understand。"
             ),
             "parameters": {
                 "type": "object",
@@ -10773,7 +10789,8 @@ register_tool(
                     "song": {
                         "type": "string",
                         "description": (
-                            "歌名（例如 晴天），或**完整音乐链接**（网易云/QQ音乐/酷狗）。"
+                            "歌名（例如 晴天），或**完整链接**：网易云/QQ音乐/酷狗，"
+                            "以及 **B站/b23.tv 视频链接**（会自动解析出标题再搜）。"
                             "用户发了链接时，把链接**原样**放进 song，别只写歌名——"
                             "同名歌很多，只写歌名会唱错版本。"
                         ),

@@ -381,7 +381,7 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
         try:
             await asyncio.wait_for(bot.send(ev, segs), timeout=30)
             _log(f"[MEDIA] 卡片音频已发送 #{mid}（{Path(final).name}）")
-            return "已经把卡片里的音频复读出来，并引用原卡片发出去了。", True
+            return "已经把这段音频用她的声音做出来，并引用原消息发出去了。", True
         except asyncio.TimeoutError:
             # NapCat 传语音偶尔会卡住；不能一直挂着不 wake。
             _log(f"[MEDIA] 卡片音频语音发送超时 #{mid}，改发文件")

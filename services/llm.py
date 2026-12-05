@@ -489,6 +489,8 @@ _TOOL_CORE = {"send", "stay_silent", "ask_user"}
 GROUP_TOOLS_TOP = 8
 # 群管理三件套：不管排序结果如何都挂上（见 tools_for 末尾）
 _ADMIN_ALWAYS = ("mute_member", "unmute_member", "set_member_title")
+# 消息里有链接时必挂的两个：翻唱 / 看视频（二选一由主 LLM 按需求决定）
+_LINK_TOOLS = ("sing", "video_understand")
 # 2026-11-30：动态工具集每轮都变（同会话连续两轮实测 89.5% 变），而 tools 在
 # prompt 最前面，一变就把人格/协议/历史的前缀缓存全打掉。按会话钉住一轮选择：
 # 只有这句明显在点工具（别名/触发词命中）时才重选。
