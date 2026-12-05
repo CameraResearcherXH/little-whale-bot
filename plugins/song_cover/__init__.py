@@ -1563,8 +1563,11 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0,
         logger.debug(f"[RVC] 音高探测失败，沿用预设: {type(e).__name__}: {e}")
     task_id = f"rvc_{int(time.time())}_{int(time.time() * 1000) % 1000}"
     STATUS["tasks"][task_id] = {
-        # 带伴奏的走 rvc_mix（Demucs + RVC + 混音一条龙），纯人声走 rvc
-        "type": "rvc_mix" if with_inst else "rvc",
+        # ⚠️ 2026-12-05：带伴奏要走 **cover**（算力机自己 Demucs → RVC → 混音，
+        #    一条到底）。之前写成 rvc_mix，那是「旧两段式」——它要求服务器**先**
+        #    分离好、再用 extra_input 传一条 inst 过去；这里没传 → 算力机
+        #    `❌ [inst] 服务器 404` → 任务直接失败，用户看到「卡住了」。
+        "type": "cover" if with_inst else "rvc",
         "status": "pending", "input": str(src_path),
         "with_inst": bool(with_inst),
         "bitrate": os.getenv("COVER_MP3_BITRATE", "192k"),

@@ -136,6 +136,123 @@ llm_mod.register_tool(
 
 
 # ============================================================
+# 工具 3-5：群管理三件套（她现在是管理员了，用户 2026-12-05）
+# ============================================================
+# 为什么不让她走 napcat_call：那条路要先 napcat_help 查 API 名和参数，
+# 群里工具只挂 top-N，两个 meta 工具经常挤不进去 → 她就「不会禁言」。
+# 这里给三个固定入口，名字直白、参数就一个「谁」，排位自然靠前。
+async def _admin_call(api: str, args: dict) -> str:
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    if not bot or not ev:
+        return "现在没法操作 QQ（缺少会话信息）"
+    speaker = str(llm_mod.TOOL_CTX.get("speaker_qq")
+                  or getattr(ev, "user_id", "") or "")
+    return await NT.execute(
+        bot, api, args, requester=speaker,
+        ctx={"self_id": str(getattr(bot, "self_id", "") or ""),
+             "group_id": getattr(ev, "group_id", None),
+             "user_id": getattr(ev, "user_id", None),
+             "name": str(llm_mod.TOOL_CTX.get("speaker_name") or "")})
+
+
+async def _mute_member(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    try:
+        minutes = float(args.get("minutes") or 10)
+    except Exception:
+        minutes = 10.0
+    sec = int(max(1.0, minutes) * 60)
+    return await _admin_call("set_group_ban",
+                             {"user_id": who, "duration": sec})
+
+
+async def _unmute_member(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    return await _admin_call("set_group_ban",
+                             {"user_id": who, "duration": 0})
+
+
+async def _set_member_title(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    return await _admin_call("set_group_special_title",
+                             {"user_id": who,
+                              "special_title": str(args.get("title") or "")})
+
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "mute_member",
+            "description": (
+                "禁言群成员（她自己是管理员才禁得动）。"
+                "「闭嘴」「安静会儿」「禁言他 5 分钟」都走这个。"
+                "只发一句说明结果，别把调用参数说出来。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "禁谁：QQ 号或群名片/昵称"},
+                    "minutes": {"type": "number",
+                                "description": "禁多少分钟，默认 10；30 天=43200"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _mute_member,
+    scope=("group",),
+)
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "unmute_member",
+            "description": "解除某人的禁言（duration=0）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "解谁：QQ 号或群名片/昵称"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _unmute_member,
+    scope=("group",),
+)
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "set_member_title",
+            "description": (
+                "给群成员设专属头衔（她得是管理员）。"
+                "「给他个『摸鱼王』头衔」走这个；留空 title = 取消头衔。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "给谁：QQ 号或群名片/昵称"},
+                    "title": {"type": "string",
+                              "description": "头衔文字，最多 6 个字左右；空=取消"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _set_member_title,
+    scope=("group",),
+)
+
+
+# ============================================================
 # /工具表 —— 看她手上有什么（仅主人）
 # ============================================================
 tool_table_cmd = on_command("工具表", priority=3, block=True)
