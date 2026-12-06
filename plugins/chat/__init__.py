@@ -2028,9 +2028,12 @@ def _at_me(event) -> bool:
     """
     try:
         # ① 真 @（at 段里有她）—— 优先级最高
-        for seg in event.get_message():
-            if seg.type == "at" and _is_self_qq(str(seg.data.get("qq") or ""), event):
-                return True
+        #    2026-12-06：改用 _at_targets()，它带 raw_message 兜底。
+        #    NapCat 有时把 message 以 CQ 码字符串下发，段里只有 text，
+        #    `is_tome()` 和原来的段遍历都会漏 → 空 @ 的消息不算「提到她」，
+        #    回复目标退化成整段里最后说话的人（真机：回给了发图的人）。
+        if any(_is_self_qq(q, event) for q in _at_targets(event)):
+            return True
         # ② 引用她（且没有真 @）→ 不算 @
         if _quote_me(event):
             return False
@@ -2902,7 +2905,7 @@ async def _early_observe(event: MessageEvent) -> None:
                     segments.push(
                         f"group_{_gid}", event, _t,
                         name=display_name(event), uid=_uid,
-                        mentioned=bool(getattr(event, "is_tome", lambda: False)()),
+                        mentioned=_at_me(event),
                         reply_id=str(getattr(event, "reply", None) or ""),
                         gid=_gid,
                         # mid 用来回填「谁 → 谁」：这里还拿不到收发件人，
@@ -3116,7 +3119,7 @@ async def _need_reply(event: MessageEvent) -> bool:
         # 等于被 @ 了装死（用户实测：「艾特她不回复」）。
         # 这里把空 @ 合成一条文本，后面照常入队；同时打开 pending，
         # 他接下来补的那句话会按「补话」处理（_focus_take_pending）。
-        if not _t_own and event.is_tome() and not _is_self:
+        if not _t_own and _at_me(event) and not _is_self:
             t = "【他 @ 了你，但这条没写内容】"
             _t_own = t
             try:
