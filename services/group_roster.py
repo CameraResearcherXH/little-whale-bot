@@ -212,6 +212,34 @@ def find(members: list, query: str, limit: int = 5, strict: bool = True) -> list
     return []
 
 
+def dup_names(group_id) -> list:
+    """本群里**重名**的人：`[(名字, ["老大(9746)", "老大(8777)"]), ...]`。
+
+    2026-12-07 用户：「如果档案找到有人的称呼一样，用尾号/QQ 确认是谁」——
+    不是只针对「老大」这个词，任何名字（群名片/昵称）撞了都要提示。
+    只读缓存，不拉接口（提示拼装是同步的）。
+    """
+    hit = _CACHE.get(str(group_id or ""))
+    members = (hit[1] if isinstance(hit, (tuple, list)) and len(hit) > 1 else []) or []
+    seen: dict = {}
+    for m in members:
+        if not isinstance(m, dict):
+            continue
+        for raw in (m.get("card"), m.get("nickname")):
+            n = str(raw or "").strip()
+            # 单字 / 纯符号（「。」「🐟」）重名太常见，提示了只会变噪音
+            if len(n) < 2 or not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", n):
+                continue
+            bucket = seen.setdefault(n, [])
+            if m not in bucket:
+                bucket.append(m)
+    out = []
+    for n, ms in seen.items():
+        if len({str(x.get("user_id") or "") for x in ms}) > 1:
+            out.append((n, [label(x) for x in ms][:4]))
+    return out
+
+
 def label(m: dict) -> str:
     """`小强(1234)` —— 和群聊上下文里的标签格式保持一致。"""
     qq = str(m.get("user_id") or "")
