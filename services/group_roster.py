@@ -141,10 +141,17 @@ def _names(m: dict) -> list:
     return uniq
 
 
-def find(members: list, query: str, limit: int = 5) -> list:
+def find(members: list, query: str, limit: int = 5, strict: bool = True) -> list:
     """
     按名字/QQ 找人。返回 [成员 dict, ...]，按「精确 > 前缀 > 子串」排序。
     找不到返回空列表。
+
+    strict（默认 True）：**名字重名时不猜**。
+      2026-12-07 用户：「群友把称呼改成和我一样的老大，她可能分不清」——
+      以前 exact 命中多个照样返回，调用方 `find(..., limit=1)` 取第一个，
+      可能 @ 到冒名的人 / 把话安到错的人头上。
+      现在 strict 下命中多个就返回空（宁可找不到，也不认错人）；
+      要「列出所有同名的人」的调用方（WHO 查询）传 strict=False。
     """
     q = str(query or "").strip().lstrip("@＠").strip()
     # 模型常把群聊标签写成「@QQ4966」→ 先剥掉 QQ 前缀再按尾号/名字找
@@ -169,6 +176,10 @@ def find(members: list, query: str, limit: int = 5) -> list:
             sub.append(m)
     hit = exact or prefix or sub
     if hit:
+        if strict and len(hit) > 1:
+            _names0 = "、".join(label(m) for m in hit[:4])
+            logger.info(f"[ROSTER] 「{q}」命中 {len(hit)} 人（{_names0}），重名不猜")
+            return []
         return hit[:limit]
 
     # 3.5) 3~4 位尾号（2026-12-03）：群聊标签就是「名字(4966)」，模型会把

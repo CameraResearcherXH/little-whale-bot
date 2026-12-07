@@ -2029,7 +2029,8 @@ async def _who_is(query: str) -> str:
     if not members:
         return "拿不到群成员名单，暂时查不了。"
 
-    hits = group_roster.find(members, q, limit=5)
+    # strict=False：WHO 查询要能看到所有同名的人，再告诉模型用尾号区分
+    hits = group_roster.find(members, q, limit=5, strict=False)
     if not hits:
         return (
             f"这个群里没找到叫「{q}」的人（群名片、昵称、外号都比过了）。"
@@ -2037,6 +2038,9 @@ async def _who_is(query: str) -> str:
         )
 
     lines = []
+    if len(hits) > 1:
+        lines.append(f"⚠️ 「{q}」有 {len(hits)} 个人同名 —— 别猜，用尾号/QQ 确认是谁；"
+                     "不确定就问一句。")
     for m in hits:
         qq = str(m.get("user_id") or "")
         card = str(m.get("card") or "").strip()
@@ -2958,6 +2962,10 @@ def _post_rules(key: str, speaker_qq: str = "", gid: str = "") -> str:
                  "也别自己造区分圆场（反例「我这叫锁定目标不是锁定人」）。")
     lines.append("· 名字后面括号里的四位是 QQ 尾号：尾号不同就是不同的人，"
                  "别把一个人说的话安到另一个人头上。")
+    # 2026-12-07 用户：群友把群名片改成和主人一样的「老大」，她会分不清。
+    lines.append("· 两个人同名（比如都叫「老大」）时：一律看尾号区分，"
+                 "@人/称呼要带尾号，或者先问「哪个老大」；"
+                 "**别默认叫得最熟的那个**，也别把对主人的称呼套到别人身上。")
     lines.append("· 数字/单位按字面理解，别自己补成关卡/等级；拿不准就问。")
     lines.append("· 金额按原文读：V我50 是五十块，不是五块；59.9 是五十九块九。")
     lines.append("· 有【链接内容】就直接用，别说点不开。")
