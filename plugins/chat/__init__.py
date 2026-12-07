@@ -1795,7 +1795,7 @@ async def _enrich_text(event: MessageEvent) -> str:
             _is_private = (isinstance(event, PrivateMessageEvent)
                            and str(event.user_id) in ALLOWED_PRIVATE)
             try:
-                _called = bool(event.is_tome())
+                _called = _at_me(event)
             except Exception:
                 _called = False
             _asks = bool(re.search(
@@ -1834,7 +1834,9 @@ def _addressed_to_me(event, text: str) -> bool:
     接话就容易接错人（「让她戳 A 却戳 B」那类问题也是同一类）。
     """
     try:
-        if event.is_tome():
+        # 2026-12-07：改用 _at_me/_quote_me（带 raw_message 兜底）。
+        # is_tome() 在 NapCat 的 CQ 字符串下发时会漏判。
+        if _at_me(event) or _quote_me(event):
             return True
     except Exception:
         pass
@@ -2039,6 +2041,19 @@ def _at_me(event) -> bool:
             return False
         # ③ 适配器兜底（有些实现只给 to_me）
         return bool(getattr(event, "to_me", False)) or bool(event.is_tome())
+    except Exception:
+        return False
+
+
+def _tome(event) -> bool:
+    """等价于 `event.is_tome()`（@ 她 或 引用她），但**带 raw_message 兜底**。
+
+    2026-12-07：NapCat 有时把 message 以 CQ 码字符串下发，段里没有 at，
+    `is_tome()` 直接漏判 → @ 她算「没叫她」、引用她也算没叫。
+    所有原来用 `is_tome()` 的地方统一换成这个。
+    """
+    try:
+        return bool(_at_me(event)) or bool(_quote_me(event))
     except Exception:
         return False
 
@@ -2501,9 +2516,9 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
     uid = str(event.user_id)
     if _is_grp:
         try:
-            addressed = bool(event.is_tome()) or _calls_me_by_name(text, sk, uid)
+            addressed = _at_me(event) or _calls_me_by_name(text, sk, uid)
         except Exception:
-            addressed = bool(event.is_tome())
+            addressed = _at_me(event)
     else:
         addressed = True          # 私聊里说话本来就是找她
     if not addressed:
@@ -2780,7 +2795,7 @@ def _debounce_wait(session_key: str, event, text: str) -> tuple:
     except Exception:
         pass
     try:
-        if getattr(event, "is_tome", lambda: False)():
+        if _tome(event):
             wait = min(wait, DEBOUNCE_AT)
             why += "｜在叫她"
     except Exception:
@@ -2867,7 +2882,7 @@ async def _early_observe(event: MessageEvent) -> None:
     # 2026-11-25：@ 收件埋点。以前日志里数不出「被 @ 了几次、回了几次」，
     # 只能靠人肉感觉「她老不回」。现在 `grep '\[AT\]'` 就能对账。
     try:
-        if isinstance(event, GroupMessageEvent) and event.is_tome():
+        if isinstance(event, GroupMessageEvent) and _at_me(event):
             logger.info(f"[AT] {event.group_id} {event.user_id} @她：{text[:40]}")
     except Exception:
         pass
@@ -2965,7 +2980,7 @@ def _lite_hard_signal(event, gid, uid, text: str = "",
       · 收发件人判定结果是「她」
     """
     try:
-        if event is not None and event.is_tome():
+        if event is not None and _at_me(event):
             return True
     except Exception:
         pass
@@ -3033,7 +3048,7 @@ async def _need_reply(event: MessageEvent) -> bool:
         try:
             from services import media_tasks as _mt_r
             _k_own = _event_media_kind(event)
-            _addressed = bool(event.is_tome()) or (
+            _addressed = _at_me(event) or (
                 bool(_mkey) and _calls_me_by_name(
                     text, _mkey, str(event.user_id)))
             if (_mkey and _k_own in ("video", "card", "forward")
@@ -3367,7 +3382,7 @@ async def _need_reply(event: MessageEvent) -> bool:
                 )
                 _note_dislike(
                     gid, t,
-                    to_me=event.is_tome(),
+                    to_me=_at_me(event),
                     called_me=_calls_me_by_name(_t_own, f"group_{gid}", uid),
                     replied_recently=_replied_recently,
                 )
@@ -5255,7 +5270,7 @@ async def _(bot: Bot, event: MessageEvent):
 
     # ---------- 关注会话：被 @ 就开启「后续还跟几条」 ----------
     # 注意：@ 这一次本身不消耗额度，额度是「后续还能接几条」
-    if isinstance(event, GroupMessageEvent) and event.is_tome():
+    if isinstance(event, GroupMessageEvent) and _tome(event):
         # 空 @（只 @ 了一下、一个字没说）→ 标 pending：
         # 下一条同一人的消息直接算在跟她说话，不再让模型判「是不是在说我」。
         _focus_start(session_key, event.user_id, pending=not text.strip())
@@ -5264,7 +5279,7 @@ async def _(bot: Bot, event: MessageEvent):
     # 只在「确实在跟她说话」时触发（@ / 叫名字 / 关注期内），别抢群友互相要图的话。
     if _is_sticker_request(text):
         _addressed_here = bool(
-            event.is_tome()
+            _tome(event)
             or _calls_me_by_name(text, session_key, str(event.user_id))
             or (isinstance(event, GroupMessageEvent)
                 and _focus_active(session_key, event.user_id))
@@ -5276,7 +5291,7 @@ async def _(bot: Bot, event: MessageEvent):
                     if isinstance(event, GroupMessageEvent):
                         _append_self_line(str(event.group_id), "[表情:随机]")
                         # 关注期里回了就扣额度（和 worker 里同一套规则：@ 那次不扣）
-                        if not event.is_tome():
+                        if not _tome(event):
                             _focus_consume(session_key, event.user_id)
                     return
             except Exception as e:
@@ -5356,7 +5371,7 @@ async def _(bot: Bot, event: MessageEvent):
     if _wurl and not getattr(event, "_quoted_media", None):
         if isinstance(event, GroupMessageEvent):
             try:
-                if event.is_tome() and _bili_url_in(await _reply_quote(event)):
+                if _tome(event) and _bili_url_in(await _reply_quote(event)):
                     _watch_ok = True
             except Exception:
                 pass
@@ -5420,7 +5435,7 @@ async def _(bot: Bot, event: MessageEvent):
         try:
             _uid = str(event.user_id)
             # ⚠️ handler 里这条消息的文本变量叫 text（不是 t，t 是 _need_reply 里的）
-            _need_more = event.is_tome() or _calls_me_by_name(
+            _need_more = _tome(event) or _calls_me_by_name(
                 text, f"group_{gid}", _uid)
             _sp = list(speaker_recent[gid].get(_uid) or [])
             # 去掉当前这一条（它在 recent_group_msgs 里已经有了）
@@ -5863,8 +5878,7 @@ def _is_mention_item(item, session_key: str = "") -> bool:
     except Exception:
         pass
     try:
-        _tome = getattr(ev, "is_tome", None)
-        if callable(_tome) and _tome():
+        if _tome(ev):
             return True
     except Exception:
         pass
@@ -5990,7 +6004,7 @@ async def _session_worker(bot: Bot, session_key: str):
         # 👇 2026-11-24：@ 她 / 引用她 → 插队，不等回复间隔（艾特要即时）
         try:
             _urgent_ev = item[0]
-            _is_at = bool(getattr(_urgent_ev, "is_tome", lambda: False)())
+            _is_at = _tome(_urgent_ev)
             _rp_u = getattr(_urgent_ev, "reply", None)
             _rq_u = str(getattr(getattr(_rp_u, "sender", None), "user_id", "") or "")
             if _rq_u and _is_self_qq(_rq_u, _urgent_ev):
@@ -6021,7 +6035,7 @@ async def _session_worker(bot: Bot, session_key: str):
             _seg_fast = False
             try:
                 _ev0 = item[0]
-                _seg_fast = bool(getattr(_ev0, "is_tome", lambda: False)()) \
+                _seg_fast = _tome(_ev0) \
                     or _calls_me_by_name(
                         str(item[1] or ""), session_key,
                         str(getattr(_ev0, "user_id", "") or ""))
@@ -6340,13 +6354,13 @@ async def _session_worker(bot: Bot, session_key: str):
             except Exception:
                 _focus_qqs = []
             try:
-                _addressed = bool(getattr(ev, "is_tome", lambda: False)()) \
+                _addressed = _tome(ev) \
                     or _calls_me_by_name(
                         _QUOTE_BLOCK.sub("", text).strip() or text,
                         session_key, speaker_qq,
                     )
             except Exception:
-                _addressed = bool(getattr(ev, "is_tome", lambda: False)())
+                _addressed = _tome(ev)
             # 群聊分段：整段里只要有一条 @ 了她 / 点名她，就算在叫她
             if _seg_addressed is not None:
                 _addressed = bool(_seg_addressed)
@@ -6481,7 +6495,7 @@ async def _session_worker(bot: Bot, session_key: str):
             # addressed：这条消息是不是在叫她 —— 群聊里没被叫时，禁掉唱歌和语音
             try:
                 _addressed = bool(
-                    (isinstance(ev, GroupMessageEvent) and ev.is_tome())
+                    (isinstance(ev, GroupMessageEvent) and _tome(ev))
                     or _calls_me_by_name(text, session_key, str(ev.user_id))
                 )
                 if _seg_addressed is not None:
@@ -7123,7 +7137,7 @@ async def _session_worker(bot: Bot, session_key: str):
                 # 以前两者都只打一行「潜水」，日志里看不出她是不是装死。
                 _addr = False
                 try:
-                    _addr = bool(getattr(ev, "is_tome", lambda: False)())
+                    _addr = _tome(ev)
                 except Exception:
                     _addr = False
                 # 冲动唤醒借的是旧消息；她选择沉默时不能按「被 @ 却潜水」兜底回一句
@@ -7307,7 +7321,7 @@ async def _session_worker(bot: Bot, session_key: str):
             #    （对方明确要语音是另一回事，那个该给）
             _is_grp = isinstance(ev, GroupMessageEvent)
             _called_me = _is_grp and (
-                ev.is_tome() or _calls_me_by_name(text, session_key, str(ev.user_id))
+                _tome(ev) or _calls_me_by_name(text, session_key, str(ev.user_id))
             )
             if _is_grp and not _called_me and any(i["kind"] == "voice" for i in items):
                 logger.info("[CHAT] 群里没被叫 → 语音降级成文字")
@@ -7825,7 +7839,7 @@ async def _session_worker(bot: Bot, session_key: str):
             session_last_reply[session_key] = last
 
             # 👇 关注会话：回完一条就扣一次额度（@ 那次不扣，额度是「后续还能接几条」）
-            if isinstance(ev, GroupMessageEvent) and not ev.is_tome():
+            if isinstance(ev, GroupMessageEvent) and not _tome(ev):
                 _focus_consume(session_key, ev.user_id)
 
         except Exception:
@@ -9312,7 +9326,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
                 _sk_c,
                 speaker_qq=str(getattr(event, "user_id", "") or ""),
                 gid=_gid_c,
-                addressed=bool(getattr(event, "is_tome", lambda: False)()),
+                addressed=_tome(event),
                 dry_run=True,     # 自检不能把真正的建议冷却掉
             )
             if _qa:
@@ -9616,7 +9630,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
                 f"group_{_ident}" if _kind == "群" and _ident else
                 (f"private_{_ident}" if _ident else _get_session_key(event)),
                 speaker_qq=_uid_q, gid=(_ident if _kind == "群" else ""),
-                addressed=bool(getattr(event, "is_tome", lambda: False)())))
+                addressed=_tome(event)))
         except Exception as e:
             _l.append(f"· 算建议失败：{type(e).__name__}: {e}")
         _l.append("· 用法：/测函数 安静 [群号/QQ] [时长] = 真的安静；"
