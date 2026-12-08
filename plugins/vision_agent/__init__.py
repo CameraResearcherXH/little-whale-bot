@@ -1145,6 +1145,11 @@ async def process_image(bot: Bot, event: MessageEvent, img_url: str = "",
         # 只看不回：识别结果已经写进 recent_group_msgs + 落盘了，
         # 后面聊天她"记得"这张图，但**不会为这张图单独开口**。
         logger.info("[VISION] 只看不回（没喊她名字）→ 已写入上下文，不进回复队列")
+        try:
+            from services import media_merge as _mm_r
+            _mm_r.end(session_key)   # 这轮不会回，文字交给 chat 兜底
+        except Exception:
+            pass
         return
 
     try:

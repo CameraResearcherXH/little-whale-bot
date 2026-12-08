@@ -121,6 +121,28 @@ def vision_of(mid: str, limit: int = 600, days: int = 3) -> dict:
     return {}
 
 
+def vision_map(mids, limit: int = 240, days: int = 2) -> dict:
+    """一批消息号 → 已经识别过的图片内容（一次读文件，别在渲染里逐条查）。
+
+    2026-12-08 用户：「▍群聊现场 这张图片就标记 [图片] 内容是什么什么，总结成 20 字。」
+    现场渲染一屏几十条，逐条 `vision_of()` 会把日志文件读几十遍。
+    """
+    want = {str(x) for x in (mids or []) if str(x).strip()}
+    if not want:
+        return {}
+    try:
+        rows = load_recent("", limit=limit, days=days)
+    except Exception:
+        return {}
+    out = {}
+    for r in rows:
+        mid = str(r.get("mid") or "")
+        v = str(r.get("vision") or "").strip()
+        if mid in want and v:
+            out[mid] = v
+    return out
+
+
 def save_image(image_bytes: bytes, fp: str = "") -> str:
     """
     压缩后存图，返回相对 data/ 的路径（`images/xxx.jpg`）。失败返回空。

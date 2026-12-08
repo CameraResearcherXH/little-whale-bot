@@ -177,14 +177,7 @@ async def tasks_status(request: Request, secret: str = ""):
         "online": bool(STATUS["last_heartbeat"]) and age < HEARTBEAT_TIMEOUT,
         "caps": sorted(STATUS.get("caps") or []),
         "tasks": {
-            tid: {
-                "type": t.get("type"),
-                "status": t.get("status"),
-                "input": t.get("input"),
-                "leased_at": t.get("leased_at"),
-                "age_sec": (round(time.time() - float(t["leased_at"]), 1)
-                            if t.get("leased_at") else None),
-            }
+            tid: {"type": t.get("type"), "status": t.get("status"), "input": t.get("input")}
             for tid, t in STATUS["tasks"].items()
         },
     }
@@ -329,6 +322,22 @@ async def complete_task(
     task["status"] = "failed" if _failed else "completed"
     task["complete_time"] = time.time()
     save_tasks()
+    # 2026-12-07：把最后一次成功的产物路径单独记一份，供 resend_media 重发
+    try:
+        if not _failed:
+            _o = task.get("output")
+            _p1 = _o if isinstance(_o, str) else ""
+            _p2 = str(task.get("output2") or "")
+            if _p1 or _p2:
+                (TASKS_FILE.parent / "node_last.json").write_text(
+                    json.dumps({"task_id": task_id, "type": task.get("type"),
+                                "output": _p1, "output2": _p2,
+                                "label": str(task.get("label") or ""),
+                                "deliver": task.get("deliver") or {},
+                                "ts": time.time()}, ensure_ascii=False),
+                    encoding="utf-8")
+    except Exception:
+        pass
     diag.emit("node", ev="complete", tid=task_id, typ=task.get("type"),
               st=task["status"], attempts=int(task.get("attempts") or 0))
     return {"status": "success"}
@@ -418,12 +427,18 @@ async def _watch_and_deliver(bot, task_id: str, deliver: dict, typ: str) -> None
                 sent = await _send_to(
                     bot, gid, uid,
                     MessageSegment.image(file=f"file://{os.path.abspath(out)}"))
-            elif typ == "cover":
+            elif typ in ("cover", "rvc", "rvc_mix", "tts"):
+                # 2026-12-07：RVC 复读/变声任务也走这条补发（以前只认 cover）
                 path = out if isinstance(out, str) else ""
                 if path and os.path.exists(path):
                     sent = await _send_to(
                         bot, gid, uid,
                         MessageSegment.record(file=f"file://{os.path.abspath(path)}"))
+                    _p2 = str(t.get("output2") or "")
+                    if sent and _p2 and os.path.exists(_p2):
+                        await _send_to(
+                            bot, gid, uid,
+                            MessageSegment.record(file=f"file://{os.path.abspath(_p2)}"))
             if sent:
                 logger.info(f"[算力机] 重启后补发完成 {task_id}（{typ} {label}）")
             STATUS["tasks"].pop(task_id, None)

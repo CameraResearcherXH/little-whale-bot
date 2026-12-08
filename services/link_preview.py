@@ -42,6 +42,34 @@ def _bili_headers(buvid: str = "") -> dict:
     return h
 
 
+def _deep_card(obj) -> dict:
+    """在整棵卡片 JSON 里找最像「一张卡片」的节点（不限 meta 的 key 名）。
+
+    QQ 的卡片结构太杂：structmsg / miniapp / ark 各写各的，
+    news / detail_1 / prompt / 自定义 key 都出现过。与其一个个补 key，
+    不如深搜一遍，按「有 http 链接」+「有标题」打分。
+    """
+    best, best_score = {}, 0
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            title = str(cur.get("title") or cur.get("prompt") or "").strip()
+            desc = str(cur.get("desc") or cur.get("summary") or "").strip()
+            url = str(cur.get("jumpUrl") or cur.get("qqdocurl")
+                      or cur.get("url") or "").strip()
+            score = (2 if url.startswith("http") else 0) + (1 if title else 0)
+            if score > best_score and (title or url.startswith("http")):
+                best_score = score
+                best = {"title": title or desc, "desc": desc,
+                        "url": url,
+                        "cover": str(cur.get("preview") or cur.get("pic") or "").strip()}
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return best
+
+
 def card_from_segments(segs) -> dict:
     """从一段消息段（MessageSegment 或原始 dict 都行）里抠出 title/desc/url/cover。"""
     if not segs:
@@ -72,6 +100,13 @@ def card_from_segments(segs) -> dict:
             cover = str(node.get("preview") or node.get("pic") or "").strip()
             if title or url:
                 return {"title": title, "desc": desc, "url": url, "cover": cover}
+
+        # 2026-12-07 真机：QQ 情侣关系邀请卡片，meta 里不是 news/detail_1，
+        # 结果解析成「没有链接，只有文字：空」，她只能回「这张卡片是空的」。
+        # 兜底：整棵 JSON 里找带 title/desc/jumpUrl 的节点，不管挂在哪个 key 下。
+        deep = _deep_card(data)
+        if deep:
+            return deep
 
     # 兜底：xml 卡片里用 <title>/<summary> 标签
     for seg in segs:

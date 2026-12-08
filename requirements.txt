@@ -82,3 +82,12 @@ pypinyin>=0.51,<1
 # edge-tts 调微软在线朗读，免费、无需 key；纯 Python，体积很小。
 # 不装也能跑：speak_voice 会退回云端 CosyVoice / 文字。
 edge-tts>=6.1,<8
+
+# ---- 通用链接（plugins/open_link）：YouTube / 抖音 / TikTok 取信息与下载 ----
+# 服务器在香港，YouTube 可直连；抖音要 cookies（data/yt_cookies.txt 或 YTDLP_COOKIES）。
+# 不装也能跑：open_link 只会回「服务器没装 yt-dlp」，其它平台不受影响。
+yt-dlp>=2025.1
+
+# ---- 公式渲染兜底（services/formula.py）：CodeCogs 挂了时本地 mathtext 出图 ----
+# 不装也能跑：只有在线渲染一条路。
+matplotlib>=3.8

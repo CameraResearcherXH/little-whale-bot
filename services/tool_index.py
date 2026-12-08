@@ -37,6 +37,16 @@ _ALIAS = {
     "vision_source": "图片出处 以图搜图 这图哪来的",
     "video_understand": "视频内容 看懂视频",
     "web_fetch": "网页 链接 搜索 查资料",
+    # 2026-12-07：open_link 以前两个表里都没有，链接消息里它一分都拿不到，
+    # 于是「【标题】https://b23.tv/xxx 总结一下」这轮它根本没进候选，
+    # 她只能硬答「b站短链这边不认」。
+    "open_link": "链接 网址 打开链接 看看这个 总结视频",
+    "video_summary": "看视频 视频总结 视频讲了什么 总结视频",
+    # 2026-12-07：群管理三件套以前只在 _ADMIN_ALWAYS 里无条件挂，
+    # 检索表里没有 → 「禁言」搜出来是 napcat_help（让模型自己去查 API）。
+    "mute_member": "禁言 闭嘴 关小黑屋",
+    "unmute_member": "解禁 放出来 解除禁言",
+    "set_member_title": "头衔 称号 群名片",
     "profile_card": "档案卡 印象卡 资料卡",
     "profile_update": "改档案 更新档案",
     "profile_search": "档案 好感 关系 印象 谁喜欢",
@@ -69,6 +79,8 @@ _KEYWORDS = {
     "vision_source": "出处 哪来的 搜图 识别 什么图",
     "video_understand": "视频 看看 解析 讲了什么",
     "web_fetch": "搜 查 找 链接 网址 资料 新闻",
+    "open_link": "链接 网址 url http b23 抖音 b站 哔哩 视频 总结一下 打开",
+    "video_summary": "视频 总结 画面 讲了什么",
     "profile_card": "档案 资料 名片 印象",
     "profile_update": "档案 更新 改 补充",
     "profile_search": "档案 好感 关系 印象 熟人 谁 认识 喜欢",

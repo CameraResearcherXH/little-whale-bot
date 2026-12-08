@@ -55,6 +55,48 @@ async def members_of(bot, group_id, ttl: float = 0) -> list:
     return members
 
 
+# 她在每个群里的**群名片**（2026-12-05）
+# 真机：群友引用她的消息 / 转述「消息被大肥鱼吃掉」，她把自己当第三人，
+# 回「你跟大肥鱼说的」。根因是提示里从来没说「你在本群叫什么」。
+# 这里单独缓存一份（TTL 30 分钟），供 _where_section 每轮注入。
+_SELF_CARD: dict = {}      # gid -> (ts, card)
+SELF_CARD_TTL = 1800.0
+
+
+async def note_self_card(bot, group_id, ttl: float = 0) -> str:
+    """拉一次「她在这个群的群名片」并缓存。失败静默，绝不抛异常。"""
+    gid = str(group_id or "")
+    if not gid or bot is None:
+        return ""
+    hit = _SELF_CARD.get(gid)
+    if hit and time.time() - hit[0] < (ttl or SELF_CARD_TTL):
+        return hit[1]
+    try:
+        sid = int(str(getattr(bot, "self_id", "") or ""))
+    except Exception:
+        return hit[1] if hit else ""
+    if not sid:
+        return hit[1] if hit else ""
+    try:
+        info = await bot.get_group_member_info(group_id=int(gid), user_id=sid,
+                                               no_cache=True)
+    except Exception as e:
+        logger.debug(f"[ROSTER] 取自己群名片失败 {gid}: {type(e).__name__}: {e}")
+        return hit[1] if hit else ""
+    card = str((info or {}).get("card") or "").strip() or \
+        str((info or {}).get("nickname") or "").strip()
+    if card:
+        _SELF_CARD[gid] = (time.time(), card)
+        logger.info(f"[ROSTER] 群 {gid} 里她自己的群名片：{card}")
+    return card or (hit[1] if hit else "")
+
+
+def self_card(group_id) -> str:
+    """同步读缓存（提示拼装是同步的）。"""
+    hit = _SELF_CARD.get(str(group_id or ""))
+    return hit[1] if hit else ""
+
+
 def invalidate(group_id: str = "") -> None:
     """群成员变了 / 手动改档案后清缓存。传空则全清。"""
     if group_id:
@@ -99,10 +141,17 @@ def _names(m: dict) -> list:
     return uniq
 
 
-def find(members: list, query: str, limit: int = 5) -> list:
+def find(members: list, query: str, limit: int = 5, strict: bool = True) -> list:
     """
     按名字/QQ 找人。返回 [成员 dict, ...]，按「精确 > 前缀 > 子串」排序。
     找不到返回空列表。
+
+    strict（默认 True）：**名字重名时不猜**。
+      2026-12-07 用户：「群友把称呼改成和我一样的老大，她可能分不清」——
+      以前 exact 命中多个照样返回，调用方 `find(..., limit=1)` 取第一个，
+      可能 @ 到冒名的人 / 把话安到错的人头上。
+      现在 strict 下命中多个就返回空（宁可找不到，也不认错人）；
+      要「列出所有同名的人」的调用方（WHO 查询）传 strict=False。
     """
     q = str(query or "").strip().lstrip("@＠").strip()
     # 模型常把群聊标签写成「@QQ4966」→ 先剥掉 QQ 前缀再按尾号/名字找
@@ -127,6 +176,10 @@ def find(members: list, query: str, limit: int = 5) -> list:
             sub.append(m)
     hit = exact or prefix or sub
     if hit:
+        if strict and len(hit) > 1:
+            _names0 = "、".join(label(m) for m in hit[:4])
+            logger.info(f"[ROSTER] 「{q}」命中 {len(hit)} 人（{_names0}），重名不猜")
+            return []
         return hit[:limit]
 
     # 3.5) 3~4 位尾号（2026-12-03）：群聊标签就是「名字(4966)」，模型会把
@@ -157,6 +210,40 @@ def find(members: list, query: str, limit: int = 5) -> list:
         logger.info(f"[ROSTER] 同音认人：「{q}」→ {m.get('card') or m.get('nickname')}")
         return [m]
     return []
+
+
+def dup_names(group_id) -> list:
+    """本群里**重名**的人：`[(名字, ["老大(9746)", "老大(8777)"]), ...]`。
+
+    2026-12-07 用户：「如果档案找到有人的称呼一样，用尾号/QQ 确认是谁」——
+    不是只针对「老大」这个词，任何名字（群名片/昵称）撞了都要提示。
+    只读缓存，不拉接口（提示拼装是同步的）。
+    """
+    hit = _CACHE.get(str(group_id or ""))
+    members = (hit[1] if isinstance(hit, (tuple, list)) and len(hit) > 1 else []) or []
+    seen: dict = {}
+    for m in members:
+        if not isinstance(m, dict):
+            continue
+        for raw in (m.get("card"), m.get("nickname")):
+            # 2026-12-07：昵称里常带零宽字符（两个「老大」肉眼一样、字符串不等），
+            # 不清洗就永远检测不到重名。
+            try:
+                from .text import clean_name as _cn
+                n = _cn(raw)
+            except Exception:
+                n = str(raw or "").strip()
+            # 单字 / 纯符号（「。」「🐟」）重名太常见，提示了只会变噪音
+            if len(n) < 2 or not re.search(r"[0-9A-Za-z\u4e00-\u9fff]", n):
+                continue
+            bucket = seen.setdefault(n, [])
+            if m not in bucket:
+                bucket.append(m)
+    out = []
+    for n, ms in seen.items():
+        if len({str(x.get("user_id") or "") for x in ms}) > 1:
+            out.append((n, [label(x) for x in ms][:4]))
+    return out
 
 
 def label(m: dict) -> str:

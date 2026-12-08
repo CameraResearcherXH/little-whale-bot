@@ -336,6 +336,13 @@ def trim_for_voice(src_path: str, max_mb: float, output_path: str,
             logger.warning("[VOICE] 拿不到时长，没法截断")
             return False, 0.0
 
+        # 2026-12-05：算力机已经截过一次（按 tuning 的 COVER_VOICE_MAX_SEC），
+        # 这里再按「高潮收尾」截第二刀只会更短（真机：90s → 88s），
+        # 所以已经够短就直接用，别再动。
+        if max_sec and max_sec > 0 and dur <= float(max_sec) + 0.5:
+            logger.info(f"[VOICE] {dur:.1f}s 已在 {max_sec:.0f}s 内，不再截断")
+            return False, dur
+
         bitrate = os.getenv("COVER_VOICE_BITRATE", "192k")
         try:
             kbps = int(str(bitrate).lower().rstrip("k"))
@@ -348,7 +355,8 @@ def trim_for_voice(src_path: str, max_mb: float, output_path: str,
 
         climax = find_climax_end(src_path)
         if climax > 0:
-            logger.info(f"[VOICE] 高潮收尾约 {climax:.1f}s（全曲 {dur:.1f}s）")
+            logger.info(f"[VOICE] 高潮收尾约 {climax:.1f}s"
+                        f"（待截音频 {dur:.1f}s，注意这不是整首时长）")
             limit = min(limit, climax)
 
         limit = max(30.0, min(limit, dur))
@@ -467,6 +475,30 @@ def _is_no_reply(txt: str) -> bool:
     return txt in _NO_WORDS or any(w in txt for w in _NO_SUB)
 
 
+def offer_full(event, path, *, title: str = "") -> bool:
+    """登记一条「要整首吗」的待定请求（别的模块也能用，比如卡片音频复读）。
+
+    用户 2026-12-05：「复读如果超过 90 秒只发 90 秒，对方要整首就给文件」。
+    登记后 `full_reply`（priority=1）会在用户回「要 / 整首」时把文件发出去。
+    """
+    try:
+        p = Path(path)
+        if not p.exists() or p.stat().st_size < 1024:
+            return False
+        key = _pkey(event)
+        PENDING_FULL[key] = {"path": str(p), "title": str(title or ""),
+                             "ts": time.time()}
+        try:
+            _spawn(_expire_pending(key, FULL_TTL))
+        except Exception:
+            pass          # 没有事件循环（自检/脚本里）也不影响登记本身
+        logger.info(f"[SONG] 已登记整首待定：{key} → {p.name}")
+        return True
+    except Exception as e:
+        logger.debug(f"[SONG] 登记整首失败: {type(e).__name__}: {e}")
+        return False
+
+
 async def _is_full_reply(event: MessageEvent) -> bool:
     key = _pkey(event)
     if key not in PENDING_FULL:
@@ -486,6 +518,57 @@ async def _is_full_reply(event: MessageEvent) -> bool:
     if txt in _ALL_WORDS:
         return True
     return len(txt) <= 12 and "整首" in txt
+
+
+def _split_for_voice(src: Path, out_dir: Path, seg_sec: float = 58.0) -> list:
+    """把整首切成若干段（默认 58 秒，给语音条留余量）。"""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(src), "-f", "segment",
+             "-segment_time", str(seg_sec),
+             "-acodec", "libmp3lame", "-b:a", "96k",
+             str(out_dir / "part_%02d.mp3")],
+            capture_output=True, timeout=600)
+        if r.returncode != 0:
+            logger.warning(f"[SONG] 切段失败: {(r.stderr or b'')[-200:]}")
+            return []
+        return sorted(out_dir.glob("part_*.mp3"))
+    except Exception as e:
+        logger.warning(f"[SONG] 切段异常: {type(e).__name__}: {e}")
+        return []
+
+
+async def _send_as_voice_parts(bot: Bot, event: MessageEvent, p: Path) -> bool:
+    """整首发不出去时的兜底：切成多条语音条连发。
+
+    为什么需要：真机日志 `整首文件发送失败: ApiNotAvailable` ——
+    NapCat 那边 `upload_group_file` 没开/没实现，7MB 的 mp3 永远发不出去。
+    语音条走的是 record 接口，一直可用，只是要自己切段。
+    """
+    d = Path(tempfile.mkdtemp(prefix="fullsplit_"))
+    parts = await asyncio.to_thread(_split_for_voice, p, d)
+    if not parts:
+        return False
+    if len(parts) > 12:
+        logger.warning(f"[SONG] 整首切出 {len(parts)} 段，只发前 12 段")
+        parts = parts[:12]
+    ok = 0
+    for f in parts:
+        try:
+            await bot.send(event, MessageSegment.record(
+                f"file://{os.path.abspath(f)}"))
+            ok += 1
+        except Exception as e:
+            logger.warning(f"[SONG] 语音段发送失败 {f.name}: "
+                           f"{type(e).__name__}: {e}")
+        await asyncio.sleep(1.2)   # 连着发太快 NapCat 会丢
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+    logger.info(f"[SONG] 整首降级为语音条：{ok}/{len(parts)} 段")
+    return ok > 0
 
 
 # priority=1：比所有对话/指令都高，问完立刻拦，避免「要」被别的插件吃掉
@@ -521,7 +604,9 @@ async def _(bot: Bot, event: MessageEvent):
             logger.info("[SONG] 整首文件已发出（ACK 超时，按成功处理）")
         else:
             logger.warning(f"[SONG] 整首文件发送失败: {type(e).__name__}: {e}")
-            await full_reply.finish("整首太大发不出去……你先听短的算了。")
+            # 2026-12-05：NapCat 不支持 upload_group_file 时，降级切语音条
+            if not await _send_as_voice_parts(bot, event, p):
+                await full_reply.finish("整首太大发不出去……你先听短的算了。")
     try:
         p.unlink(missing_ok=True)
     except Exception:
@@ -627,6 +712,21 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         f"{direct_url.split('?')[0][:120]}）"
                     )
                 else:
+                    # 2026-12-05：点歌名里塞了 B 站短链（b23.tv）→ 以前直接拿去
+                    # 当歌名搜网易云，搜不到就喊「找不到《https://b23.tv/xxx》」，
+                    # 用户看到一句莫名其妙的找不到、然后歌又出来了。
+                    # 这里先把链接解析成标题，再按标题搜。
+                    if re.match(r"^https?://", str(song_name or "")):
+                        try:
+                            from services import link_preview as _lp
+                            _d = await _lp.bili_detail(str(song_name)) or {}
+                            _t = str(_d.get("title") or "").strip()
+                            if _t:
+                                logger.info(f"[SONG] 链接解析出标题《{_t}》，按标题搜")
+                                song_name = _t
+                        except Exception as _le:
+                            logger.debug(f"[SONG] 链接解析标题失败: "
+                                         f"{type(_le).__name__}: {_le}")
                     wanted_id = await resolve_song_id(song_name)
                     songs = []
                     if wanted_id:
@@ -717,12 +817,29 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         async for chunk in resp.aiter_bytes():
                             f.write(chunk)
 
-            logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}）")
+            # 把源曲时长打出来：用户怀疑「下载的时候就被剪成 90 秒」，
+            # 有这行就能直接对账（下载是整条流，不做任何裁剪）。
+            try:
+                _src_dur = audio_duration(str(audio_path))
+            except Exception:
+                _src_dur = 0.0
+            logger.info(f"[SONG] 《{song_title}》下载完成（{audio_path.name}，"
+                        f"源曲 {_src_dur:.1f}s，未裁剪）")
 
             # ---------- 1.5 本地翻唱（NODE_COVER=0）：交给 LOCAL_COVER_CMD ----------
+            # 2026-12-05 真机：服务器上**漏部署了 services/capabilities.py**，
+            # `from services import capabilities` 抛 ImportError → 以前直接
+            # `return res`「本地翻唱异常」，整条翻唱挂掉（复读不走这段，所以只有翻唱坏）。
+            # 它只是个「要不要本地跑」的开关，缺了就当走算力机，别把主流程带崩。
             try:
                 from services import capabilities as _capc
-                if not _capc.use_node("cover"):
+                _local_cover = not _capc.use_node("cover")
+            except Exception as _ce:
+                logger.warning(f"[SONG] capabilities 不可用，按走算力机处理: "
+                               f"{type(_ce).__name__}: {_ce}")
+                _local_cover = False
+            if _local_cover:
+                try:
                     from services import local_cover as _lcv
                     if not _lcv.enabled():
                         res["error"] = "本地翻唱未配置（LOCAL_COVER_CMD 为空）"
@@ -746,13 +863,14 @@ async def run_cover(song_name: str, with_inst: bool = True, notify=None,
                         _mb = 0.0
                     res.update({"ok": True, "path": _p, "title": song_title,
                                 "song_id": song_id, "size_mb": _mb,
-                                "stage": "local", "gender": str((gender_info or {}).get("gender") or "")})
+                                "stage": "local",
+                                "gender": str((gender_info or {}).get("gender") or "")})
                     logger.info(f"[SONG] 本地翻唱完成：{_p}（{_mb} MB）")
                     return res
-            except Exception as _lce:
-                logger.warning(f"[SONG] 本地翻唱异常: {type(_lce).__name__}: {_lce}")
-                res["error"] = f"本地翻唱异常：{type(_lce).__name__}: {_lce}"
-                return res
+                except Exception as _lce:
+                    logger.warning(f"[SONG] 本地翻唱异常: {type(_lce).__name__}: {_lce}")
+                    res["error"] = f"本地翻唱异常：{type(_lce).__name__}: {_lce}"
+                    return res
 
             # ---------- 2. 单段式：分离 + 测音高 + RVC + 混音 全在算力机 ----------
             # 为什么：两段式（split → rvc_mix）要在算力机和服务器之间**往返两次
@@ -1092,6 +1210,33 @@ async def process_cover_task(bot: Bot, event: MessageEvent, song_name: str,
     final_path = Path(res["path"])
     size_mb = res["size_mb"]
     full_path = Path(res["full_path"]) if res.get("full_path") else None
+
+    # 2026-12-05 用户：翻唱/清唱/复读点的时候有歌名，成品就叫「歌名_cover」，
+    # 别再是 out_rvc_xxx / cut。语音条本身看不见文件名，但发文件、整首文件都是它。
+    try:
+        from services.media_skills import _rename_cover
+        _t = str(res.get("title") or song_name or "").strip()
+        if _t:
+            final_path = _rename_cover(final_path, _t)
+            res["path"] = str(final_path)
+            if full_path:
+                full_path = _rename_cover(full_path, _t, suffix="_full")
+                res["full_path"] = str(full_path)
+    except Exception as _ne:
+        logger.debug(f"[SONG] 成品重命名失败: {type(_ne).__name__}: {_ne}")
+
+    # 2026-12-05：算力机偶尔把「完整版」也截成同样长度，别拿它当整首糊弄用户。
+    if full_path and full_path.exists() and final_path.exists():
+        try:
+            if full_path.stat().st_size <= final_path.stat().st_size * 1.05:
+                logger.warning(
+                    f"[VOICE] 完整版不比语音版大"
+                    f"（{full_path.stat().st_size} vs {final_path.stat().st_size}）"
+                    f" → 不提供整首")
+                full_path = None
+                res["full_path"] = ""
+        except Exception:
+            pass
 
     # 👇 语音消息有体积上限（QQ 要转 silk 再上传，6MB 以上 retcode=1200 超时）。
     #    但**不压码率** —— 压完音质很烂。
@@ -1495,16 +1640,23 @@ async def _resolve_song_meta(song_name: str) -> dict:
 
 
 # ---------- 公共：等结果 / 渲染报告 / 发成品 ----------
-async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
+async def rvc_convert_file(src_path: str, *, wait_sec: float = 0,
+                           with_inst: bool = False,
+                           deliver: dict | None = None) -> tuple:
     """把一段音频变声成她的声音（独立于 /翻唱 的最小入口）。
 
     给「语音复读」skill 用（用户 2026-11-30）：同一套 RVC 参数、同一台算力机。
-    返回 (成品路径 Path|None, 错误说明)。
+    返回 (成品路径 Path|None, 错误说明, 完整版 Path|None)。
+
+    with_inst（用户 2026-12-05）：
+      · False = 纯人声（语音复读，不该凭空长出伴奏）；
+      · True  = 这是**带 BGM 的歌**（引用卡片音频复读），走 rvc_mix 整条流程，
+                Demucs 分离后连伴奏一起混回来，否则用户会问「BGM 怎么没了」。
     """
     from plugins.tool_dispatcher import STATUS
     caps = STATUS.get("caps") or set()
     if "rvc" not in caps:
-        return None, "算力机不在线或不支持变声"
+        return None, "算力机不在线或不支持变声", None
     # 2026-12-03：算力机串行，前面若有 RVC 卡死，新任务会排在后面一直超时。
     # 入队前先看有没有 processing 超过 NODE_STALE_SEC 的任务；有就快速失败，
     # 不让用户白等 5~10 分钟。
@@ -1519,7 +1671,7 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
                 _age = (_now - _leased) / 60.0
                 logger.warning(
                     f"[RVC] 算力机有任务卡住 {_tid}（{_age:.0f} 分钟）→ 快速失败")
-                return None, f"算力机有任务卡住 {_age:.0f} 分钟，先重启 node 再试"
+                return None, f"算力机有任务卡住 {_age:.0f} 分钟，先重启 node 再试", None
     except Exception:
         pass
     ps = VOICE_PRESETS[DEFAULT_PRESET_KEY]
@@ -1533,8 +1685,13 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         logger.debug(f"[RVC] 音高探测失败，沿用预设: {type(e).__name__}: {e}")
     task_id = f"rvc_{int(time.time())}_{int(time.time() * 1000) % 1000}"
     STATUS["tasks"][task_id] = {
-        "type": "rvc", "status": "pending", "input": str(src_path),
-        "with_inst": False,
+        # ⚠️ 2026-12-05：带伴奏要走 **cover**（算力机自己 Demucs → RVC → 混音，
+        #    一条到底）。之前写成 rvc_mix，那是「旧两段式」——它要求服务器**先**
+        #    分离好、再用 extra_input 传一条 inst 过去；这里没传 → 算力机
+        #    `❌ [inst] 服务器 404` → 任务直接失败，用户看到「卡住了」。
+        "type": "cover" if with_inst else "rvc",
+        "status": "pending", "input": str(src_path),
+        "with_inst": bool(with_inst),
         "bitrate": os.getenv("COVER_MP3_BITRATE", "192k"),
         "voice": ps["voice"], "pitch": pitch,
         "f0_method": ps["f0_method"],
@@ -1542,7 +1699,15 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         "rms_mix_rate": ps["rms_mix_rate"],
         "protect": ps["protect"],
         "rvc_env": {}, "output": "",
+        # 2026-12-07：带 deliver 的任务重启后会被 tool_dispatcher 接着等，
+        # 算力机回传时自动补发到原会话（以前没这个，重启就丢）。
+        "deliver": dict(deliver or {}),
     }
+    try:
+        from plugins.tool_dispatcher import save_tasks
+        save_tasks()
+    except Exception:
+        pass
     logger.info(f"[RVC] 下发变声任务 {task_id} pitch={pitch}")
     # 2026-12-03：真机 1.7MB 音频在 6KB/s 链路上下了 291s，原来 300s 等待
     # 只差十几秒就超时；复读至少给 600s，避免“刚下完就被判超时”。
@@ -1552,15 +1717,17 @@ async def rvc_convert_file(src_path: str, *, wait_sec: float = 0) -> tuple:
         t = STATUS["tasks"].get(task_id) or {}
         if t.get("status") == "completed":
             out = str(t.get("output") or "")
+            full = str(t.get("output2") or "")      # 完整版（超过语音上限时才有）
             STATUS["tasks"].pop(task_id, None)
             if out and os.path.exists(out):
-                return Path(out), ""
-            return None, "变声返回文件丢失"
+                return (Path(out), "",
+                        Path(full) if full and os.path.exists(full) else None)
+            return None, "变声返回文件丢失", None
         if t.get("status") == "failed":
             STATUS["tasks"].pop(task_id, None)
-            return None, "变声失败"
+            return None, "变声失败", None
     STATUS["tasks"].pop(task_id, None)
-    return None, "变声超时"
+    return None, "变声超时", None
 
 
 async def _wait_probe_out(task_id: str, wait: float) -> dict:
@@ -1751,7 +1918,14 @@ async def _(bot: Bot, event: MessageEvent):
                           if _g["source"] in ("override", "singer") else ""),
     }
     _task.update(_probe_task_payload(_g["gender"] or "", _ab))
+    _task["deliver"] = {"gid": str(getattr(event, "group_id", "") or ""),
+                        "uid": str(getattr(event, "user_id", "") or "")}
     STATUS["tasks"][task_id] = _task
+    try:
+        from plugins.tool_dispatcher import save_tasks as _save
+        _save()
+    except Exception:
+        pass
     logger.info(f"[PROBE] 下发上传测歌任务 {task_id}｜gender={_g['gender'] or '待定'}"
                 f"（{_g['source']}）｜ab={_ab}")
     await bot.send(event, "\n".join([
@@ -1899,7 +2073,14 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
                           if g["source"] in ("override", "singer") else ""),
     }
     _task.update(_probe_task_payload(g["gender"] or "", _ab))
+    _task["deliver"] = {"gid": str(getattr(event, "group_id", "") or ""),
+                        "uid": str(getattr(event, "user_id", "") or "")}
     STATUS["tasks"][task_id] = _task
+    try:
+        from plugins.tool_dispatcher import save_tasks as _save
+        _save()
+    except Exception:
+        pass
     logger.info(f"[PROBE] 下发测歌任务 {task_id}｜gender_lock={g['gender'] or '无'}"
                 f"（{g['source']}）｜ab={_ab}")
     await bot.send(event, "⏳ 已交给算力机：分离人声 → 全曲均分 100s 测音域 → 判性别"

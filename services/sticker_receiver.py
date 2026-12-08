@@ -304,6 +304,19 @@ def coerce_tag(word: str) -> str:
         return ""
     if w in TAG_LIBRARY:
         return w
+    # 语义优先（2026-12-08 用户：「收表情也可以对接判读的心情名词或者短语，
+    # 来语义对应词语去命名收藏表情包」）。以前 `_TAG_HINTS` 硬编码关键词先跑，
+    # 「哈哈哈」被「笑→开心」抢走、而库里真正贴切的是「嘲笑」；
+    # 「被戳到」「心里发酸」「麻了」这类说法则一个都命中不了，收进来的图
+    # 会散成一个个一次性桶。现在先走语义（短语表 → 档位 → 2-gram），
+    # 只有它没把握时才退回关键词表。
+    try:
+        from . import sticker_semantic as _sem
+        _t, _s = _sem.best(w)
+        if _t and _s >= 0.5:
+            return _t
+    except Exception:
+        pass
     low = w.lower()
     for kw, tag in _TAG_HINTS:
         if kw.lower() in low:

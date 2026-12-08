@@ -1142,7 +1142,14 @@ def _append_self_line(gid, text, ts: float | None = None) -> bool:
 
 
 def _at_targets(event) -> set:
-    """消息里 @ 了谁（QQ 号集合）。"""
+    """消息里 @ 了谁（QQ 号集合）。
+
+    2026-12-05：有些消息（尤其「引用 + @」同时出现）在 NapCat 上
+    `message` 段里**拿不到 at**，但 `raw_message` 里明明有 `[at:qq=…]`。
+    真机：`[reply:id=47610816][at:qq=3877453062] 杂鱼，杂鱼` 被记成
+    「姐姐 → 大家：杂鱼，杂鱼」，她以为在说自己。
+    所以段里拿不到就退回 raw_message 正则。
+    """
     out = set()
     try:
         for seg in event.get_message():
@@ -1152,6 +1159,13 @@ def _at_targets(event) -> set:
                     out.add(qq)
     except Exception:
         pass
+    if not out:
+        try:
+            for qq in re.findall(r"\[(?:CQ:)?at[,:]qq=(\d+)\]",
+                                 str(getattr(event, "raw_message", "") or "")):
+                out.add(qq)
+        except Exception:
+            pass
     return out
 
 
@@ -1410,11 +1424,29 @@ async def _at_text(event: MessageEvent) -> str:
     带上**完整 QQ 号**（不是尾 4 位）：她要拿这个号去 [[[POKE|QQ号]]]，
     尾 4 位不够用。
     """
+    qqs = []
     try:
-        segs = [s for s in event.get_message() if s.type == "at"]
+        for s in event.get_message():
+            if s.type == "at":
+                q = str((s.data or {}).get("qq") or "").strip()
+                if q:
+                    qqs.append(q)
     except Exception:
-        return ""
-    if not segs:
+        qqs = []
+    # 段里拿不到 → 退回 raw_message（「引用 + @」同现时真机踩过）
+    if not qqs:
+        try:
+            qqs = re.findall(r"\[(?:CQ:)?at[,:]qq=(\d+)\]",
+                             str(getattr(event, "raw_message", "") or ""))
+        except Exception:
+            qqs = []
+    if not qqs:
+        try:
+            _raw0 = str(getattr(event, "raw_message", "") or "")
+            if "[at:" in _raw0 or "[CQ:at" in _raw0:
+                logger.warning(f"[AT] raw 里有 @ 但解析不出来：{_raw0[:80]!r}")
+        except Exception:
+            pass
         return ""
 
     gid = getattr(event, "group_id", None)
@@ -1426,8 +1458,8 @@ async def _at_text(event: MessageEvent) -> str:
             members = []
 
     out = []
-    for s in segs:
-        qq = str((s.data or {}).get("qq") or "").strip()
+    for qq in qqs:
+        qq = str(qq or "").strip()
         if not qq:
             continue
         if qq in ("all", "everyone"):
@@ -1514,6 +1546,15 @@ def _quote_from_msg(d, max_chars: int) -> str:
     name = (str(sender.get("card") or "").strip()
             or str(sender.get("nickname") or "").strip()
             or (f"QQ{uid[-4:]}" if uid else "某人"))
+    # 2026-12-05 真机：群友引用了**她自己**的消息时，这里渲染的是她的群名片
+    # （如「大肥鱼(9194)」），她就把自己当成第三个人，回「你跟大肥鱼说的」。
+    # 引用的就是自己 → 统一写「你」。
+    try:
+        _sid = str(getattr(get_bot(), "self_id", "") or "")
+    except Exception:
+        _sid = ""
+    if _sid and uid and str(uid) == _sid:
+        name = "你"
     ts = float(d.get("time") or 0)
     hhmm = time.strftime("%H:%M", time.localtime(ts)) if ts else ""
 
@@ -1678,6 +1719,16 @@ async def _enrich_text(event: MessageEvent) -> str:
     except Exception as e:
         logger.debug(f"[AT] 补 @ 信息失败: {type(e).__name__}: {e}")
 
+    # 👇 2026-12-05：顺手缓存「她在这个群的群名片」（30 分钟一次）。
+    #    她不知道自己在群里叫什么，就会把群友的玩笑当成第三个人。
+    try:
+        _gid0 = str(getattr(event, "group_id", "") or "")
+        if _gid0:
+            from services import group_roster as _gr0
+            await _gr0.note_self_card(get_bot(), _gid0)
+    except Exception as e:
+        logger.debug(f"[SELF-CARD] 取群名片失败: {type(e).__name__}: {e}")
+
     # 👇 引用回复：把被引用那条的原文展开（get_plaintext 会把 reply 段整个丢掉）
     #    不展开的话「帮我看下这个方案」里的「这个方案」她完全不知道指什么。
     try:
@@ -1744,7 +1795,7 @@ async def _enrich_text(event: MessageEvent) -> str:
             _is_private = (isinstance(event, PrivateMessageEvent)
                            and str(event.user_id) in ALLOWED_PRIVATE)
             try:
-                _called = bool(event.is_tome())
+                _called = _at_me(event)
             except Exception:
                 _called = False
             _asks = bool(re.search(
@@ -1783,7 +1834,9 @@ def _addressed_to_me(event, text: str) -> bool:
     接话就容易接错人（「让她戳 A 却戳 B」那类问题也是同一类）。
     """
     try:
-        if event.is_tome():
+        # 2026-12-07：改用 _at_me/_quote_me（带 raw_message 兜底）。
+        # is_tome() 在 NapCat 的 CQ 字符串下发时会漏判。
+        if _at_me(event) or _quote_me(event):
             return True
     except Exception:
         pass
@@ -1977,14 +2030,30 @@ def _at_me(event) -> bool:
     """
     try:
         # ① 真 @（at 段里有她）—— 优先级最高
-        for seg in event.get_message():
-            if seg.type == "at" and _is_self_qq(str(seg.data.get("qq") or ""), event):
-                return True
+        #    2026-12-06：改用 _at_targets()，它带 raw_message 兜底。
+        #    NapCat 有时把 message 以 CQ 码字符串下发，段里只有 text，
+        #    `is_tome()` 和原来的段遍历都会漏 → 空 @ 的消息不算「提到她」，
+        #    回复目标退化成整段里最后说话的人（真机：回给了发图的人）。
+        if any(_is_self_qq(q, event) for q in _at_targets(event)):
+            return True
         # ② 引用她（且没有真 @）→ 不算 @
         if _quote_me(event):
             return False
         # ③ 适配器兜底（有些实现只给 to_me）
         return bool(getattr(event, "to_me", False)) or bool(event.is_tome())
+    except Exception:
+        return False
+
+
+def _tome(event) -> bool:
+    """等价于 `event.is_tome()`（@ 她 或 引用她），但**带 raw_message 兜底**。
+
+    2026-12-07：NapCat 有时把 message 以 CQ 码字符串下发，段里没有 at，
+    `is_tome()` 直接漏判 → @ 她算「没叫她」、引用她也算没叫。
+    所有原来用 `is_tome()` 的地方统一换成这个。
+    """
+    try:
+        return bool(_at_me(event)) or bool(_quote_me(event))
     except Exception:
         return False
 
@@ -2447,9 +2516,9 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
     uid = str(event.user_id)
     if _is_grp:
         try:
-            addressed = bool(event.is_tome()) or _calls_me_by_name(text, sk, uid)
+            addressed = _at_me(event) or _calls_me_by_name(text, sk, uid)
         except Exception:
-            addressed = bool(event.is_tome())
+            addressed = _at_me(event)
     else:
         addressed = True          # 私聊里说话本来就是找她
     if not addressed:
@@ -2483,14 +2552,31 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
         src = dict(qm, kind=kind)
     else:
         kind = _event_media_kind(event)
+        # 2026-12-05：**语音本身 + 「复读」**。以前这里只认 video/card/forward，
+        # 于是「发一条语音，再说复读这个」完全不接，她只能干瞪眼。
+        if kind == "record":
+            if not _asks_repeat(text):
+                return False
+            kind = "repeat"
         # 2026-12-03：纯文本里的 B 站链接 + 「复读」也要能扒音频。
         # 之前只认「引用卡片」和原生视频，直接发链接会被当普通聊天。
         _url_m = re.search(
             r"https?://(?:b23\.tv|(?:www\.)?bilibili\.com)/\S+",
             str(text or ""), re.I)
-        if kind not in ("video", "card", "forward") and _url_m and _asks_repeat(text):
+        # 2026-12-05：纯文本里的 B 站链接 + 「复读」**或「翻唱」**都走这条 ——
+        # 用户：「拿到链接后就看需求，然后根据需求通过什么方式下载，
+        # 下载到后用什么来加工」。翻唱要的是**这个视频的原音频**，
+        # 按标题去网易云搜很可能唱成别的版本。这条链路是
+        # 下载视频 → 抽音轨 → 算力机 Demucs+RVC+混音（带 BGM），正是要的效果。
+        if kind not in ("video", "card", "forward") and _url_m and (
+                _asks_repeat(text) or _asks_sing(text)):
             kind = "card_audio"
-        if kind not in ("video", "card", "forward", "card_audio"):
+        # 2026-12-05：纯文字「把刚才那条语音复读一下」→ 用最近一条语音
+        if not kind and _asks_repeat(text) and re.search(
+                r"语音|音频|录音|声音", str(text or "")):
+            if _last_voice(sk):
+                kind = "repeat"
+        if kind not in ("video", "card", "forward", "card_audio", "repeat"):
             return False
         src = {"kind": kind, "mid": str(getattr(event, "message_id", "") or ""),
                "url": "", "file": "", "title": "",
@@ -2504,6 +2590,15 @@ async def _media_defer_ingress(bot, event, text: str) -> bool:
             elif s.type == "record":
                 src["url"] = str(s.data.get("url") or "")
                 src["file"] = str(s.data.get("file") or "")
+            elif s.type == "forward":
+                # 2026-12-07 真机：直接发的合并转发，这里没取 id →
+                # _forward_detail 拿到空 forward_id，只能回「转发内容拿不到」。
+                src["forward_id"] = str(s.data.get("id") or "")
+            elif s.type in ("json", "xml"):
+                # 有些客户端的合并转发是 json 段（com.tencent.multimsg）
+                _raw = str(s.data.get("data") or "")
+                if "multimsg" in _raw or "com.tencent.forward" in _raw:
+                    src["forward_id"] = str(s.data.get("id") or "")
         if kind == "repeat" and not (src.get("file") or src.get("url")):
             # 没引用、当前消息也不是语音 → 找这个会话刚才那条语音
             _lv = _last_voice(sk)
@@ -2709,7 +2804,7 @@ def _debounce_wait(session_key: str, event, text: str) -> tuple:
     except Exception:
         pass
     try:
-        if getattr(event, "is_tome", lambda: False)():
+        if _tome(event):
             wait = min(wait, DEBOUNCE_AT)
             why += "｜在叫她"
     except Exception:
@@ -2796,7 +2891,7 @@ async def _early_observe(event: MessageEvent) -> None:
     # 2026-11-25：@ 收件埋点。以前日志里数不出「被 @ 了几次、回了几次」，
     # 只能靠人肉感觉「她老不回」。现在 `grep '\[AT\]'` 就能对账。
     try:
-        if isinstance(event, GroupMessageEvent) and event.is_tome():
+        if isinstance(event, GroupMessageEvent) and _at_me(event):
             logger.info(f"[AT] {event.group_id} {event.user_id} @她：{text[:40]}")
     except Exception:
         pass
@@ -2834,7 +2929,7 @@ async def _early_observe(event: MessageEvent) -> None:
                     segments.push(
                         f"group_{_gid}", event, _t,
                         name=display_name(event), uid=_uid,
-                        mentioned=bool(getattr(event, "is_tome", lambda: False)()),
+                        mentioned=_at_me(event),
                         reply_id=str(getattr(event, "reply", None) or ""),
                         gid=_gid,
                         # mid 用来回填「谁 → 谁」：这里还拿不到收发件人，
@@ -2845,6 +2940,15 @@ async def _early_observe(event: MessageEvent) -> None:
                 dialogue_log.log_msg(
                     _gid, _msg_label(event), _uid, _t,
                     kind="peer" if _uid in referee.PEER_QQS else "user")
+                # 2026-12-07 用户：群聊 8 句 1 秒就过去了，等她回复再压概要早就换话题。
+                # 改成「每来一条群消息就按 10s CD 把最近 20 条并进概要」，
+                # 概要只做上下文向后延伸（已有内容不重复、已回的打标）。
+                try:
+                    from services import conv_state as _cs0
+                    _cs0.maybe_update(f"group_{_gid}",
+                                      group_scene.history_lines(_gid, 20))
+                except Exception as _ce:
+                    logger.debug(f"[CONV-STATE] 触发失败: {type(_ce).__name__}: {_ce}")
                 # 群友档案「挖矿」：攒够发言数就在后台提炼一次。
                 # ⚠️ 这个模块 2026-11-20 就写好了，但一直没人调用 ——
                 #    所以「群友档案只有称呼、没有内容和事情」的问题其实没被修上。
@@ -2894,7 +2998,7 @@ def _lite_hard_signal(event, gid, uid, text: str = "",
       · 收发件人判定结果是「她」
     """
     try:
-        if event is not None and event.is_tome():
+        if event is not None and _at_me(event):
             return True
     except Exception:
         pass
@@ -2962,7 +3066,7 @@ async def _need_reply(event: MessageEvent) -> bool:
         try:
             from services import media_tasks as _mt_r
             _k_own = _event_media_kind(event)
-            _addressed = bool(event.is_tome()) or (
+            _addressed = _at_me(event) or (
                 bool(_mkey) and _calls_me_by_name(
                     text, _mkey, str(event.user_id)))
             if (_mkey and _k_own in ("video", "card", "forward")
@@ -3048,7 +3152,7 @@ async def _need_reply(event: MessageEvent) -> bool:
         # 等于被 @ 了装死（用户实测：「艾特她不回复」）。
         # 这里把空 @ 合成一条文本，后面照常入队；同时打开 pending，
         # 他接下来补的那句话会按「补话」处理（_focus_take_pending）。
-        if not _t_own and event.is_tome() and not _is_self:
+        if not _t_own and _at_me(event) and not _is_self:
             t = "【他 @ 了你，但这条没写内容】"
             _t_own = t
             try:
@@ -3296,7 +3400,7 @@ async def _need_reply(event: MessageEvent) -> bool:
                 )
                 _note_dislike(
                     gid, t,
-                    to_me=event.is_tome(),
+                    to_me=_at_me(event),
                     called_me=_calls_me_by_name(_t_own, f"group_{gid}", uid),
                     replied_recently=_replied_recently,
                 )
@@ -3606,7 +3710,8 @@ async def _start_subagent_watch():
     """2026-12-05：子 agent 卡住检测。
 
     放在 on_startup 而不是 on_bot_connect：真机验证过，容器重启后
-    napcat 那条反向 WS 重连时 on_bot_connect 不一定再触发，
+    napcat 那条反向 WS 重连时 on_bot_connect 不一定再触发
+    （12-05 多次重启，日志里一条「Bot connected」都没有），
     而「卡住要汇报」这件事和有没有连上 QQ 无关，进程起来就该盯着。
     """
     if getattr(_start_subagent_watch, "_started", False):
@@ -3732,22 +3837,12 @@ async def _(bot: Bot, event: MessageEvent):
     # 查的是「当前这个会话里」的心情（心情已分层：全局 + 每个群/私聊各一份）
     m = mood.get_mood(_get_session_key(event))
     v = m["value"]
-    # 👇 有她自己写的心情原话就先显示原话（用户 2026-11-19：
-    #    「心情不能是我们指定的几种，她要自己有写心情的权利」）。
-    #    数值只是「语气浓淡」，别拿它当她的心情讲出来。
-    label = str(m.get("label") or "").strip()
-    if label:
-        txt = label
-    elif v >= 40:
-        txt = "（还没写）心情挺松快的"
-    elif v >= 15:
-        txt = "（还没写）还行"
-    elif v <= -40:
-        txt = "（还没写）有点闷，不想理人"
-    elif v <= -15:
-        txt = "（还没写）有点低落"
-    else:
-        txt = "（还没写）平平无奇"
+    # 2026-12-08 用户：「/心情 和怎么回里的这个心情，平平的，这个是他自己写的，
+    #   我们心情有个当前心情值，不是有对应心情名词吗？」
+    # 以前这里是**两套词**：有 label 就显示 label，没有就落到「（还没写）还行 /
+    # 平平无奇」这种硬编码文案，和状态块/「怎么回」里的 10 档名词对不上。
+    # 现在统一走 mood.label_for：数值 → 名词，全系统只有这一套词表。
+    txt = mood.label_for(v / 100.0)
     owner_tag = " (你是主人)" if is_owner(event.user_id) else ""
     _jd = m.get("judge") or {}
     _extra = ""
@@ -4255,33 +4350,75 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
 # 覆盖原有的。在这个基础上去累计。只有主人可以用」
 # 为什么要「写入」而不是「加」：调试/校准的时候要一个确定起点，
 # bump_affinity 只会在旧值上加，而且受每日上限约束，压不到想要的值。
-affinity_write_cmd = on_command("好感写入", aliases={"写好感", "设置好感"},
+_AFFINITY_CMDS = ("好感写入", "写好感", "设置好感")
+
+
+def _affinity_write_rule(event: MessageEvent) -> bool:
+    """2026-12-05：不用 on_command —— 群里习惯「@她 再打字」，
+    plaintext 会以空格开头，CommandRule 的前缀匹配直接失配，
+    于是 `/好感写入` 永远不触发（用户：「写不进去」）。"""
+    t = str(event.get_plaintext() or "").strip()
+    # 「@某人 /好感写入」：真 at 段不进 plaintext，但有人会手打 @名字
+    while t.startswith("@"):
+        t = (t.split(None, 1)[1] if len(t.split(None, 1)) > 1 else "").strip()
+    for _p in ("/", "／", "!"):
+        t = t.lstrip(_p).lstrip()
+    return any(t.startswith(c) for c in _AFFINITY_CMDS)
+
+
+affinity_write_cmd = on_message(rule=Rule(_affinity_write_rule),
                                 priority=4, block=True)
 
 
 @affinity_write_cmd.handle()
-async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+async def _(bot: Bot, event: MessageEvent):
     if not is_owner(str(event.user_id)):
         await affinity_write_cmd.finish("这个只有主人能改。")
 
     target = ""
-    for seg in args:
+    for seg in event.get_message():
         if seg.type == "at":
             target = str(seg.data.get("qq") or "")
             break
 
-    raw = args.extract_plain_text().strip()
-    m = re.search(r"[-+]?\d+(?:\.\d+)?", raw)
+    raw = str(event.get_plaintext() or "").strip()
+    for _p in ("/", "／", "!"):
+        raw = raw.lstrip(_p).lstrip()
+    for c in _AFFINITY_CMDS:
+        if raw.startswith(c):
+            raw = raw[len(c):].strip()
+            break
+
+    nums = re.findall(r"[-+]?\d+(?:\.\d+)?", raw)
     if not target:
-        target = await _resolve_name_in_group(bot, event, raw.split()[0] if raw else "")
+        # 6~12 位纯数字当 QQ；否则把第一个非数字词当群名片
+        for x in nums:
+            _x = x.lstrip("-+")
+            if _x.isdigit() and 5 <= len(_x) <= 12:
+                target = _x
+                break
+        if not target:
+            _name = next((w for w in raw.split() if not re.fullmatch(
+                r"[-+]?\d+(?:\.\d+)?", w)), "")
+            if _name:
+                target = await _resolve_name_in_group(bot, event, _name)
     if not target or not str(target).isdigit():
         await affinity_write_cmd.finish(
             "格式：/好感写入 @某人 0.99　（也可以写 QQ 号，范围 -1 ~ 1）")
+
+    # 数值：优先带小数点的（0.99），否则取不是 target 的最后一个数
+    m = None
+    for x in reversed(nums):
+        if x.lstrip("-+") == str(target):
+            continue
+        m = x
+        if "." in x:
+            break
     if not m:
         await affinity_write_cmd.finish(
             "还差一个数值：/好感写入 @某人 0.99　（范围 -1 ~ 1）")
 
-    val = float(m.group())
+    val = float(m)
     if val < -1.0 or val > 1.0:
         val = max(-1.0, min(1.0, val))
         _clamped = "（超出 -1~1，已夹到边界）"
@@ -4289,9 +4426,186 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
         _clamped = ""
     old, new = profiles.set_affinity(target, val, reason="主人写入")
     _clear_label(target)
+    # 带上名字，免得主人对着别人的档案以为没写进去
+    _who = ""
+    try:
+        _p = profiles.get_profile(target) or {}
+        _who = str(_p.get("call_name") or _p.get("name") or "").strip()
+    except Exception:
+        pass
+    _who = f"{_who}({target})" if _who else f"QQ {target}"
+    # 2026-12-05：把「亲密度」也报一下 —— 用户把 0.46 当成好感，
+    # 其实是 intimacy（关系温度），两套数不是一回事。
+    _intim = 0.0
+    try:
+        _intim = float(profiles.intimacy(target) or 0.0)
+    except Exception:
+        pass
     await affinity_write_cmd.finish(
-        f"✅ QQ {target} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
+        f"✅ {_who} 的好感：{old:+.2f} → {new:+.2f}{_clamped}\n"
+        f"（亲密度跟着变成 {_intim:.2f} —— 2026-12-05 起两套合并，"
+        f"亲密度 = (好感+1)/2）\n"
         f"之后的事件会在这个值上照常累计。")
+
+
+# ================= /亲密度写入：主人硬写亲密度（0~1）=================
+# 用户 2026-12-05：「我一直以为好感和亲密度是同一套」。不是：
+#   好感 affinity(-1~1) = 喜不喜欢，心情判读写；亲密度 intimacy(0~1) = 熟不熟，
+#   由相处记录 + 好感×0.25 算出来的**派生量**。这里给主人一个写入入口。
+_INTIMACY_CMDS = ("亲密度写入", "写亲密度", "设置亲密度")
+
+
+def _intimacy_write_rule(event: MessageEvent) -> bool:
+    t = str(event.get_plaintext() or "").strip()
+    while t.startswith("@"):
+        t = (t.split(None, 1)[1] if len(t.split(None, 1)) > 1 else "").strip()
+    for _p in ("/", "／", "!"):
+        t = t.lstrip(_p).lstrip()
+    return any(t.startswith(c) for c in _INTIMACY_CMDS)
+
+
+intimacy_write_cmd = on_message(rule=Rule(_intimacy_write_rule),
+                                priority=4, block=True)
+
+
+@intimacy_write_cmd.handle()
+async def _(bot: Bot, event: MessageEvent):
+    if not is_owner(str(event.user_id)):
+        await intimacy_write_cmd.finish("这个只有主人能改。")
+
+    target = ""
+    for seg in event.get_message():
+        if seg.type == "at":
+            target = str(seg.data.get("qq") or "")
+            break
+
+    raw = str(event.get_plaintext() or "").strip()
+    for _p in ("/", "／", "!"):
+        raw = raw.lstrip(_p).lstrip()
+    for c in _INTIMACY_CMDS:
+        if raw.startswith(c):
+            raw = raw[len(c):].strip()
+            break
+
+    nums = re.findall(r"[-+]?\d+(?:\.\d+)?", raw)
+    if not target:
+        for x in nums:
+            _x = x.lstrip("-+")
+            if _x.isdigit() and 5 <= len(_x) <= 12:
+                target = _x
+                break
+        if not target:
+            _name = next((w for w in raw.split() if not re.fullmatch(
+                r"[-+]?\d+(?:\.\d+)?", w)), "")
+            if _name:
+                target = await _resolve_name_in_group(bot, event, _name)
+    if not target or not str(target).isdigit():
+        await intimacy_write_cmd.finish(
+            "格式：/亲密度写入 @某人 0.8　（也可以写 QQ 号，范围 0 ~ 1）")
+
+    m = None
+    for x in reversed(nums):
+        if x.lstrip("-+") == str(target):
+            continue
+        m = x
+        if "." in x:
+            break
+    if not m:
+        await intimacy_write_cmd.finish(
+            "还差一个数值：/亲密度写入 @某人 0.8　（范围 0 ~ 1）")
+
+    val = float(m)
+    _clamped = ""
+    if val < 0 or val > 1:
+        val = max(0.0, min(1.0, val))
+        _clamped = "（超出 0~1，已夹到边界）"
+    old, new = profiles.set_intimacy(target, val, reason="主人写入")
+    _clear_label(target)
+    _who = ""
+    try:
+        _p = profiles.get_profile(target) or {}
+        _who = str(_p.get("call_name") or _p.get("name") or "").strip()
+    except Exception:
+        pass
+    _who = f"{_who}({target})" if _who else f"QQ {target}"
+    _aff = 0.0
+    try:
+        _aff = float(profiles.get_affinity(target) or 0.0)
+    except Exception:
+        pass
+    await intimacy_write_cmd.finish(
+        f"✅ {_who} 的亲密度：{old:.2f} → {new:.2f}{_clamped}\n"
+        f"（两套已合并，等价于把好感写成 {_aff:+.2f}）\n"
+        f"之后按日常事件照常累计。")
+
+
+# ================= /好感查：把好感在各个存储里的值都打出来（仅主人）=================
+# 2026-12-05 用户：「写入后档案还是 0.46」。写入日志明明是 0.99，
+# 说明**显示路径和存储路径不是同一个数**（衰减/镜像/缓存各一份）。
+# 与其猜，不如让她自己把每一处都念出来。
+affinity_check_cmd = on_command("好感查", priority=5, block=True)
+
+
+@affinity_check_cmd.handle()
+async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
+    if not is_owner(str(event.user_id)):
+        await affinity_check_cmd.finish("只有主人能查。")
+    target = ""
+    for seg in args:
+        if seg.type == "at":
+            target = str(seg.data.get("qq") or "")
+            break
+    if not target:
+        raw = args.extract_plain_text().strip()
+        target = raw if raw.isdigit() else str(event.user_id)
+    if not target.isdigit():
+        await affinity_check_cmd.finish("格式：/好感查 @某人 或 /好感查 QQ号")
+
+    p = profiles.get_profile(target) or {}
+    lines = [f"📊 QQ {target} 的好感（各处取值）"]
+    lines.append(f"· 存储事件段 = {p.get('affinity')}"
+                 f"（写入时间 {p.get('affinity_at')}）")
+    try:
+        _nt = float(profiles._notes_affinity(target) or 0.0)
+        lines.append(f"· 相处积累段 = +{_nt:.3f}"
+                     f"（上限 {profiles.AFF_NOTES_CAP}）")
+        lines.append(f"· 合计好感 = {profiles.get_affinity(target):+.3f}")
+    except Exception:
+        pass
+    try:
+        lines.append(f"· 亲密度 intimacy = {float(profiles.intimacy(target) or 0):.3f}"
+                     f"（档案里那个「关系温度」，和好感是两套数）")
+        _ov = (p.get("intimacy_override") or {})
+        if _ov:
+            lines.append(f"　└ 手写覆盖 {_ov.get('v')}"
+                         f"（{_ov.get('at')}，按 30 天半衰滑回自然值）")
+    except Exception:
+        pass
+    try:
+        lines.append(f"· 存储 aff_bond = {p.get('aff_bond')}"
+                     f"｜traces 末条 = {(p.get('aff_traces') or [])[-1:]}")
+    except Exception:
+        pass
+    try:
+        from services import relationship as _rel
+        lines.append(f"· relationship.affinity_of（带时间衰减）= "
+                     f"{_rel.affinity_of(target):+.3f}")
+    except Exception as e:
+        lines.append(f"· relationship 读失败：{type(e).__name__}: {e}")
+    try:
+        from services import memdb
+        _m = memdb.profile_of(target) or {}
+        lines.append(f"· memdb 镜像 = {_m.get('affinity')}")
+    except Exception:
+        pass
+    try:
+        _log = (p.get("affinity_log") or [])[-3:]
+        if _log:
+            lines.append("· 最近写入：" + "；".join(
+                f"{str(x.get('why') or '-')[:10]} {x.get('to')}" for x in _log))
+    except Exception:
+        pass
+    await affinity_check_cmd.finish("\n".join(lines))
 
 
 # ================= 头像：优先让 NapCat 去拿 =================
@@ -4964,7 +5278,7 @@ async def _(bot: Bot, event: MessageEvent):
 
     # ---------- 关注会话：被 @ 就开启「后续还跟几条」 ----------
     # 注意：@ 这一次本身不消耗额度，额度是「后续还能接几条」
-    if isinstance(event, GroupMessageEvent) and event.is_tome():
+    if isinstance(event, GroupMessageEvent) and _tome(event):
         # 空 @（只 @ 了一下、一个字没说）→ 标 pending：
         # 下一条同一人的消息直接算在跟她说话，不再让模型判「是不是在说我」。
         _focus_start(session_key, event.user_id, pending=not text.strip())
@@ -4973,7 +5287,7 @@ async def _(bot: Bot, event: MessageEvent):
     # 只在「确实在跟她说话」时触发（@ / 叫名字 / 关注期内），别抢群友互相要图的话。
     if _is_sticker_request(text):
         _addressed_here = bool(
-            event.is_tome()
+            _tome(event)
             or _calls_me_by_name(text, session_key, str(event.user_id))
             or (isinstance(event, GroupMessageEvent)
                 and _focus_active(session_key, event.user_id))
@@ -4985,7 +5299,7 @@ async def _(bot: Bot, event: MessageEvent):
                     if isinstance(event, GroupMessageEvent):
                         _append_self_line(str(event.group_id), "[表情:随机]")
                         # 关注期里回了就扣额度（和 worker 里同一套规则：@ 那次不扣）
-                        if not event.is_tome():
+                        if not _tome(event):
                             _focus_consume(session_key, event.user_id)
                     return
             except Exception as e:
@@ -5065,7 +5379,7 @@ async def _(bot: Bot, event: MessageEvent):
     if _wurl and not getattr(event, "_quoted_media", None):
         if isinstance(event, GroupMessageEvent):
             try:
-                if event.is_tome() and _bili_url_in(await _reply_quote(event)):
+                if _tome(event) and _bili_url_in(await _reply_quote(event)):
                     _watch_ok = True
             except Exception:
                 pass
@@ -5075,6 +5389,10 @@ async def _(bot: Bot, event: MessageEvent):
         _ensure_video_worker()
         if not _video_queue.full():
             await _video_queue.put((bot, event, _wurl))
+            try:
+                VU.mark_pending(session_key, url=_wurl)
+            except Exception:
+                pass
             await bot.send(event, "收到，我去看看这个视频，看完告诉你内容～")
             text += (
                 "\n（这个视频系统已经在后台帮你排队看了，"
@@ -5129,7 +5447,7 @@ async def _(bot: Bot, event: MessageEvent):
         try:
             _uid = str(event.user_id)
             # ⚠️ handler 里这条消息的文本变量叫 text（不是 t，t 是 _need_reply 里的）
-            _need_more = event.is_tome() or _calls_me_by_name(
+            _need_more = _tome(event) or _calls_me_by_name(
                 text, f"group_{gid}", _uid)
             _sp = list(speaker_recent[gid].get(_uid) or [])
             # 去掉当前这一条（它在 recent_group_msgs 里已经有了）
@@ -5187,6 +5505,19 @@ async def _(bot: Bot, event: MessageEvent):
         logger.debug(f"[MEDIA] 搁置入口异常（按普通消息回）: "
                      f"{type(e).__name__}: {e}")
 
+    # ---------- 同人「图 + 文」合并（2026-12-05 用户设计）----------
+    # 图还在识别（这一轮没处理完）时，同一个人又发了文字 → 并进识图轮，
+    # 由识图轮统一回一次；否则她会「不知道刚才发了图」。
+    try:
+        from services import media_merge as _mm
+        if _mm.offer_text(session_key, str(event.user_id), text):
+            logger.info(f"[MERGE] {session_key} 文字并入识图轮：{str(text)[:40]}")
+            asyncio.create_task(_merge_fallback(bot, session_key, event, text, ctx))
+            return
+    except Exception as _me:
+        logger.debug(f"[MERGE] 合并判断失败（按普通消息走）: "
+                     f"{type(_me).__name__}: {_me}")
+
     queue = session_queues[session_key]
     await queue.put((event, text, ctx))
     if session_key not in session_workers or session_workers[session_key].done():
@@ -5207,7 +5538,7 @@ async def _handle_sing(bot: Bot, event: MessageEvent, session_key: str, text: st
         f"词里要多用逗号、句号、省略号制造停顿节奏。"
     )
     try:
-        raw_lyrics, _ = await call_llm(f"rap_{session_key}", prompt)
+        raw_lyrics, _ = await call_llm(f"rap_{session_key}", prompt, _no_ide=True)
         raw_lyrics = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9，。！？、：；\n]", "", raw_lyrics)
         last_lyrics[session_key] = raw_lyrics
         await bot.send(event, f"看好词了，这是本小姐为你写的 Rap：\n{raw_lyrics}")
@@ -5559,8 +5890,7 @@ def _is_mention_item(item, session_key: str = "") -> bool:
     except Exception:
         pass
     try:
-        _tome = getattr(ev, "is_tome", None)
-        if callable(_tome) and _tome():
+        if _tome(ev):
             return True
     except Exception:
         pass
@@ -5663,6 +5993,11 @@ async def _session_worker(bot: Bot, session_key: str):
         # [LAT] 一次回复的耗时拆解（用户 2026-11-24：回复等太久）
         _lat = {"t0": time.monotonic(), "seg": 0.0, "audit": 0.0, "llm": 0.0}
         _mid0 = str(getattr(item[0], "message_id", "") or "")
+        # 2026-12-05：这条已经被撤回了 → 不用回（真机：空 @ 撤回后她还回了，
+        # 而且引用了那条已撤回的消息）。
+        if _mid0 and _mid0 in _RECALLED_MIDS:
+            logger.info(f"[RECALL] {session_key} 消息 {_mid0} 已撤回 → 跳过这一轮")
+            continue
         # 👇 2026-11-30：识图/媒体消息触发的这一轮，记住原消息 mid —— 回复要引用它。
         _vision_mid = str(getattr(item[0], "_vision_mid", "") or "")
         # 👇 2026-11-30：媒体任务唤醒轮 —— 不复判重、不分段，直接用任务摘要回。
@@ -5681,7 +6016,7 @@ async def _session_worker(bot: Bot, session_key: str):
         # 👇 2026-11-24：@ 她 / 引用她 → 插队，不等回复间隔（艾特要即时）
         try:
             _urgent_ev = item[0]
-            _is_at = bool(getattr(_urgent_ev, "is_tome", lambda: False)())
+            _is_at = _tome(_urgent_ev)
             _rp_u = getattr(_urgent_ev, "reply", None)
             _rq_u = str(getattr(getattr(_rp_u, "sender", None), "user_id", "") or "")
             if _rq_u and _is_self_qq(_rq_u, _urgent_ev):
@@ -5712,7 +6047,7 @@ async def _session_worker(bot: Bot, session_key: str):
             _seg_fast = False
             try:
                 _ev0 = item[0]
-                _seg_fast = bool(getattr(_ev0, "is_tome", lambda: False)()) \
+                _seg_fast = _tome(_ev0) \
                     or _calls_me_by_name(
                         str(item[1] or ""), session_key,
                         str(getattr(_ev0, "user_id", "") or ""))
@@ -6031,13 +6366,13 @@ async def _session_worker(bot: Bot, session_key: str):
             except Exception:
                 _focus_qqs = []
             try:
-                _addressed = bool(getattr(ev, "is_tome", lambda: False)()) \
+                _addressed = _tome(ev) \
                     or _calls_me_by_name(
                         _QUOTE_BLOCK.sub("", text).strip() or text,
                         session_key, speaker_qq,
                     )
             except Exception:
-                _addressed = bool(getattr(ev, "is_tome", lambda: False)())
+                _addressed = _tome(ev)
             # 群聊分段：整段里只要有一条 @ 了她 / 点名她，就算在叫她
             if _seg_addressed is not None:
                 _addressed = bool(_seg_addressed)
@@ -6172,7 +6507,7 @@ async def _session_worker(bot: Bot, session_key: str):
             # addressed：这条消息是不是在叫她 —— 群聊里没被叫时，禁掉唱歌和语音
             try:
                 _addressed = bool(
-                    (isinstance(ev, GroupMessageEvent) and ev.is_tome())
+                    (isinstance(ev, GroupMessageEvent) and _tome(ev))
                     or _calls_me_by_name(text, session_key, str(ev.user_id))
                 )
                 if _seg_addressed is not None:
@@ -6814,7 +7149,7 @@ async def _session_worker(bot: Bot, session_key: str):
                 # 以前两者都只打一行「潜水」，日志里看不出她是不是装死。
                 _addr = False
                 try:
-                    _addr = bool(getattr(ev, "is_tome", lambda: False)())
+                    _addr = _tome(ev)
                 except Exception:
                     _addr = False
                 # 冲动唤醒借的是旧消息；她选择沉默时不能按「被 @ 却潜水」兜底回一句
@@ -6998,7 +7333,7 @@ async def _session_worker(bot: Bot, session_key: str):
             #    （对方明确要语音是另一回事，那个该给）
             _is_grp = isinstance(ev, GroupMessageEvent)
             _called_me = _is_grp and (
-                ev.is_tome() or _calls_me_by_name(text, session_key, str(ev.user_id))
+                _tome(ev) or _calls_me_by_name(text, session_key, str(ev.user_id))
             )
             if _is_grp and not _called_me and any(i["kind"] == "voice" for i in items):
                 logger.info("[CHAT] 群里没被叫 → 语音降级成文字")
@@ -7516,7 +7851,7 @@ async def _session_worker(bot: Bot, session_key: str):
             session_last_reply[session_key] = last
 
             # 👇 关注会话：回完一条就扣一次额度（@ 那次不扣，额度是「后续还能接几条」）
-            if isinstance(ev, GroupMessageEvent) and not ev.is_tome():
+            if isinstance(ev, GroupMessageEvent) and not _tome(ev):
                 _focus_consume(session_key, ev.user_id)
 
         except Exception:
@@ -9003,7 +9338,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
                 _sk_c,
                 speaker_qq=str(getattr(event, "user_id", "") or ""),
                 gid=_gid_c,
-                addressed=bool(getattr(event, "is_tome", lambda: False)()),
+                addressed=_tome(event),
                 dry_run=True,     # 自检不能把真正的建议冷却掉
             )
             if _qa:
@@ -9307,7 +9642,7 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
                 f"group_{_ident}" if _kind == "群" and _ident else
                 (f"private_{_ident}" if _ident else _get_session_key(event)),
                 speaker_qq=_uid_q, gid=(_ident if _kind == "群" else ""),
-                addressed=bool(getattr(event, "is_tome", lambda: False)())))
+                addressed=_tome(event)))
         except Exception as e:
             _l.append(f"· 算建议失败：{type(e).__name__}: {e}")
         _l.append("· 用法：/测函数 安静 [群号/QQ] [时长] = 真的安静；"
@@ -9443,6 +9778,22 @@ async def _(bot: Bot, event: MessageEvent, args: Message = CommandArg()):
         except Exception as e:
             _lines.append(f"读流水失败：{type(e).__name__}: {e}")
         await _test_fn.finish("\n".join(_lines))
+
+    # 2026-12-08：本地节点（Ollama）经常没起，辅助小模型/向量整条静默失效。
+    # 这里一条命令看全：链上是谁、有没有 key、熔断中没有。
+    if what.startswith(("向量", "embed", "辅助", "aux", "模型链")):
+        _lines = []
+        try:
+            from services import embed as _emb
+            _lines.append(_emb.status())
+        except Exception as e:
+            _lines.append(f"▍向量\n· 读不到：{type(e).__name__}: {e}")
+        try:
+            from services import aux_llm as _aux
+            _lines.append(_aux.stats_text())
+        except Exception as e:
+            _lines.append(f"▍辅助模型\n· 读不到：{type(e).__name__}: {e}")
+        await _test_fn.finish("\n\n".join(_lines))
 
     if what.startswith(("心情", "mood")):
         # 心情判读（影子）：她的原话 / 第三方判读 / 老数值 三者对照
@@ -10335,6 +10686,13 @@ async def _tool_send(args: dict) -> str:
         #    `send(text="这群已经变成图片展览馆了 |||<sticker:吃瓜>")` →
         #    群里原样看到 `|||<sticker:吃瓜>`。所以这里要把表情标签**摘出来真发**，
         #    文字里的 `|||` / `<sticker:…>` 由 clean_outgoing 清掉。
+        # 2026-12-05：send 工具里的 `[[AT|名字]]` 要先变成 `@名字`，
+        # 否则会被 clean_outgoing 当协议标记整段剥掉（人就没 @ 到）。
+        try:
+            from services import aura_logic as _al0
+            _text = _al0.at_markers_to_text(_text)
+        except Exception:
+            pass
         _stickers = extract_stickers(_text)
         _clean = clean_outgoing(_text)
         if not _clean and not _stickers:
@@ -10536,7 +10894,11 @@ def _sing_dup_reason(gid: str, qq: str, song: str,
         shown = str(v.get("song") or song)
         if running:
             return f"《{shown}》还在唱，等这首出来再说，别重复点歌。"
-        return f"《{shown}》刚唱过（{int(age)}s 前），别重复唱。"
+        # 2026-12-05 用户：「正在加工这首的话不唱这首，而不是长时间拒绝这首」。
+        # 唱完了就允许再点，只挡「刚发出去 60 秒内」的手滑重复。
+        if age < 60:
+            return f"《{shown}》刚唱完（{int(age)}s 前），等一分钟再点。"
+        return ""
     return ""
 
 
@@ -10690,6 +11052,8 @@ register_tool(
             "description": (
                 "给她唱一首歌（默认翻唱，带伴奏）。唱完会自动把成品发出来，"
                 "你只需要说一句确认的话，不要假装已经唱完。"
+                "**用户发来 B 站/b23 链接说要翻唱/唱一遍时，也用这个**，"
+                "把链接原样放进 song；只是想看视频讲了什么才用 video_understand。"
             ),
             "parameters": {
                 "type": "object",
@@ -10697,7 +11061,8 @@ register_tool(
                     "song": {
                         "type": "string",
                         "description": (
-                            "歌名（例如 晴天），或**完整音乐链接**（网易云/QQ音乐/酷狗）。"
+                            "歌名（例如 晴天），或**完整链接**：网易云/QQ音乐/酷狗，"
+                            "以及 **B站/b23.tv 视频链接**（会自动解析出标题再搜）。"
                             "用户发了链接时，把链接**原样**放进 song，别只写歌名——"
                             "同名歌很多，只写歌名会唱错版本。"
                         ),
@@ -11099,6 +11464,13 @@ async def _tool_vision_source(args: dict) -> str:
     ev = llm_mod.TOOL_CTX.get("event")
     url = str(args.get("image_url") or "").strip()
     mid = str(args.get("message_id") or "").strip()
+    # 2026-12-08：查过出处的图也算「她关注过」→ 群聊现场里带内容
+    try:
+        from services import media_focus as _mf
+        _mf.note(_get_session_key(ev) if ev is not None else "", mid,
+                 str(getattr(ev, "message_id", "") or "") if ev is not None else "")
+    except Exception:
+        pass
 
     # ① 指定消息号 → 从那条消息里抠图片链接
     if not url and mid and bot:
@@ -11220,11 +11592,21 @@ async def _tool_look_image(args: dict) -> str:
     from services import dialogue_log as _dl
     from plugins import vision_agent as _va
 
+    # 2026-12-08：她**真看过**的媒体才登记，群聊现场里才会带上内容。
+    # 不是每张图都带（用户：「不是每张图都要带，而是她关注的处理过的」）。
+    def _focus(*ids):
+        try:
+            from services import media_focus as _mf
+            _mf.note(sk, *ids)
+        except Exception:
+            pass
+
     # 2026-12-05：这条之前已经识过 → 直接给旧结论，别重新识图
     # （省一次视觉调用 + 十几秒；用户：「也不用重新识图」）。
     if mid:
         _hit = _dl.vision_of(mid)
         if _hit:
+            _focus(mid)
             return (f"（消息 {mid} 这张之前已经看过了）"
                     f"{str(_hit.get('vision') or '')[:300]}\n"
                     "（要查出处用 vision_source，不用再看一遍画面。）")
@@ -11238,6 +11620,7 @@ async def _tool_look_image(args: dict) -> str:
         url = await _img_of_message(bot, mid)
         if url:
             where = f"消息 {mid} 那张"
+            _focus(mid)
 
     # ② 当前消息引用的那条
     if not url and not local and ev is not None:
@@ -11250,6 +11633,7 @@ async def _tool_look_image(args: dict) -> str:
             url = await _img_of_message(bot, _rid)
             if url:
                 where = "你引用的那张"
+                _focus(_rid)
 
     # ③ 按人找（默认当前说话人）
     if not url and not local:
@@ -11273,9 +11657,11 @@ async def _tool_look_image(args: dict) -> str:
             # 识图结果已经在对话日志里 → 直接用，不用再跑一遍视觉
             if str(rec.get("vision") or "").strip():
                 _mid_hit = str(rec.get("mid") or "")
+                _focus(_mid_hit)
                 return (f"（{where} 之前看过）{str(rec.get('vision'))[:300]}"
                         + (f"\n（消息号 {_mid_hit}；要查出处直接交给 vision_source。）"
                            if _mid_hit else ""))
+            _focus(str(rec.get("mid") or ""))
             local = str(Path(_dl.IMG_DIR).parent / str(rec.get("img") or ""))
 
     # ④ 会话最近一张
@@ -11311,6 +11697,7 @@ async def _tool_look_image(args: dict) -> str:
     if not desc:
         return "图拿到了，但画面没认出来（可能太糊），让他换个说法或重发。"
 
+    _focus(str(getattr(ev, "message_id", "") or ""))
     return (f"看到了（{where or '这张图'}）：{desc}\n"
             "（画面描述只给你自己看：别复述画面、别报颜色姿势，直接说你的反应；"
             "不是发给你的也可以只插一句。）")
@@ -13222,7 +13609,18 @@ async def _video_worker():
                         f"（{len(frame_desc.splitlines()) if frame_desc else 0} 行），开始总结")
             summary = await VU.summarize(title, desc, frame_desc, subtitle)
             if not summary:
-                summary = frame_desc or "看了，但没能总结出内容（画面信息太少）。"
+                # 2026-12-07 真机：视觉模型欠费 → 0 帧 0 字幕，仍然生成 283 字发进群，
+                # 跟她 3 分钟前说的「视频我还看不了」直接打架。
+                # 没有画面/字幕就老实说没打开，不要拿标题编。
+                _why = "画面和字幕都没拿到"
+                if not frame_desc:
+                    _why = "视觉模型现在不可用（画面没识别出来）"
+                await bot.send(
+                    event=ev,
+                    message=f"【{title}】这个视频我没打开：{_why}，只看到标题，不敢瞎讲。",
+                )
+                logger.warning(f"[VIDEO-TOOL] 无素材 → 已如实告知，未发总结（{_why}）")
+                continue
             # 👇 长文规矩（用户 2026-11-17）：群聊不发长文，私聊长文走合并转发卡片。
             #    视频总结天生就是长文 —— 以前直接 bot.send 一整段，群里必刷屏。
             _full = f"【{title}】内容总结：\n{summary}"
@@ -13264,6 +13662,10 @@ async def _video_worker():
                 except Exception:
                     pass
         finally:
+            try:
+                VU.clear_pending(_get_session_key(ev))
+            except Exception:
+                pass
             if task_dir is not None:
                 await VU.cleanup_dir(task_dir)
             try:
@@ -13293,7 +13695,16 @@ async def _tool_video_understand(args: dict) -> str:
     _ensure_video_worker()
     if _video_queue.full():
         return "看视频的队列满了，稍后再试。"
+    try:
+        from services import media_focus as _mf
+        _mf.note(_get_session_key(ev), str(getattr(ev, "message_id", "") or ""))
+    except Exception:
+        pass
     await _video_queue.put((bot, ev, url))
+    try:
+        VU.mark_pending(_get_session_key(ev), url=url)
+    except Exception:
+        pass
     return f"已排队看视频（第 {_video_queue.qsize()} 个），看完把内容总结发回来"
 
 
@@ -13319,6 +13730,66 @@ register_tool(
         },
     },
     _tool_video_understand,
+    scope=("private", "group"),
+)
+
+
+async def _tool_resend_media(args: dict) -> str:
+    """把最近一次做好的成品（翻唱 / 画图）再发一遍。
+
+    2026-12-07 用户：docker 重启后成品在群里丢了，用户引用问「唱完了吗 / 再发一次」，
+    她只能干瞪眼。产物路径由 tool_dispatcher 写在 data/node_last.json。
+    """
+    import json as _json
+    from pathlib import Path as _P
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    if not bot or not ev:
+        return "现在没法发文件（缺会话信息）"
+    f = _P("data/node_last.json")
+    if not f.exists():
+        return "我这边没有最近做好的成品记录，得重做一次。"
+    try:
+        rec = _json.loads(f.read_text(encoding="utf-8"))
+    except Exception:
+        return "成品记录读不出来，得重做一次。"
+    typ = str(rec.get("type") or "")
+    # 优先完整版（用户问「唱完了吗」多半是要整首）
+    path = ""
+    for key in ("output2", "output"):
+        p = str(rec.get(key) or "")
+        if p and _P(p).exists():
+            path = p
+            break
+    if not path:
+        return ("上次那个成品文件已经不在了（重启会清临时目录），"
+                "得重做一次，你把歌名再发我。")
+    try:
+        if typ == "draw":
+            await bot.send(ev, MessageSegment.image(file=f"file://{_P(path).absolute()}"))
+        else:
+            await bot.send(ev, MessageSegment.record(file=f"file://{_P(path).absolute()}"))
+    except Exception as e:
+        return f"发不出去：{type(e).__name__}"
+    label = str(rec.get("label") or "").strip()
+    return f"已经把上次做好的{'画' if typ == 'draw' else '翻唱'}{('《' + label + '》') if label else ''}再发了一次"
+
+
+register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "resend_media",
+            "description": (
+                "把最近一次做好的成品（翻唱语音 / 画的图）再发一遍。"
+                "用户问「唱完了吗」「上次那个呢」「再发一次」「我怎么没收到」时调这个，"
+                "**别回答「我找找」「可能丢了」**。"
+                "只有在成品记录不存在、或文件已被清掉时，才说需要重做。"
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    _tool_resend_media,
     scope=("private", "group"),
 )
 
@@ -13576,7 +14047,7 @@ async def _shadow_answer(
     try:
         reply, _ = await call_llm(
             sk, prompt_text, group_context=context or None,
-            speaker_qq=qq, speaker_name=name,
+            speaker_qq=qq, speaker_name=name, _no_ide=True,
         )
     except Exception as e:
         logger.warning(f"[SHADOW] 生成失败: {type(e).__name__}: {e}")

@@ -13,10 +13,42 @@ import json
 import math
 import os
 import re
+import time
 from pathlib import Path
 
 import httpx
 from nonebot import logger
+
+# 2026-12-07 真机：16:42 她说「视频我还看不了」，16:45 总结又发回群里 ——
+# 同一件事前后打脸。原因是「后台正在看」这个状态没进 prompt。
+# 这里记一份，由 build_prompt 每轮提示「正在看，别说看不了」。
+_PENDING: dict = {}
+
+
+def mark_pending(session_key: str, title: str = "", url: str = "") -> None:
+    if not session_key:
+        return
+    _PENDING[str(session_key)] = {
+        "title": str(title or url or "这个视频")[:40],
+        "at": time.time(),
+    }
+
+
+def clear_pending(session_key: str) -> None:
+    _PENDING.pop(str(session_key or ""), None)
+
+
+def pending_note(session_key: str) -> str:
+    it = _PENDING.get(str(session_key or ""))
+    if not it:
+        return ""
+    if time.time() - float(it.get("at") or 0) > 900:   # 15 分钟自动过期
+        _PENDING.pop(str(session_key or ""), None)
+        return ""
+    return ("▍后台正在看视频\n"
+            f"· 《{it.get('title')}》已经在后台看了，几分钟后会自动把总结发出来。\n"
+            "· **别说「看不了」**，也别再调看视频的工具；这一轮就正常接话。")
+
 
 BILI_PLAYER_API = "https://api.bilibili.com/x/player/v2"
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -303,14 +335,17 @@ async def sample_frames(
 
 async def understand_frames(frames: list, title: str = "") -> str:
     """
-    多帧 → GLM 视觉**按时间顺序**逐帧描述。
+    多帧 → 视觉模型（默认 qwen-vl）**按时间顺序**逐帧描述。
     frames 是 [(时间秒, Path)]，描述里带上时间戳，好让 DeepSeek 还原时间线。
     """
+    # 2026-12-07 用户：视觉早就换 qwen 了，这里还在硬调 glm-4v-plus →
+    # GLM 欠费 429，60 帧全空。走 vlm（providers.resolve("vision")，默认 qwen）。
     try:
-        from services import glm
+        from . import vlm
     except Exception:
         return ""
-    if not glm.available():
+    if not vlm.available("vision"):
+        logger.warning("[VIDEO] 视觉模型没配齐（VISION_PROVIDER），跳过逐帧理解")
         return ""
     prompt = (
         "这是从一段视频里按时间顺序抽出的画面。只描述你**真正看到的**："
@@ -330,7 +365,8 @@ async def understand_frames(frames: list, title: str = "") -> str:
             except Exception:
                 logger.warning(f"[VIDEO] 帧 {idx}/{total} 读文件失败")
                 return idx, ""
-            desc = await glm.describe_image(data, prompt, max_tokens=MAX_FRAME_DESC)
+            desc = await vlm.describe("vision", data, prompt,
+                                      max_tokens=MAX_FRAME_DESC)
             desc = str(desc or "").strip()
             logger.info(f"[VIDEO] 帧 {idx}/{total}（≈{ts:.0f}s）完成："
                         f"{'有内容' if desc else '空'}")
@@ -339,6 +375,11 @@ async def understand_frames(frames: list, title: str = "") -> str:
     results = await asyncio.gather(*[_one(it) for it in enumerate(frames, 1)])
     descs = [d for _, d in sorted(results, key=lambda x: x[0]) if d]
     logger.info(f"[VIDEO] 视觉理解结束：{len(descs)}/{total} 帧有描述")
+    if total and not descs:
+        # 2026-12-07 真机：GLM-4V 欠费（429 code 1113）→ 60 帧全空，
+        # 流程没停，最后拿「只有标题」去总结，编了 283 字发进群。
+        logger.warning("[VIDEO] 全部帧都没有描述 → 视觉模型可能不可用（429/欠费），"
+                       "本次不要总结，直接如实说没打开")
     return "\n".join(descs)
 
 
@@ -349,6 +390,11 @@ async def summarize(title: str, desc: str, frame_desc: str, subtitle: str = "") 
     except Exception:
         return ""
     if not XAI_API_KEY:
+        return ""
+    # 2026-12-07：没有字幕也没有画面 → 只剩标题，让它总结等于让它编。
+    # 简介够长（≥50 字）算真实素材，可以总结。
+    if not (subtitle or frame_desc) and len(str(desc or "")) < 50:
+        logger.warning("[VIDEO] 没字幕、没帧描述、简介也太短 → 拒绝总结（避免凭标题编造）")
         return ""
     parts = [f"B站视频标题：{title or '未知'}"]
     if subtitle:

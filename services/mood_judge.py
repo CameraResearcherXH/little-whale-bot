@@ -441,7 +441,7 @@ def scene_lines(session_key: str, limit: int = 0) -> list:
         try:
             from . import dialogue_log
             for r in dialogue_log.load_recent(key, limit=n):
-                who = "你" if str(r.get("kind") or "") == "bot" else str(
+                who = "我" if str(r.get("kind") or "") == "bot" else str(
                     r.get("who") or r.get("qq") or "?")
                 txt = str(r.get("text") or "").strip()
                 if txt:
@@ -541,7 +541,8 @@ def _build_prompt(words: str, think: str, ctx: list, prev_word: str = "",
     if ctx:
         lines.append("")
         lines.append(f"【最近 {len(ctx)} 条群聊（最后一条最新）】")
-        lines.append("格式：`谁 → 收件人：内容`。**`→ 你` 才是对她说的话**；")
+        lines.append("格式：`谁 → 收件人：内容`（行首「我」= 她自己说的）。"
+                     "**`→ 你` 才是对她说的话**；")
         lines.append("`→ 某人 / → 大家` 是别人之间的对话 —— 别人被冒犯 ≠ 她被冒犯，")
         lines.append("别把旁人的情绪算到她头上（她可能只是看戏/懒得插嘴）。")
         lines.extend(f"{i}. {x}" for i, x in enumerate(ctx, 1))

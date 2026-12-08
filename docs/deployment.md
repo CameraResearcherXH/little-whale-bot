@@ -42,6 +42,20 @@ node.py（GPU 算力机：ComfyUI / RVC / IndexTTS）
 每个能力一个开关（`NODE_RAG / NODE_LIBRARY / NODE_DRAW / NODE_COVER / NODE_TTS / NODE_REFLECT …`），
 不写就继承 `NODE_COMPUTE`；老部署 `NODE_COMPUTE=1` 行为不变。
 
+**路线 B 的兜底（2026-12-08）**：本地 Ollama 没起时，以前所有「辅助小模型」的活儿
+（八股打分 / 归类 / 向量）都会**静默失效**，日志里只有一句 debug，看起来像功能正常。
+现在统一走降级链：
+
+```
+aux   : local(Ollama) → <AUX_FALLBACK>     默认 roleplay（复用主对话那家）
+bagu  : local(Ollama) → <BAGU_SCORE_FALLBACK>  默认 roleplay
+embed : local(bge-m3) → <EMBED_FALLBACK>   默认 dashscope
+```
+
+- 熔断 60 秒：连不上就不再每轮白等一次 connect timeout；
+- `/测函数 向量` 一条命令看链路、熔断状态和缓存条数；
+- 想彻底关掉兜底（不接受任何额外 API 花费）：`BAGU_SCORE_FALLBACK=`（留空）。
+
 > 详细选型、本地画图/翻唱/语音、三方 cookie、排障：
 > [deploy-local.md](deploy-local.md)。
 > 想让 IDE 助手代配：[deploy-with-ide.md](deploy-with-ide.md)。

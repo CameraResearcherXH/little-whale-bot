@@ -188,7 +188,9 @@ DEFAULTS = {
 
     # ---------- 对话状态 ----------
     'CONV_STATE_MAX_CHARS': 420,
-    'CONV_STATE_MIN_INTERVAL': 300.0,
+    # 2026-12-07 用户：群聊 8 句 1 秒就过去了，2.5~5 分钟的 CD 没意义。
+    # 改成 10 秒一压（有新内容才压），概要=上下文的向后延伸。
+    'CONV_STATE_MIN_INTERVAL': 10.0,
     'CONV_STATE_TIMEOUT': 20.0,
 
     # ---------- 算力机 ----------
@@ -198,7 +200,9 @@ DEFAULTS = {
     'COVER_RVC_WAIT_SEC': 900.0,
     'COVER_SPLIT_WAIT_SEC': 900.0,
     'COVER_VOICE_MAX_MB': 3.0,
-    'COVER_VOICE_MAX_SEC': 100.0,
+    # 语音条版的时长上限。**只在这里配一次**：算力机按这个值截，
+    # 服务器不再截第二刀（以前 100 → 再截 90，白掉 10 秒还切在半句上）。
+    'COVER_VOICE_MAX_SEC': 90.0,
     'COVER_PITCH_MAX_TOLERANCE': 0.1,
 
     # ---------- 回复 / 限流 / 主动插话 ----------
@@ -1575,7 +1579,9 @@ DEFAULTS.update({
     'CTX_HISTORY': 150,
     'CTX_POST_RULES': 800,
     'CTX_ANCHOR': 200,
-    'CTX_TOOLS': 300,
+    # 2026-12-08：工具菜单成了**唯一**的工具入口（目录+标记映射+链接决策+@/表情），
+    # 300×1.5=450 会把尾部的决策行静默切掉。放到 460 → 上限 690。
+    'CTX_TOOLS': 460,
     'CTX_MULTITARGET': 120,
     'CTX_WHITE_MOON': 180,
     # 必须 ≥ expression+style+custom+rhythm+white_moon = 730，否则不变式自破

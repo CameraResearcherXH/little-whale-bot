@@ -34,6 +34,31 @@ def _provider(name: str):
     return _PROVIDERS.get(str(name))
 
 
+_BAD_NAME = r'[\\/:*?"<>|\r\n\t]+'
+
+
+def _safe_name(title: str, fallback: str = "cover") -> str:
+    """把歌名洗成能当文件名的样子（用户 2026-12-05：别再叫 out/cut）。"""
+    import re as _re
+    t = _re.sub(_BAD_NAME, " ", str(title or "")).strip()
+    t = _re.sub(r"\s+", " ", t)[:40].strip()
+    return t or fallback
+
+
+def _rename_cover(src, title: str, *, suffix: str = "") -> Path:
+    """复制一份到「歌名_cover[后缀].mp3」，发出去的文件名就是它。"""
+    p = Path(src)
+    name = f"{_safe_name(title)}_cover{suffix}{p.suffix or '.mp3'}"
+    out = p.parent / name
+    try:
+        if out.resolve() == p.resolve():
+            return p
+        out.write_bytes(p.read_bytes())
+        return out
+    except Exception:
+        return p
+
+
 def _duration_sec(path) -> float:
     """ffprobe 读时长；失败返回 0。"""
     try:
@@ -245,8 +270,15 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
         if not rvc:
             return "（复读需要 RVC，但没加载）", False
         try:
-            out, err = await rvc(
-                str(mp3), wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"))
+            # 2026-12-05：卡片音频是**带 BGM 的歌**，with_inst=True 走 rvc_mix
+            # （Demucs 分离 → RVC → 连伴奏一起混回来）。
+            # 以前固定 with_inst=False，用户听到的就是「只有人声、BGM 没了」。
+            out, err, _full = await rvc(
+                str(mp3), wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"),
+                with_inst=True,
+                deliver={"gid": str(task.get("gid") or ""),
+                         "uid": str(task.get("qq") or ""),
+                         "label": str(task.get("brief") or "")[:40]})
         except Exception as e:
             return f"（RVC 复读异常：{type(e).__name__}: {e}）", False
         if not out:
@@ -260,8 +292,11 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
         try:
             trim = _provider("trim")
             max_mb = tuning.f("COVER_VOICE_MAX_MB") or 1.0
-            max_sec = min(90.0, tuning.f("COVER_VOICE_MAX_SEC") or 90.0)
-            too_long = dur > 90.0
+            # 2026-12-05：**不要再 min(90)**。算力机已经按 tuning 的值截过一次，
+            # 这里再截一刀就是「100 → 90」，白掉 10 秒、还切在半句上。
+            # 服务器只在算力机没截（老版本 node.py）或文件超大时兜底。
+            max_sec = tuning.f("COVER_VOICE_MAX_SEC") or 90.0
+            too_long = dur > max_sec + 0.5
             need_trim = too_long or Path(final).stat().st_size / 1048576 > max_mb
             if trim and need_trim:
                 cut = d / "cut.mp3"
@@ -280,7 +315,7 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
             cut = d / "cut.mp3"
             rr = await asyncio.to_thread(
                 subprocess.run,
-                ["ffmpeg", "-y", "-i", str(final), "-t", "90",
+                ["ffmpeg", "-y", "-i", str(final), "-t", f"{max_sec:.0f}",
                  "-acodec", "libmp3lame", "-b:a", "64k", str(cut)],
                 capture_output=True, timeout=120)
             if rr.returncode == 0 and cut.exists() and cut.stat().st_size > 1024:
@@ -302,26 +337,57 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
                 final = mp3_final
         if not final.exists():
             return f"（RVC 成品不见了：{final}）", False
+        # 2026-12-05：文件名用「歌名_cover」，别再是 out_xxx / cut
+        _title = str(detail.get("title") or "").strip()
+        if _title:
+            final = _rename_cover(final, _title)
+            if _full:
+                _full = _rename_cover(_full, _title, suffix="_full")
+        # 「整首」到底多长，打出来别靠猜（用户 2026-12-05 反馈整首只有 90 秒）
+        try:
+            _v_dur = await asyncio.to_thread(_duration_sec, final)
+            _f_dur = await asyncio.to_thread(_duration_sec, _full) if _full else 0.0
+            _log(f"[MEDIA] 成品时长：语音版 {_v_dur:.1f}s"
+                 f"｜完整版 {_f_dur:.1f}s（{_full}）")
+            if _full and _f_dur <= _v_dur + 1.0:
+                _log("[MEDIA] 完整版不比语音版长 → 不登记整首")
+                _full = None
+        except Exception:
+            pass
         _log(f"[MEDIA] 卡片音频发送前：{final}（{final.stat().st_size} bytes）")
 
         from nonebot.adapters.onebot.v11 import MessageSegment
         ev = task.get("event")
         mid = str(task.get("mid") or "")
+        # 2026-12-05：算力机把「语音版 + 完整版」一起回传（output2），
+        # 这里登记「要整首」，用户回「要 / 整首」就把完整版发成文件。
+        _offer = False
+        try:
+            if _full and Path(_full).exists() and Path(_full).stat().st_size > 1024:
+                from plugins.song_cover import offer_full as _offer_full
+                _offer = _offer_full(
+                    ev, _full, title=str(task.get("title") or ""))
+        except Exception as e:
+            _log(f"[MEDIA] 登记整首失败: {type(e).__name__}: {e}")
         segs = []
         if mid.isdigit():
             segs.append(MessageSegment.reply(int(mid)))
         segs.append(MessageSegment.record(
             file=f"file://{os.path.abspath(str(final))}"))
-        if too_long:
-            _mins = int(dur // 60)
-            _secs = int(round(dur % 60))
-            _len = f"{_mins} 分 {_secs} 秒" if _mins else f"{_secs} 秒"
-            segs.append(MessageSegment.text(
-                f"这段有 {_len}，太长了，我先发一部分；要完整版再跟我说。"))
+        if too_long or _offer:
+            if too_long:
+                _mins = int(dur // 60)
+                _secs = int(round(dur % 60))
+                _len = f"{_mins} 分 {_secs} 秒" if _mins else f"{_secs} 秒"
+                segs.append(MessageSegment.text(
+                    f"这段有 {_len}，太长了，我先发一部分；要完整版再跟我说「要」。"))
+            else:
+                segs.append(MessageSegment.text(
+                    "整首挺长的，先发这一段；要完整的再跟我说「要」。"))
         try:
             await asyncio.wait_for(bot.send(ev, segs), timeout=30)
             _log(f"[MEDIA] 卡片音频已发送 #{mid}（{Path(final).name}）")
-            return "已经把卡片里的音频复读出来，并引用原卡片发出去了。", True
+            return "已经把这段音频用她的声音做出来，并引用原消息发出去了。", True
         except asyncio.TimeoutError:
             # NapCat 传语音偶尔会卡住；不能一直挂着不 wake。
             _log(f"[MEDIA] 卡片音频语音发送超时 #{mid}，改发文件")
@@ -350,8 +416,14 @@ async def _card_audio_repeat(info: dict, bot, task: dict) -> tuple:
 
 
 async def _forward_detail(info: dict, bot) -> str:
-    fid = str(info.get("forward_id") or info.get("file") or "")
+    fid = str(info.get("forward_id") or info.get("file")
+              or info.get("id") or "")
     if not fid or bot is None:
+        # 兜底：消息本身带预览文本（「转发的聊天记录，共 N 条…」）就先给她这些，
+        # 总比一句「拿不到」强 —— 真机 2026-12-06 她连着两次回「拆开是空的」。
+        _prev = str(info.get("text") or "").strip()
+        if _prev and "转发" in _prev:
+            return f"（只拿到预览，没展开全文）{_prev[:800]}"
         return "（转发内容拿不到）"
     try:
         res = await bot.get_forward_msg(id=fid) or {}
@@ -402,9 +474,13 @@ async def _voice_repeat(info: dict, bot, task: dict) -> tuple:
         rvc = _provider("rvc")
         if not rvc:
             return "（复读没加载：RVC 不可用）", False
-        out, err = await rvc(
+        # 语音复读 = 纯人声（with_inst=False）：不要凭空长出伴奏
+        out, err, _full = await rvc(
             str(src),
-            wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"))
+            wait_sec=tuning.f("MEDIA_REPEAT_WAIT_SEC"),
+            deliver={"gid": str(task.get("gid") or ""),
+                     "uid": str(task.get("qq") or ""),
+                     "label": str(task.get("brief") or "")[:40]})
         if not out:
             return f"（复读没成功：{err or '变声失败'}）", False
         # 太长的语音不整段发（怕 QQ 拒收 / 刷屏），截前一段
@@ -423,11 +499,22 @@ async def _voice_repeat(info: dict, bot, task: dict) -> tuple:
         from nonebot.adapters.onebot.v11 import MessageSegment
         ev = task.get("event")
         mid = str(task.get("mid") or "")
+        # 2026-12-05：语音太长时算力机会同时回「截断版 + 完整版」，
+        # 登记一下，用户回「要 / 整首」就把完整版发成文件。
+        _offer = False
+        try:
+            if _full and Path(_full).exists() and Path(_full).stat().st_size > 1024:
+                from plugins.song_cover import offer_full as _offer_full
+                _offer = _offer_full(ev, _full)
+        except Exception as e:
+            _log(f"[MEDIA] 登记整首失败: {type(e).__name__}: {e}")
         segs = []
         if mid.isdigit():
             segs.append(MessageSegment.reply(int(mid)))
         segs.append(MessageSegment.record(
             file=f"file://{os.path.abspath(str(final))}"))
+        if _offer:
+            segs.append(MessageSegment.text("有点长，先发一段；要完整的跟我说「要」。"))
         await bot.send(ev, segs)
         _log(f"[MEDIA] 语音复读已发送 #{mid}（{Path(final).name}）")
         return "已经用她的声音把那条语音复读出来，并引用原消息发出去了。", True

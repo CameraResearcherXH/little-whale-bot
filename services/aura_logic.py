@@ -1083,8 +1083,12 @@ _BARE_PROTO = re.compile(
 # `<sticker:吃瓜>` / `<voice>…</voice>` / `<reply:123>` / `<at:名字>` / `<poke/>`
 # 这些是**给发送层看的**标签，不是话。2026-11-27 真机（群 100000016 18:03）：
 # 她调 send(text="… |||<sticker:吃瓜>")，群里看到的就是这一整串原文。
-_STICKER_TAG_RE = re.compile(r"<\s*sticker\s*:\s*([^>]{1,20})\s*/?\s*>(?:\s*</\s*sticker\s*>)?",
-                             re.I)
+# 2026-12-05 真机：她写 `<sick:无语>`（想写 <sticker:无语>，手滑/截断），
+# 正则只认 sticker → 标签原样发到群里。这里把常见错拼都当表情标签。
+_STICKER_TAG_RE = re.compile(
+    r"<\s*(?:stickers?|stick|stiker|sick|stic)\s*:\s*([^>]{1,20})\s*/?\s*>"
+    r"(?:\s*</\s*(?:stickers?|sick)\s*>)?",
+    re.I)
 _VOICE_TAG_RE = re.compile(r"<\s*voice\s*>(.*?)<\s*/\s*voice\s*>", re.S | re.I)
 _MISC_TAG_RE = re.compile(r"<\s*(?:reply|at)\s*:[^>]{0,40}>|<\s*poke\s*/?\s*>", re.I)
 
@@ -1092,6 +1096,19 @@ _MISC_TAG_RE = re.compile(r"<\s*(?:reply|at)\s*:[^>]{0,40}>|<\s*poke\s*/?\s*>", 
 def extract_stickers(text: str) -> list:
     """取出文本里的 `<sticker:标签>`（给 send 工具决定要不要真发表情）。"""
     return [m.strip() for m in _STICKER_TAG_RE.findall(str(text or "")) if m.strip()]
+
+
+def at_markers_to_text(text: str) -> str:
+    """`[[AT|名字]]` → `@名字`（**给 send 工具用**）。
+
+    为什么需要：`parse_reply` 第②步会把 `[[AT|X]]` 转成 `<at:X>`，
+    但 `send(text=…)` 走的是 `clean_outgoing` —— 它把 `[[…]]` 一律当协议标记剥掉，
+    于是「[[AT|晓霜]] 老大让我问你…」发出去就变成「老大让我问你…」，人没被 @ 到。
+    2026-12-05 真机：20:05:50 日志 `剥掉协议标记后发送：[[AT|晓霜]] 老大让我问你…`。
+
+    先转成 `@名字`，后面 send 里那段「文字里的 @名字 → 真 at 段」就能接上。
+    """
+    return AT_REQ_RE.sub(lambda m: f"@{m.group(1)}", str(text or ""))
 
 
 def clean_outgoing(text: str) -> str:
@@ -1104,6 +1121,8 @@ def clean_outgoing(text: str) -> str:
     s = _VOICE_TAG_RE.sub(r"\1", s)        # <voice>说的话</voice> → 说的话
     s = _STICKER_TAG_RE.sub("", s)         # <sticker:吃瓜> → 空（表情由调用方发）
     s = _MISC_TAG_RE.sub("", s)            # <reply:123> / <at:某人> / <poke/>
+    # 兜底：任何 `<英文标签:内容>` 都不许外发（真机漏过 `<sick:无语>`）
+    s = re.sub(r"<\s*[a-z][a-z0-9_]{1,12}\s*:[^>\n]{0,30}>", "", s, flags=re.I)
     s = strip_protocol_residue(s)
     s = re.sub(r"\[{2,3}[^\]\n]*\]{2,3}", "", s)     # 剩下的 [[X|...]] / [[X]]
     s = _BARE_PROTO.sub("", s)                        # 裸标记：TOOLS|画图

@@ -135,20 +135,20 @@ def _depth(qq: str) -> float:
 
 
 def affinity_of(qq: str) -> float:
-    """读好感（顺手按 τ_eff 衰减）。τ_eff = 7d × 深度系数。"""
+    """读好感 —— 2026-12-05 起直接读**统一好感**（事件段 + 积累段，已含长周期回落）。
+
+    以前这里是 `decay_affinity(τ=7d×深度)`：读到就落盘折一次，
+    和 `profiles.get_affinity`（不衰减、不含积累段）给的是两个数。
+    现在衰减只在 `profiles._stored_affinity` 里做一次，这里不再另算。
+    """
     qq = str(qq or "").strip()
     if not qq.isdigit():
         return 0.0
     try:
         from . import profiles
-        tau = AFF_HL_D * _depth(qq)
-        return float(profiles.decay_affinity(qq, tau) or AFF_BASE)
+        return float(profiles.get_affinity(qq))
     except Exception:
-        try:
-            from . import profiles
-            return float(profiles.get_affinity(qq))
-        except Exception:
-            return 0.0
+        return 0.0
 
 
 def _neg_weight(affinity: float) -> float:

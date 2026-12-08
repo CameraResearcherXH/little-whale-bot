@@ -186,36 +186,34 @@ async def score(reply: str, user_text: str = "", *,
     if not _ENABLED:
         return {"ok": False, "why": "off"}
     short = len(re.sub(r"[\s，。！？!?；;、,.~～]", "", text)) <= 12
-    payload = {
-        "model": _MODEL,
-        "messages": [
-            {"role": "system", "content": _SYSTEM},
-            {"role": "user", "content": (
-                f"用户原话：{str(user_text or '')[:300]}\n"
-                f"鱼宝回复：{text}\n"
-                f"（回复字数：{len(text)}；short={short}）"
-            )},
-        ],
-        "temperature": 0,
-        "max_tokens": 260,
-    }
+    # 2026-12-08：以前这里**直连本地 Ollama**，节点没起（connection refused）时
+    # 整条打分静默失效，日志只有一句 debug。改走 aux_llm 的降级链：
+    # 本地 → API（BAGU_SCORE_FALLBACK，默认 deepseek）。
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(
-                timeout=httpx.Timeout(_TIMEOUT, connect=2.0),
-                trust_env=False) as client:
-            r = await client.post(_URL, json=payload,
-                                  headers={"Content-Type": "application/json"})
-            r.raise_for_status()
-            raw = (((r.json().get("choices") or [{}])[0]
-                    .get("message") or {}).get("content") or "")
+        from . import aux_llm
+        raw = await aux_llm.chat(
+            f"用户原话：{str(user_text or '')[:300]}\n"
+            f"鱼宝回复：{text}\n"
+            f"（回复字数：{len(text)}；short={short}）",
+            system=_SYSTEM, role="bagu",
+            max_tokens=260, temperature=0.0, timeout=_TIMEOUT,
+            session=str(session or ""))
+        if not raw:
+            return {"ok": False, "why": "no-model", "short": bool(short)}
         out = _parse(raw)
         out["short"] = bool(short)
         out["level"] = ("high" if out["score"] >= 70 else
                         "mid" if out["score"] >= 40 else "low")
         out["ok"] = True
         out["ms"] = round((time.monotonic() - t0) * 1000)
-        out["model"] = _MODEL
+        # 2026-12-08：本地节点挂了会走降级链，回显要写**真正打分的那家**，
+        # 否则日志里永远显示 qwen2.5:7b，看日志的人以为本地还在工作。
+        try:
+            from . import aux_llm as _ax
+            out["model"] = _ax.last("bagu") or _MODEL
+        except Exception:
+            out["model"] = _MODEL
         row = {
             "at": time.time(),
             "session": str(session or ""),

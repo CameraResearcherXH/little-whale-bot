@@ -136,6 +136,171 @@ llm_mod.register_tool(
 
 
 # ============================================================
+# 工具 3-5：群管理三件套（她现在是管理员了，用户 2026-12-05）
+# ============================================================
+# 为什么不让她走 napcat_call：那条路要先 napcat_help 查 API 名和参数，
+# 群里工具只挂 top-N，两个 meta 工具经常挤不进去 → 她就「不会禁言」。
+# 这里给三个固定入口，名字直白、参数就一个「谁」，排位自然靠前。
+async def _admin_call(api: str, args: dict, group_id=None) -> str:
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    if not bot or not ev:
+        return "现在没法操作 QQ（缺少会话信息）"
+    speaker = str(llm_mod.TOOL_CTX.get("speaker_qq")
+                  or getattr(ev, "user_id", "") or "")
+    # 2026-12-05：用户说「给我个头衔」时，模型会填 user="我"；
+    # 直接把这个词翻成说话人的 QQ，别让它去名册里找不到人。
+    _who = str((args or {}).get("user_id") or "").strip().lower()
+    if _who in ("我", "自己", "本人", "me", "myself", "俺", "咱"):
+        args = dict(args or {})
+        args["user_id"] = speaker
+    # 2026-12-07：私聊里让她「去把 100000016 的解了」——事件没有 group_id，
+    # 以前 ctx.group_id=None → set_group_ban 直接失败。这里允许显式传。
+    _gid = group_id or getattr(ev, "group_id", None)
+    return await NT.execute(
+        bot, api, args, requester=speaker,
+        ctx={"self_id": str(getattr(bot, "self_id", "") or ""),
+             "group_id": _gid,
+             "user_id": getattr(ev, "user_id", None),
+             "name": str(llm_mod.TOOL_CTX.get("speaker_name") or "")})
+
+
+async def _mute_member(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    try:
+        minutes = float(args.get("minutes") or 10)
+    except Exception:
+        minutes = 10.0
+    sec = int(max(1.0, minutes) * 60)
+    return await _admin_call("set_group_ban",
+                             {"user_id": who, "duration": sec},
+                             group_id=args.get("group_id"))
+
+
+async def _unmute_member(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    return await _admin_call("set_group_ban",
+                             {"user_id": who, "duration": 0},
+                             group_id=args.get("group_id"))
+
+
+async def _set_member_title(args: dict) -> str:
+    who = args.get("user") or args.get("user_id") or ""
+    title = str(args.get("title") or "")
+    out = await _admin_call("set_group_special_title",
+                            {"user_id": who, "special_title": title})
+    # 2026-12-05 真机：她回「头衔挂上了」，群友当场指出「群头衔只有群主能给」。
+    # QQ 的专属头衔**只有群主**能设，管理员调接口不报错但不生效 ——
+    # 所以这里查一次成员信息，按事实说话，别让她空口答应。
+    bot = llm_mod.TOOL_CTX.get("bot")
+    ev = llm_mod.TOOL_CTX.get("event")
+    try:
+        _gid = getattr(ev, "group_id", None)
+        _uid = str(who)
+        if _uid.strip().lower() in ("我", "自己", "本人", "me", "myself", "俺", "咱"):
+            _uid = str(getattr(ev, "user_id", "") or "")
+        if bot and _gid and _uid.isdigit():
+            info = await bot.call_api("get_group_member_info",
+                                      group_id=int(_gid),
+                                      user_id=int(_uid), no_cache=True)
+            got = str((info or {}).get("title")
+                      or (info or {}).get("special_title") or "")
+            if title and got == title:
+                return f"改好了：头衔「{title}」已生效。"
+            if title:
+                return (f"没改成（现在还是「{got or '无头衔'}」）。"
+                        f"QQ 的群头衔只有**群主**能设，管理员改不动；"
+                        f"要么让群主来改，要么我给他改群名片。")
+    except Exception as e:
+        logger.debug(f"[NAPCAT] 头衔复核失败: {type(e).__name__}: {e}")
+    return out
+
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "mute_member",
+            "description": (
+                "禁言群成员（她自己是管理员才禁得动）。"
+                "「闭嘴」「安静会儿」「禁言他 5 分钟」都走这个。"
+                "私聊里也能用，但必须带 group_id。"
+                "只发一句说明结果，别把调用参数说出来。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "禁谁：QQ 号或群名片/昵称"},
+                    "minutes": {"type": "number",
+                                "description": "禁多少分钟，默认 10；30 天=43200"},
+                    "group_id": {"type": "string",
+                                 "description": "在哪个群操作；私聊里必填，群里留空=当前群"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _mute_member,
+    scope=("group", "private"),
+)
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "unmute_member",
+            "description": (
+                "解除某人的禁言（duration=0）。"
+                "「把我解了」「解除禁言」直接调这个，不要只是口头答应。"
+                "私聊里也能用，但必须带 group_id。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "解谁：QQ 号或群名片/昵称；填「我」= 当前说话人"},
+                    "group_id": {"type": "string",
+                                 "description": "在哪个群操作；私聊里必填，群里留空=当前群"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _unmute_member,
+    scope=("group", "private"),
+)
+
+llm_mod.register_tool(
+    {
+        "type": "function",
+        "function": {
+            "name": "set_member_title",
+            "description": (
+                "给群成员设专属头衔（QQ 规定**只有群主**能设，管理员调了也不生效）。"
+                "「给我个头衔」「给他个『摸鱼王』头衔」都走这个；"
+                "user 填「我」= 刚才说话的人；留空 title = 取消头衔。"
+                "**用户要头衔时必须真的调这个**，别只在嘴上答应；"
+                "调用后按返回结果说，没成功就说没权限，别编。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "user": {"type": "string",
+                             "description": "给谁：QQ 号 / 群名片 / 「我」（= 说话的人）"},
+                    "title": {"type": "string",
+                              "description": "头衔文字，最多 6 个字左右；空=取消"},
+                },
+                "required": ["user"],
+            },
+        },
+    },
+    _set_member_title,
+    scope=("group",),
+)
+
+
+# ============================================================
 # /工具表 —— 看她手上有什么（仅主人）
 # ============================================================
 tool_table_cmd = on_command("工具表", priority=3, block=True)

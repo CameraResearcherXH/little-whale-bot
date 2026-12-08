@@ -183,6 +183,19 @@ def _pick(tag: str) -> tuple:
                 pick = sticker_lib.pick_by_fuzzy(tag)
                 if pick:
                     tried.append(f"{tag}→{pick.get('tag')}")
+            # ④ 语义兜底（2026-12-08）：上面全是「字面/硬编码关键词」，
+            #    「心里发酸」「被戳到」「麻了」这类说法一个都命中不了 → 静默不发。
+            #    交给 sticker_semantic：短语表 → 心情档位 → 2-gram 相似。
+            if not pick:
+                try:
+                    from services import sticker_semantic as _sem
+                    _t, _s = _sem.best(tag)
+                    if _t and _t != tag:
+                        pick = sticker_lib.pick_by_tag(_t)
+                        if pick:
+                            tried.append(f"{tag}→{_t}（语义 {_s:.2f}）")
+                except Exception as e:
+                    logger.debug(f"[STICKER] 语义匹配失败: {type(e).__name__}: {e}")
         return pick, tried
 
     # tag 为空 → 随便一张能发的（不是随便一条 index，否则会挑到坏数据）
@@ -249,6 +262,18 @@ async def send_sticker_by_tag(bot: Bot, event: MessageEvent, tag: str) -> bool:
     if not sticker_lib.index:
         logger.debug("[STICKER] 表情库空，跳过")
         return False
+
+    # 2026-12-08：库内没有这个标签时，先用**向量**找语义最近的（异步、带缓存）；
+    # 拿不到向量就原样交给 _pick（它会走短语表 + 2-gram）。
+    if tag and tag not in sticker_lib.tag_counts():
+        try:
+            from services import sticker_semantic as _sem
+            _t, _s = await _sem.best_async(tag)
+            if _t and _t != tag:
+                logger.debug(f"[STICKER] 语义路由 {tag!r} → {_t!r}（{_s:.2f}）")
+                tag = _t
+        except Exception as e:
+            logger.debug(f"[STICKER] 语义路由失败: {type(e).__name__}: {e}")
 
     pick, tried = _pick(tag)
     if not pick:

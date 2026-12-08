@@ -353,7 +353,10 @@ def _v3_now_block(intent: dict, summary: str = "", addressed: bool = False,
                   quote: str = "") -> str:
     """v3：把气氛 + 总结压成「现在大家在聊」，只留判断，不铺长段。"""
     d = intent or {}
-    lines = ["▍现在大家在聊"]
+    # 2026-12-08：这块原来叫「▍概要·当前」，和上面那条「▍概要」（长窗总结）
+    # 撞名 —— 同一份 prompt 里两个「概要」说的不是一回事，模型会混着用。
+    # 它其实是「这一句要什么 / 该不该接」的判读，改名。
+    lines = ["▍这一句的判读（要不要接、要什么）"]
     topic = str(d.get("topic") or "").strip()
     mood = str(d.get("mood") or "").strip()
     others = str(d.get("others") or "").strip()
@@ -382,7 +385,7 @@ def _v3_now_block(intent: dict, summary: str = "", addressed: bool = False,
     if summary:
         lines.append(f"· 这句在接：{summary[:80]}")
     lines.append(
-        "· 想确认具体是谁说的、事情怎么发生的：看「当前段」和「历史群聊」；"
+        "· 想确认具体是谁说的、事情怎么发生的：看「当前段」和「原话」；"
         "不够就 [[HISTORY|20]] 翻更久。别把话题安到错的人身上。")
     return "\n".join(lines)
 
@@ -401,8 +404,17 @@ def _v3_style(intent: dict) -> str:
     return "随口接一句"
 
 
+# 2026-12-08 真机（群 100000016「真的不要吗」）：她回「要什么呀，话说一半」。
+# 根因：「准备怎么回」里写着
+#   晗雨落刚说「（上面每一条都要照顾到；答不了就直说「这个我还真不知道」，别装没看见。）」
+# —— 那是 segments.py 自己拼在段尾的**规则**，被 `_v3_target_line` 当成对方原话取了。
+# 传进来的 text 是整个「当前段」（head + 消息行 + tail），最后一行永远是规则。
+_INSTR_LINE = re.compile(
+    r"^(（|【必须回应|·|⚠️|带「|带⭐|\*\*|这一轮|号写错|引用了|「引用)")
+
+
 def _v3_target_line(text: str) -> str:
-    """抠出当前这条真正在回的那句：优先引用锚点，其次最后一行正文。"""
+    """抠出当前这条真正在回的那句：优先引用锚点，其次最后一条**消息行**。"""
     try:
         from .context.anchor import quote_candidate
         qc = quote_candidate(text)
@@ -411,6 +423,8 @@ def _v3_target_line(text: str) -> str:
     except Exception:
         pass
     ls = [x.strip() for x in str(text or "").splitlines() if x.strip()]
+    # 去掉段尾那段规则/提示（我们自己的话，不是任何群友说的）
+    ls = [x for x in ls if not _INSTR_LINE.match(x)]
     if not ls:
         return ""
     s = ls[-1]
@@ -421,7 +435,8 @@ def _v3_target_line(text: str) -> str:
 
 
 def _v3_brief(*, state: str, profile: str, call: str, intent: dict,
-               summary: str, target_name: str, text: str) -> str:
+               summary: str, target_name: str, text: str,
+               addr: str = "") -> str:
     """v3：把状态/档案/称呼/风格写成一段「准备怎么回」。"""
     st = str(state or "")
     pf = str(profile or "")
@@ -474,16 +489,43 @@ def _v3_brief(*, state: str, profile: str, call: str, intent: dict,
             s2 += f"{tname}引用候选是「{tline}」；结合正文决定先回哪条；"
         else:
             s2 += f"{tname}刚说「{tline}」；"
+            # 2026-12-08 真机：「真的不要吗」→ 她回「要什么呀，话说一半」。
+            # 短句没头没尾时，明确告诉她去上面几条里找它在接什么，
+            # 而不是反过来问对方「你要什么」。
+            # 数长度前先去掉 @某人(号) —— 「真的不要吗 @大肥鱼(100000010)」
+            # 实际只有 5 个字，不去掉会被当成 20 字的长句。
+            _core = re.sub(r"@\S+", "", tline)
+            if len(re.sub(r"\s", "", _core)) <= 10:
+                s2 += ("这句很短、没头没尾 → **先看上面最近 2~3 条它在接什么**，"
+                       "接着那件事回，别反问「你要什么」。")
     if relation:
         s2 += f"我和{tname}是{relation}。"
     else:
         s2 += f"我和{tname}还算熟。"
+    # 2026-12-08 真机：来当新娘 @余念安「帮抽一张塔罗牌」，系统判定「不是你」，
+    # 但她照样当成在叫自己，还 @ 了来当新娘、把大安安的牌安错人。
+    # 收件人明确是别人时，必须在这一段里说破 —— 只写在「人称」块里她读不到。
+    if addr and "不是你" in addr:
+        _to = re.search(r"→\s*([^（(，,。]{1,12})", addr)
+        _who = _to.group(1).strip() if _to else "别人"
+        s2 += (f"⚠️ 但这条**不是对你说的**，是{tname}对{_who}说的 → "
+               f"别当成在叫你；真要插一句，别用「你」，也别 @ 错人。")
     lines.append(s2)
 
     lines.append("根据「之前大家在聊」「现在大家在聊」，以及对方刚说的话——")
     lines.append("我要不要去找下记忆和图书馆，查下搜索引擎，要不要用工具，"
                  "要不要翻人物关系档案？要不要翻翻历史消息（[[HISTORY|20]]）？")
     lines.append("是查一下参考，还是直接回复呢？如果要查，就拿到结果再回；不查就直接回。")
+    # 2026-12-08 用户：「图 / 视频 / 转发卡片 / 链接卡片，能看则看，
+    # 需要下载就下载到本地看，这本来也属于一轮工具轮。」
+    _t = str(text or "")
+    _has_media = any(k in _t for k in (
+        "[图片", "[图]", "[视频", "图片消息", "视频消息", "卡片", "转发",
+        "b23.tv", "douyin", "http://", "https://"))
+    if _has_media:
+        lines.append(
+            f"这条带了图/视频/卡片/链接：先取到内容再回（图 → look_image；"
+            f"视频 → video_summary；链接 → open_link），别凭标题或封面猜。")
     lines.append(f"我想用「{_v3_style(intent)}」的方式回{tname}。")
     return "\n".join(lines)
 
@@ -539,6 +581,11 @@ async def build(
     # 2026-12-04：她准备回谁。默认退回最后说话人；聊天层会传 reply_target。
     _target_qq = str(reply_target_qq or speaker_qq or "").strip()
     _target_name = str(reply_target_name or speaker_name or "").strip()
+    # 2026-12-08 真机：同一个人在群里有两个名字 —— 群聊现场写「来当新娘」，
+    # 「准备怎么回」写「林穗岁」（档案昵称），模型以为是两个人，@ 也 @ 串。
+    # 回复对象 == 说话人时，一律用说话人那条消息上的名字（群名片）。
+    if speaker_name and _target_qq and str(_target_qq) == str(speaker_qq or ""):
+        _target_name = str(speaker_name).strip()
     _brief_state = ""
     _brief_profile = ""
     _brief_call = ""
@@ -618,7 +665,7 @@ async def build(
             _lb = str(_m.get("label") or "").strip()
             _body = f"· 心情值 {_v:+.0f}（-100~100，只影响语气浓淡）"
             if _lb:
-                _body += f"\n· 她自己写的感觉：{_lb}"
+                _body += f"\n· 我自己写的感觉：{_lb}"
         _body = ctx_budget.observe("state", _body, source=session_key)
         _brief_state = _body[:460]
         if not PROMPT_V3:
@@ -1197,6 +1244,19 @@ async def build(
                                  addressed=bool(addressed), quote=_quote)
             if _now:
                 blocks.append(_now)
+            # 这条到底是不是对她说的（收件人行）：准备怎么回要用它
+            _addr = ""
+            if gid:
+                try:
+                    from . import identity as _idt
+                    from . import group_scene as _gs
+                    _addr = _gs.addressee_line(str(gid), _idt.canonical()) or ""
+                except Exception:
+                    _addr = ""
+                # 现场里的「最后一条」可能已经比这一轮新了（别人插了话）→
+                # 说话人对不上就不用，别把别人的收件人安到这条上。
+                if _addr and speaker_name and str(speaker_name) not in _addr:
+                    _addr = ""
             _brief = _v3_brief(
                 state=_brief_state,
                 profile=_brief_profile,
@@ -1205,6 +1265,7 @@ async def build(
                 summary=_brief_summary,
                 target_name=_target_name,
                 text=text,
+                addr=_addr,
             )
             if _brief:
                 blocks.append(_brief)

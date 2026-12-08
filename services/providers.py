@@ -60,6 +60,12 @@ ROLES = {
     # 视觉备用 provider：主 provider 额度用尽/限流时自动换这家（默认 glm）。
     # 只配 `VISION_FALLBACK_PROVIDER/_MODEL/_BASE_URL/_API_KEY`，不影响主视觉。
     "vision_fallback": ("VISION_FALLBACK", "glm"),
+    # ---------- 辅助小模型 / 向量（2026-12-08）----------
+    # 这些角色**故意不吃 LLM_PROVIDER 全局默认**：它们的首选是本地 Ollama，
+    # 本地挂了才走 API。见 NO_GLOBAL_DEFAULT。
+    "aux": ("AUX", "local"),          # 通用辅助（归类 / 摘要 / 短判断）
+    "bagu": ("BAGU_SCORE", "local"),  # 八股打分
+    "embed": ("EMBED", "local"),      # 向量
     "expression": ("EXPRESSION", "deepseek"),
     "conv_state": ("CONV_STATE", "deepseek"),
     "profile": ("PROFILE", "deepseek"),
@@ -98,6 +104,32 @@ BUILTIN = {
         "key_envs": ("LLM_API_KEY",),
         "model": "deepseek-chat",
     },
+    # 本地 Ollama（OpenAI 兼容）。2026-12-08 真机：容器里 127.0.0.1:11434
+    # 是 **connection refused** —— 节点没开。所以它只能当首选、不能当唯一。
+    "local": {
+        "base_url": "http://127.0.0.1:11434/v1",
+        "key_envs": ("LOCAL_LLM_API_KEY",),
+        "model": "qwen2.5:7b",
+    },
+    # 阿里云百炼（DashScope）：目前**唯一确认能用的 embedding**。
+    "dashscope": {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "key_envs": ("DASHSCOPE_API_KEY",),
+        "model": "text-embedding-v3",
+    },
+}
+
+# 这些角色不吃 `LLM_PROVIDER` 全局默认：没显式配就用自己的默认（本地）。
+NO_GLOBAL_DEFAULT = {"aux", "bagu", "embed"}
+
+# 首选挂了往哪退（`<ROLE>_FALLBACK` 可覆盖）。
+DEFAULT_FALLBACK = {
+    # 2026-12-08 用户：「那就降级成现在用的角色扮演模型来做打分吧。」
+    # `roleplay` 是特殊值：直接复用主对话那家 provider + 模型，
+    # 不额外配 key（省钱、也不用再维护第二个端点）。
+    "aux": "roleplay",
+    "bagu": "roleplay",
+    "embed": "dashscope",
 }
 
 # 各 provider 单次输出上限（超过会被 API 拒绝 / 截断）。
@@ -149,6 +181,8 @@ def provider_of(role: str) -> str:
         # 默认值为空 = 该角色默认关闭（如 vision_second），
         # 不能拿 LLM_PROVIDER 兜底，否则用户配了主模型就被动多调一家视觉。
         return ""
+    if role in NO_GLOBAL_DEFAULT:
+        return default.lower()
     return (_env("LLM_PROVIDER") or default).lower()
 
 
@@ -248,10 +282,18 @@ def resolve(role: str) -> dict:
         return dict(out)
     sp = spec(name)
 
-    base = (_env(f"{prefix}_BASE_URL")
-            or (sp.get("base_url") or "").rstrip("/")
-            or _env("LLM_BASE_URL")
-            or BUILTIN["custom"]["base_url"])
+    base = _env(f"{prefix}_BASE_URL")
+    if not base and name == "local":
+        # 本地端点历史变量名是 LOCAL_LLM_URL（不带 /v1 的话补上）
+        base = _env("LOCAL_LLM_URL") or _env("AUX_BASE_URL")
+    if not base:
+        base = (sp.get("base_url") or "").rstrip("/")
+    if not base:
+        base = _env("LLM_BASE_URL") or BUILTIN["custom"]["base_url"]
+    if name == "local" and base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    if name == "local" and base and not base.rstrip("/").endswith("/v1"):
+        base = base.rstrip("/") + "/v1"
     key = _env(f"{prefix}_API_KEY")
     if not key:
         for k in sp.get("key_envs") or ():
@@ -275,6 +317,59 @@ def resolve(role: str) -> dict:
     }
     _CACHE[role] = out
     return dict(out)
+
+
+def chain(role: str) -> list:
+    """这个角色的**降级链**：[首选, 备选…]。
+
+    2026-12-08 用户：「可能是 node 没开。我们可以写一套降级逻辑。」
+    `<ROLE>_FALLBACK` 用逗号分隔 provider 名，例如：
+        AUX_FALLBACK=deepseek          （本地挂了 → DeepSeek API）
+        EMBED_FALLBACK=dashscope       （本地 bge-m3 挂了 → 百炼）
+    `<ROLE>_FALLBACK_MODEL` 可选，统一覆盖备选的模型名。
+    """
+    role = str(role or "").strip().lower()
+    prefix, _ = ROLES.get(role, (role.upper(), "deepseek"))
+    out = []
+    first = resolve(role)
+    if first.get("provider") and first.get("base_url"):
+        out.append(first)
+    # 默认降级目标：辅助模型 → DeepSeek API；向量 → 百炼（唯一确认能用的 embedding）。
+    # 用户用 `<ROLE>_FALLBACK` 或 `AUX_FALLBACK` 可以整条覆盖（逗号分隔多家）。
+    raw = (_env(f"{prefix}_FALLBACK") or _env("AUX_FALLBACK")
+           or DEFAULT_FALLBACK.get(role, ""))
+    fb_model = _env(f"{prefix}_FALLBACK_MODEL")
+    for name in [x.strip().lower() for x in raw.split(",") if x.strip()]:
+        if name == "roleplay":
+            # 复用主对话 provider（jieshu / deepseek / …），不重复配 key
+            rp = resolve("roleplay")
+            if (rp.get("provider") and rp.get("base_url") and rp.get("api_key")
+                    and not any(x["provider"] == rp["provider"] for x in out)):
+                out.append(rp)
+            continue
+        if any(x["provider"] == name for x in out):
+            continue
+        sp = spec(name)
+        base = (_env(f"PROVIDER_{name.upper().replace('-', '_')}_BASE_URL")
+                or (sp.get("base_url") or "").rstrip("/"))
+        key = ""
+        for k in (sp.get("key_envs") or ()):
+            if _env(k):
+                key = _env(k)
+                break
+        if not key:
+            key = _env("LLM_API_KEY")
+        if not base or not key:
+            continue
+        out.append({
+            "provider": name,
+            "base_url": base,
+            "api_key": key,
+            "model": fb_model or sp.get("model") or "deepseek-chat",
+            "max_tokens": output_limit(role),
+            "max_tokens_field": token_field(name, fb_model or sp.get("model") or ""),
+        })
+    return out
 
 
 def chat_url(role: str) -> str:

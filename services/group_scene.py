@@ -139,6 +139,79 @@ def _to_is_bot(m: dict, bot_qq: str = "") -> bool:
     return _is_bot_qq((m or {}).get("to_qq"), bot_qq)
 
 
+def _bigrams(text: str) -> set:
+    """粗粒度「话题关联」：只留中文/字母/数字，取 2-gram 集合。"""
+    t = re.sub(r"[^\u4e00-\u9fa5a-zA-Z0-9]", "", str(text or ""))
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def _topic_person(body: str, recent, speaker: str) -> str:
+    """本句跟前面哪条最相关 → 那条的说话人（关联度不够就返回空）。
+
+    用户 2026-12-07：「看本句话理解与前面内容的关联度来决定你是哪个人，
+    如果前两条都无法判断就不确定，不要无脑上一句。」
+    """
+    b = _bigrams(body)
+    if len(b) < 2:
+        return ""
+    best, best_score = "", 0.0
+    for sp, _to, txt in list(recent or ())[-3:]:
+        if not sp or sp == speaker:
+            continue
+        o = _bigrams(txt)
+        if len(o) < 2:
+            continue
+        inter = len(b & o)
+        if inter < 2:                      # 至少两个词块重合才算相关
+            continue
+        score = inter / max(1, min(len(b), len(o)))
+        if score > best_score:
+            best_score, best = score, sp
+    return best if best_score >= 0.30 else ""
+
+
+def _bind_tag(*, is_bot: bool, to: str, body: str, speaker: str = "",
+              recent=None, speaker_last_to: str = "", bot_last_to: str = "",
+              names=(), bot_qq: str = "") -> str:
+    """给每一行标「这一行的『你』到底是谁」。
+
+    2026-12-07 用户的 X/Y 模型：
+      · 她自己说的：行首写「我」，句里「我」就是她；「你」= 她接的那个人。
+      · 谁 → 某人：x(你) = 那个某人；y(我) = 行首的谁（行首已写明，不用标）。
+      · 谁 → 大家：x(你) 按顺序找 —— ① 本句点了谁的名 ② 本句跟前面哪条最相关
+        ③ 这个说话人上次在跟谁说话 ④ 她上次在跟谁说话 ⑤ 都不行 → 不确定。
+        **绝不无脑套上一句。**
+    只在正文真出现「你」时才标，省 token。
+    """
+    if "你" not in body:
+        return ""
+    # 收件人是明确的人 → 「你」就是他
+    if to and "不确定" not in to and to != "大家":
+        if to == "你":
+            return ""          # 别人对她说，「你」就是她，不用标
+        return f"〔你={to}〕"
+    _m = re.search(r"可能回\s*([^）)]+)", to or "")
+    if _m:
+        return f"〔你≈{_m.group(1).strip()}〕"
+
+    # ① 本句正文里点了名（点名 = 最强的关联信号）
+    for nm in (names or ()):
+        nm = str(nm or "").strip()
+        if nm and nm != speaker and nm != "你" and nm in body:
+            return f"〔你={nm}〕"
+    # ② 跟前面某条话题重合 → 那条的说话人
+    _tp = _topic_person(body, recent, speaker)
+    if _tp:
+        return f"〔你≈{_tp}〕"
+    # ③ 这个说话人上次明确在跟谁说话
+    if speaker_last_to:
+        return f"〔你≈{speaker_last_to}〕"
+    # ④ 她上次在跟谁说话
+    if bot_last_to:
+        return f"〔你≈{bot_last_to}〕"
+    return "〔你=不确定〕"
+
+
 def _now() -> float:
     return time.time()
 
@@ -153,7 +226,16 @@ def _topic_text(text: str) -> str:
     s = str(text or "")
     # 引用块（〔引用 xxx 的消息…〕）不是话题本身，留着只会把「〔引用 大肥鱼」当话题
     s = re.sub(r"〔[^〕]{0,160}〕", " ", s)
+    # 整行是媒体（[图片#id] 内容：…）→ 图是话题的载体，不是话题本身。
+    # ⚠️ 必须在去掉占位符**之前**判断，否则剥完只剩「内容：…」就认不出来了。
+    if re.match(r"^\s*\[?(图片|视频|表情|图|语音)", s):
+        return ""
     s = _TOPIC_PLACEHOLDER_RE.sub(" ", s)
+    # 2026-12-08：图片行现在带着识图内容（「[图片#id] 内容：…」），
+    # 拿它当话题会变成「话题：内容：[NSFW] 五位动漫…」—— 图是话题的载体，
+    # 不是话题本身。整行是媒体就返回空，让调用方往前找一条有字的。
+    if re.match(r"^\[?(图片|视频|表情|图)", s.strip()):
+        return ""
     s = re.sub(r"\s+", " ", s).strip()
     return s[:24]
 
@@ -464,6 +546,69 @@ def _vocative(text: str, names: dict) -> tuple:
     return "", ""
 
 
+def _related_person(gid: str, qq: str, text: str, bot_qq: str = "") -> dict:
+    """「他说的这个『你』是谁」——按用户 2026-12-07 定的顺序找：
+
+      ① 本句跟前面哪条最相关（2-gram 重合）→ 那条的说话人
+      ② 这个说话人上次明确在跟谁说话 → 那个人
+      ③ 她上次在跟谁说话（她最后一条回复前面的那个人）
+      ④ 都没有 → 返回 {}（调用方不认定收件人，不许无脑上一句）
+    """
+    try:
+        rows = recent_messages(gid, 10)
+    except Exception:
+        return {}
+    rows = [r for r in rows if str(r.get("text") or "").strip()]
+    if not rows:
+        return {}
+    me = str(qq or "")
+    others = [r for r in rows if not r.get("is_bot") and str(r.get("qq") or "") != me]
+
+    # ① 话题关联
+    b = _bigrams(text)
+    if len(b) >= 2:
+        best, best_sc = None, 0.0
+        for r in others[-4:]:
+            o = _bigrams(r.get("text") or "")
+            if len(o) < 2:
+                continue
+            inter = len(b & o)
+            if inter < 2:
+                continue
+            sc = inter / max(1, min(len(b), len(o)))
+            if sc > best_sc:
+                best_sc, best = sc, r
+        if best is not None and best_sc >= 0.30:
+            return {"to_qq": str(best.get("qq") or ""),
+                    "to_name": str(best.get("name") or ""),
+                    "to_kind": "person", "to_conf": ADDR_YOU,
+                    "to_reason": "topic"}
+
+    # ② 这个说话人上次明确在跟谁说话
+    for r in reversed(rows):
+        if r.get("is_bot") or str(r.get("qq") or "") != me:
+            continue
+        if str(r.get("to_kind") or "") == "person" and r.get("to_name"):
+            return {"to_qq": str(r.get("to_qq") or ""),
+                    "to_name": str(r.get("to_name") or ""),
+                    "to_kind": "person", "to_conf": ADDR_YOU,
+                    "to_reason": "recent_mention"}
+
+    # ③ 她上次在跟谁说话 = 她最后一条消息前面那条的说话人
+    for i in range(len(rows) - 1, 0, -1):
+        if not rows[i].get("is_bot"):
+            continue
+        j = i - 1
+        while j >= 0 and rows[j].get("is_bot"):
+            j -= 1
+        if j >= 0 and rows[j].get("name"):
+            return {"to_qq": str(rows[j].get("qq") or ""),
+                    "to_name": str(rows[j].get("name") or ""),
+                    "to_kind": "person", "to_conf": ADDR_YOU,
+                    "to_reason": "bot_partner"}
+    return {}
+
+
 def _infer_addressee(gid: str, qq: str, text: str, prev: dict,
                      nmap: dict, explicit_qq: str = "",
                      explicit_reason: str = "", bot_qq: str = "",
@@ -537,12 +682,13 @@ def _infer_addressee(gid: str, qq: str, text: str, prev: dict,
             gap = 999
         if gap <= 120:
             prev_text = str(prev.get("text") or "")
-            # 这句直接用了「你」（不是「你们/你俩」）→ 大概率在回上一句的人
+            # 2026-12-07 用户：「不要无脑上一句」。
+            # 用了「你」不等于在回上一句的人 —— 先按关联度/历史对话找，
+            # 找不到就不认定收件人（落到 group/none），别硬塞一个。
             if ("你" in text and "你们" not in text and "你俩" not in text):
-                return {"to_qq": str(prev.get("qq") or ""),
-                        "to_name": str(prev.get("name") or ""),
-                        "to_kind": "person", "to_conf": ADDR_YOU,
-                        "to_reason": "second_person"}
+                _hit = _related_person(gid, qq, text, bot_qq)
+                if _hit:
+                    return _hit
             # 上一句在提问 → 这句大概率是回答
             if _is_question(prev_text) and not _is_question(text):
                 return {"to_qq": str(prev.get("qq") or ""),
@@ -623,7 +769,8 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
             to_reason: str = "", reply_mid: str = "", is_bot: bool = False,
             bot_qq: str = "", names=None, ts: float = 0,
             no_audit: bool = False, quote_qq: str = "",
-            quote_name: str = "", quote_text: str = "") -> dict:
+            quote_name: str = "", quote_text: str = "",
+            vision: str = "") -> dict:
     """
     记一条群消息，返回它的元信息：
       {thread_id, topic, to_qq, to_name, participants}
@@ -768,13 +915,20 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
                     # 否则紧挨着谁说话就变成 0.85 确定，审核也就没机会纠错了。
                     _core = [r for r in reasons if r != "last"]
                     _score = score - (0.5 if "last" in reasons else 0.0)
-                    inf = {
-                        "to_qq": str(prev.get("qq") or ""),
-                        "to_name": str(prev.get("name") or ""),
-                        "to_kind": "person",
-                        "to_conf": min(0.85, 0.3 + max(0.0, _score) * 0.5),
-                        "to_reason": "+".join(_core) or "last",
-                    }
+                    # 2026-12-07 用户：「你」只是第二人称，不等于在回上一句的人。
+                    # 光靠 second_person 撑着 → 按关联度/历史对话找，找不到就不认收件人。
+                    if _core and set(_core) <= {"second_person"}:
+                        _hit = _related_person(gid, qq, text, bot_qq)
+                        inf = _hit or {"to_qq": "", "to_name": "", "to_kind": "group",
+                                       "to_conf": 0.3, "to_reason": "second_person"}
+                    else:
+                        inf = {
+                            "to_qq": str(prev.get("qq") or ""),
+                            "to_name": str(prev.get("name") or ""),
+                            "to_kind": "person",
+                            "to_conf": min(0.85, 0.3 + max(0.0, _score) * 0.5),
+                            "to_reason": "+".join(_core) or "last",
+                        }
             else:
                 # ③ 没有任何接话信号 → 按字面重合度找线程；找不到就新开
                 t = _best_thread_by_topic(gid, text)
@@ -842,6 +996,9 @@ def observe(gid: str, *, mid: str = "", qq: str = "", name: str = "",
         "qq": qq,
         "name": name,
         "text": text[:120],
+        # 图片/视频的识图结果（可为空）。现场渲染时用它把「[图片]」补成
+        # 「[图片] 内容：…」，否则她只看到三个字，等于图没看过。
+        "vision": str(vision or "")[:200],
         "to_qq": to_qq,
         "to_name": to_name,
         "to_kind": to_kind,
@@ -1029,13 +1186,20 @@ def summary_stale(gid: str, ttl: float = 180.0) -> bool:
     return False
 
 
+# 纯媒体占位符（和 dialogue_log._MEDIA_ONLY 同口径）
+_MEDIA_ONLY = ("[图片]", "[视频]", "[表情]", "[语音]", "[图]", "")
+
+
 def _ago(ts: float) -> str:
-    d = max(0.0, _now() - float(ts or 0))
-    if d < 60:
-        return f"{int(d)}秒前"
-    if d < 3600:
-        return f"{int(d / 60)}分钟前"
-    return f"{int(d / 3600)}小时前"
+    """2026-12-08 用户：「3分钟前 改成具体时间，比如几点几分」。
+
+    相对时间对模型没用（它不知道现在几点、也算不清先后），
+    具体时刻才能和「现在时间」对齐着看谁先说谁后说。
+    """
+    try:
+        return time.strftime("%H:%M", time.localtime(float(ts or 0)))
+    except Exception:
+        return ""
 
 
 def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
@@ -1062,6 +1226,26 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
     names = [str(x) for x in (my_names or []) if str(x).strip()]
 
     threads = sorted(_active(gid, window), key=lambda x: x.get("last") or 0, reverse=True)
+    # 2026-12-08：只给「她关注/处理过的」媒体补内容（用户原话：不是每张图都要带）。
+    # 关注范围由 media_focus 登记：look_image / vision_source 明确看的那条、
+    # video_understand / open_link 处理的当前这条。其余图仍只显示占位符。
+    _focus: set = set()
+    _vis_map: dict = {}
+    try:
+        from . import media_focus as _mf
+        _focus = _mf.mids(f"group_{gid}")
+    except Exception:
+        _focus = set()
+    if _focus:
+        try:
+            from . import dialogue_log as _dl
+            _mids = [str(_m.get("mid") or "")
+                     for _t in threads[:max_threads]
+                     for _m in (_t.get("msgs") or [])
+                     if str(_m.get("mid") or "") in _focus]
+            _vis_map = _dl.vision_map(_mids) if _mids else {}
+        except Exception:
+            _vis_map = {}
     out_threads = []
     to_bot = []
     _n_lines = max(3, int(lines or SCENE_WINDOW))
@@ -1070,10 +1254,16 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
         lines = []
         # 最新那条线程给足 20 句（她要判的就是这条）；其它线程 4 句够看个上下文
         _take = _n_lines if _ti == 0 else min(4, _n_lines)
+        _last_person_to = ""
+        _prev_speaker = ""
+        _recent = []
+        _last_to_of = {}
+        _bot_partner = ""
+        _names = [str(x) for x in (t.get("participants") or {}).values() if x]
         for m in (t.get("msgs") or [])[-_take:]:
             who = render_name(m.get("name") or m.get("qq") or "?")
             if m.get("is_bot"):
-                who = "你"
+                who = "我"      # 2026-12-07：和 history_lines 统一，她自己一律「我」
             to = render_name(m.get("to_name"))
             kind = str(m.get("to_kind") or "")
             try:
@@ -1092,12 +1282,56 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
             else:
                 to = ""
             arrow = f" → {to}" if to else " → 大家"
+            _mid = str(m.get("mid") or "")
             body = str(m.get("text") or "").strip()
+            _is_media = body.startswith(("[图片", "[视频", "[表情", "[图"))
+            # 从对话日志补现场时 mid 是合成的（log-…），**真实消息号只在文本里**
+            # （`[图片#9620302]`）。两个都认，否则关注登记永远对不上。
+            _mtag = re.match(r"^\[(?:图片|视频|图|表情)#(\d+)\]", body)
+            _real_mid = _mtag.group(1) if _mtag else ""
+            _focused = _mid in _focus or bool(_real_mid and _real_mid in _focus)
+            if _is_media and " 内容：" in body and not _focused:
+                # 从日志补现场时 text 已经是「[图片#mid] 内容：…」，
+                # 但这条她没看过 → 剥掉内容，只留占位符。
+                body = body.split(" 内容：")[0]
+            elif _focused:
+                if body in _MEDIA_ONLY:
+                    _v = (_vis_map.get(_real_mid) or _vis_map.get(_mid)
+                          or str(m.get("vision") or "")).strip()
+                    if _v:
+                        body = f"{body} 内容：{_v[:20]}"
+                elif "内容：" in body:
+                    # 已有内容（日志带出来的，最长 120 字）→ 统一截到 20 字
+                    _head, _c = body.split("内容：", 1)
+                    body = f"{_head}内容：{_c.strip()[:20]}"
             if body:
                 # 2026-12-02 真机：15 分钟前的「发烧」被当成「他刚说」，
                 # 于是她对着戳一戳回「发烧了还手这么勤快」。每条带上相对时间，
                 # 模型才能看出哪些是旧话题。
-                lines.append(f"  [{_ago(m.get('ts') or 0)}] {who}{arrow}：{body[:70]}")
+                _tag = _bind_tag(
+                    is_bot=bool(m.get("is_bot")), to=to, body=body,
+                    speaker=("我" if m.get("is_bot") else who),
+                    recent=_recent, names=_names,
+                    speaker_last_to=(_prev_speaker if m.get("is_bot")
+                                     else _last_to_of.get(who, "")),
+                    bot_last_to=_bot_partner, bot_qq=bot_qq)
+                lines.append(
+                    f"  [{_ago(m.get('ts') or 0)}] {who}{arrow}：{body[:70]}{_tag}")
+                # 记住最近一个「人对人」的收件人，给后面 → 大家 的「你」兜底
+                if (not m.get("is_bot") and to and to != "大家"
+                        and "不确定" not in to and to != "你"):
+                    _last_person_to = to
+                _recent.append(("我" if m.get("is_bot") else who, to, body))
+                if m.get("is_bot"):
+                    if _prev_speaker:
+                        _bot_partner = _prev_speaker
+                if not m.get("is_bot"):
+                    _prev_speaker = who
+                    if who and who not in _names:
+                        _names.append(who)
+                    if (to and to not in ("大家", "你")
+                            and "不确定" not in to):
+                        _last_to_of[who] = to
             if _to_is_bot(m, bot_qq) or (
                 not m.get("is_bot") and any(n and n in body for n in names)
             ):
@@ -1113,7 +1347,10 @@ def snapshot(gid: str, *, bot_qq: str = "", my_names=None,
             _t_age = float(t.get("last") or 0) - float(t.get("topic_ts") or 0)
         except Exception:
             _t_age = 0.0
-        if _topic and _t_age >= TOPIC_TTL:
+        # 话题为空（整条线只有图/视频）也要往前找一条有字的，
+        # 否则卡片上会显示「（没说话）」。
+        if (not _topic or _topic in ("（没说话）", "（不明）")
+                or _t_age >= TOPIC_TTL):
             _fresh = ""
             for _m in reversed(t.get("msgs") or []):
                 if not _m.get("is_bot"):
@@ -1167,7 +1404,11 @@ def format_block(snap: dict, *, limit_threads: int = 3) -> str:
     lines = ["▍群聊现场（谁在跟谁说话）"]
     for i, t in enumerate(threads, 1):
         who = "、".join(t.get("participants") or [])[:30] or "?"
-        lines.append(f"【线程{i}｜{t.get('ago')}｜{who}】话题：{t.get('topic') or '（不明）'}")
+        _tp = str(t.get("topic") or "").strip()
+        # 老数据里可能存着「内容：…」（图片识图文本被当成话题），别直接展示
+        if _tp.startswith(("内容：", "[图片", "[视频", "[图")):
+            _tp = "（图/视频）"
+        lines.append(f"【线程{i}｜{t.get('ago')}｜{who}】话题：{_tp or '（不明）'}")
         lines.extend(t.get("lines") or [])
     prev = snap.get("prev") or {}
     if prev:
@@ -1589,12 +1830,27 @@ def history_lines(gid: str, n: int = 8, *, width: int = 160,
     except Exception:
         return []
     out = []
+    _prev_speaker = ""
+    _last_person_to = ""
+    _recent = []          # [(说话人, 收件人, 正文)] 最近几条，算话题关联用
+    _last_to_of = {}      # 每个人上次明确在跟谁说话
+    _bot_partner = ""     # 她上次说话时对着的人
+    _names = []           # 本段出现过的名字，用来判「点名」
     for m in rows:
         txt = re.sub(r"\s+", " ", str(m.get("text") or "")).strip()
         if not txt:
             continue
         if m.get("is_bot"):
-            out.append(f"你 → 大家: {txt[:width]}")
+            # 2026-12-07 用户：历史里她自己写成「你 → 大家：我饿了」，
+            # 「你」和「我」在同一行打架。改成「我 → 大家：我饿了」——
+            # 句里的「我」就是她，句里的「你」是她接的那个人。
+            _tag = _bind_tag(is_bot=True, to="大家", body=txt, speaker="我",
+                             recent=_recent, names=_names,
+                             speaker_last_to=_prev_speaker)
+            out.append(f"我 → 大家: {txt[:width]}{_tag}")
+            _recent.append(("我", "大家", txt))
+            if _prev_speaker:
+                _bot_partner = _prev_speaker
             continue
         _mid = str(m.get("mid") or "")
         _key = f"{m.get('qq') or ''}|{str(m.get('text') or '')[:40]}"
@@ -1623,7 +1879,19 @@ def history_lines(gid: str, n: int = 8, *, width: int = 160,
         _done = "〔已回〕" if (_mid and _mid in _replied) else ""
         # 2026-12-02：历史行也带相对时间。之前只有「▍现在时间」和线程标题有，
         # 每条消息没有 → 模型把 15 分钟前的「发烧」当成「他刚说」。
-        out.append(f"[{_ago(m.get('ts') or 0)}]{_star}{_done}{who} → {to}: {txt[:width]}")
+        _tag = _bind_tag(is_bot=False, to=to, body=txt, speaker=who,
+                         recent=_recent, names=_names,
+                         speaker_last_to=_last_to_of.get(who, ""),
+                         bot_last_to=_bot_partner)
+        out.append(f"[{_ago(m.get('ts') or 0)}]{_star}{_done}{who} → {to}: "
+                   f"{txt[:width]}{_tag}")
+        _recent.append((who, to, txt))
+        if who and who not in _names:
+            _names.append(who)
+        _prev_speaker = who
+        if to and to not in ("大家", "你") and "不确定" not in to and "?" not in to:
+            _last_person_to = to
+            _last_to_of[who] = to
     return out[-max(1, int(n)):]
 
 
@@ -1815,6 +2083,7 @@ _REASON_CN = {
     "topic": "话题", "self_continue": "自我延续", "conflict": "冲突",
     "last": "接上一句", "bot": "她说的", "ambiguous": "两个都像",
     "weak": "弱信号", "recent_mention": "最近被提到",
+    "bot_partner": "她上次对话的人",
 }
 
 

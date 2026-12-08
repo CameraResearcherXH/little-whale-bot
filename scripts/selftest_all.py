@@ -6543,9 +6543,10 @@ async def t_moodjudge():
     _ctxs = MJ.scene_lines(f"group_{_gid}")
     check(S, len(_ctxs) == MJ.CTX_LINES,
           f"按条数拉最近 {MJ.CTX_LINES} 条（实际 {len(_ctxs)}）")
-    check(S, any(x.startswith("你 → 大家: ") for x in _ctxs),
+    # 2026-12-07：她自己那行从「你 → 大家」改成「我 → 大家」（行内「我」不再和「你」打架）
+    check(S, any(x.startswith("我 → 大家: ") for x in _ctxs),
           "上下文里包含她自己说的话")
-    check(S, _ctxs[-1].startswith("你 → 大家: 我也说一句"),
+    check(S, _ctxs[-1].startswith("我 → 大家: 我也说一句"),
           "取的是最新的那几条")
 
     # 她没写、只有群聊 → 也能判（假 judge 走通整条链）
